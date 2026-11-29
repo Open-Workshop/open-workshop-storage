@@ -18,3 +18,6 @@ pub mod state;
 pub mod telemetry;
 pub mod transfer_jobs;
 pub mod web;
+
+#[cfg(feature = "dedup-experimental")]
+pub mod dedup_experimental;
