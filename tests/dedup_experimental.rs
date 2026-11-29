@@ -246,6 +246,7 @@ fn sample_archive_manifest() -> open_workshop_storage::dedup_experimental::Archi
         }],
         directories: vec!["assets".into()],
         directory_metadata: vec![],
+        symlinks: vec![],
     }
 }
 

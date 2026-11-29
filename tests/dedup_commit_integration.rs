@@ -66,6 +66,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             }],
             directories: vec![],
             directory_metadata: vec![],
+            symlinks: vec![],
         };
         commit_archive(
             &mut worker,
@@ -142,6 +143,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             files,
             directories: vec![],
             directory_metadata: vec![],
+            symlinks: vec![],
         };
         commit_archive(
             &mut worker,

@@ -158,13 +158,61 @@ fn corrupt_member_is_rejected() {
 #[test]
 fn explicit_directory_metadata_is_preserved() {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer.add_directory("folder/", SimpleFileOptions::default().unix_permissions(0o750)).unwrap();
-    writer.start_file("folder/x", SimpleFileOptions::default()).unwrap();
+    writer
+        .add_directory(
+            "folder/",
+            SimpleFileOptions::default().unix_permissions(0o750),
+        )
+        .unwrap();
+    writer
+        .start_file("folder/x", SimpleFileOptions::default())
+        .unwrap();
     writer.write_all(b"x").unwrap();
     let archive = writer.finish().unwrap().into_inner();
-    let manifest = prepare_zip(Cursor::new(archive), params(), 1, limits(), &mut Store::default()).unwrap();
+    let manifest = prepare_zip(
+        Cursor::new(archive),
+        params(),
+        1,
+        limits(),
+        &mut Store::default(),
+    )
+    .unwrap();
     assert_eq!(manifest.directories, ["folder"]);
     assert_eq!(manifest.directory_metadata.len(), 1);
     assert_eq!(manifest.directory_metadata[0].path, "folder");
     assert_eq!(manifest.directory_metadata[0].unix_mode & 0o777, 0o750);
+}
+
+#[test]
+fn symlink_target_is_preserved_without_following_it() {
+    use open_workshop_storage::dedup_experimental::{
+        decode_archive_manifest, encode_archive_manifest,
+    };
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_symlink(
+            "folder/global.lua",
+            "..\\global.lua",
+            SimpleFileOptions::default().unix_permissions(0o666),
+        )
+        .unwrap();
+    let archive = writer.finish().unwrap().into_inner();
+    let manifest = prepare_zip(
+        Cursor::new(archive),
+        params(),
+        1,
+        limits(),
+        &mut Store::default(),
+    )
+    .unwrap();
+    assert_eq!(manifest.version, 2);
+    assert!(manifest.files.is_empty());
+    assert_eq!(manifest.symlinks.len(), 1);
+    assert_eq!(manifest.symlinks[0].path, "folder/global.lua");
+    assert_eq!(manifest.symlinks[0].target, b"..\\global.lua");
+    let stored = encode_archive_manifest(&manifest, 1024 * 1024).unwrap();
+    assert_eq!(
+        decode_archive_manifest(&stored, 1024 * 1024).unwrap(),
+        manifest
+    );
 }

@@ -6,8 +6,8 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::dedup_experimental::{
-    prepare_file, ArchiveDirectoryMetadata, ArchiveFile, ArchiveManifest, ChunkParams, ChunkSink, ManifestCodecError,
-    PrepareError,
+    prepare_file, ArchiveDirectoryMetadata, ArchiveFile, ArchiveManifest, ArchiveSymlink,
+    ChunkParams, ChunkSink, ManifestCodecError, PrepareError,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +127,7 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         files: Vec::new(),
         directories: Vec::new(),
         directory_metadata: Vec::new(),
+        symlinks: Vec::new(),
     };
     let mut total = 0u64;
     for index in 0..zip.len() {
@@ -145,18 +146,32 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             .unix_mode()
             .unwrap_or(if directory { 0o755 } else { 0o644 });
         let kind = mode & 0o170000;
-        if kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {
+        let symlink = !directory && kind == 0o120000;
+        if !symlink && kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {
             return Err(ArchiveError::UnsupportedFileType);
         }
         let timestamp = entry
             .last_modified()
-            .map(|dt| [dt.year(), u16::from(dt.month()), u16::from(dt.day()), u16::from(dt.hour()), u16::from(dt.minute()), u16::from(dt.second())])
+            .map(|dt| {
+                [
+                    dt.year(),
+                    u16::from(dt.month()),
+                    u16::from(dt.day()),
+                    u16::from(dt.hour()),
+                    u16::from(dt.minute()),
+                    u16::from(dt.second()),
+                ]
+            })
             .unwrap_or([1980, 1, 1, 0, 0, 0]);
         if directory {
             if entry.size() != 0 {
                 return Err(ArchiveError::UnsupportedFileType);
             }
-            manifest.directory_metadata.push(ArchiveDirectoryMetadata { path: path.clone(), unix_mode: mode, zip_datetime: timestamp });
+            manifest.directory_metadata.push(ArchiveDirectoryMetadata {
+                path: path.clone(),
+                unix_mode: mode,
+                zip_datetime: timestamp,
+            });
             manifest.directories.push(path);
             continue;
         }
@@ -164,6 +179,24 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         total = total.checked_add(declared).ok_or(ArchiveError::Limit)?;
         if declared > limits.max_file_bytes || total > limits.max_unpacked_bytes {
             return Err(ArchiveError::Limit);
+        }
+        if symlink {
+            if declared == 0 || declared > 4096 {
+                return Err(ArchiveError::UnsupportedFileType);
+            }
+            let mut target = Vec::with_capacity(declared as usize);
+            (&mut entry).take(declared + 1).read_to_end(&mut target)?;
+            if target.len() as u64 != declared || target.contains(&0) {
+                return Err(ArchiveError::UnsupportedFileType);
+            }
+            manifest.version = 2;
+            manifest.symlinks.push(ArchiveSymlink {
+                path,
+                target,
+                unix_mode: mode,
+                zip_datetime: timestamp,
+            });
+            continue;
         }
         let max_read = declared.checked_add(1).ok_or(ArchiveError::Limit)?;
         let content = prepare_file(

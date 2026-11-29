@@ -238,6 +238,17 @@ pub struct ArchiveManifest {
     pub directories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directory_metadata: Vec<ArchiveDirectoryMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symlinks: Vec<ArchiveSymlink>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveSymlink {
+    pub path: String,
+    #[serde(with = "serde_bytes")]
+    pub target: Vec<u8>,
+    pub unix_mode: u32,
+    pub zip_datetime: [u16; 6],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -257,7 +268,8 @@ pub struct ArchiveFile {
 
 impl ArchiveManifest {
     pub fn validate(&self) -> Result<(), ManifestCodecError> {
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 1 && !self.symlinks.is_empty())
             || self.chunker.is_empty()
             || self.compression.is_empty()
             || self
@@ -287,9 +299,21 @@ impl ArchiveManifest {
                 return Err(ManifestCodecError::InvalidManifest);
             }
         }
+        for link in &self.symlinks {
+            validate_path(&link.path)?;
+            if link.target.is_empty()
+                || link.target.len() > 4096
+                || link.target.contains(&0)
+                || !names.insert(link.path.as_str())
+            {
+                return Err(ManifestCodecError::InvalidManifest);
+            }
+        }
         let mut directory_names = std::collections::HashSet::new();
         for directory in &self.directory_metadata {
-            if !directories.contains(directory.path.as_str()) || !directory_names.insert(&directory.path) {
+            if !directories.contains(directory.path.as_str())
+                || !directory_names.insert(&directory.path)
+            {
                 return Err(ManifestCodecError::InvalidManifest);
             }
         }

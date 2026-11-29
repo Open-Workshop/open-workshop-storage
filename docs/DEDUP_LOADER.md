@@ -45,6 +45,11 @@ database transaction. A crash may leave pending S3 objects or spool files.
 Automatic orphan-pack cleanup, safe replacement/deletion, production monitoring,
 backup and restoration still need implementation and testing.
 
+ZIP symbolic links are stored as raw link-target bytes and metadata, without
+following them. Such archives use manifest version 2; a future reader must
+explicitly support version 2 and preserve the link rather than treating it as
+an ordinary file. The experimental version-1 exporter refuses version 2.
+
 The dedup service must not run under the legacy Loader unit. Use a dedicated
 systemd unit, private runtime directory, a read-only bind for source archives,
 and separate writable staging. Keep the legacy Loader's hold in place. Do not

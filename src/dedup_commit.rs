@@ -75,6 +75,11 @@ pub async fn commit_archive(
             }
         }
     }
+    for link in &manifest.symlinks {
+        logical = logical
+            .checked_add(link.target.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("logical size overflow"))?;
+    }
     let mut existing: HashMap<ChunkId, u32> = HashMap::new();
     for batch in ordered.chunks(LOOKUP_BATCH) {
         let mut q: QueryBuilder<MySql> =
@@ -193,7 +198,7 @@ pub async fn commit_archive(
     }
     sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(job.object_key.as_bytes()).bind(source_sha256.to_vec()).bind(blob).bind(job.attributes.to_string())
-        .bind(source_bytes).bind(logical).bind(manifest.files.len() as u64).bind(occurrences)
+        .bind(source_bytes).bind(logical).bind((manifest.files.len() + manifest.symlinks.len()) as u64).bind(occurrences)
         .bind(ordered.len() as u64).bind((ordered.len()-existing.len()) as u64).bind(new_plain).bind(new_stored)
         .execute(&mut *tx).await?;
     let result = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")

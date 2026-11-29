@@ -203,6 +203,8 @@ def export_archive(s3, bucket, db, object_key, output):
         if not row:
             raise RuntimeError('Archive not found')
         manifest = decode_stored_manifest(row[0])
+        if manifest.get('version') != 1:
+            raise ValueError('Experimental exporter does not support this manifest version')
         ids = list({block_id(c) for item in manifest["files"] for c in item["chunks"]})
         locations = lookup_chunks(cur, ids)
         cur.execute("SELECT id,s3_key FROM exp_packs")
