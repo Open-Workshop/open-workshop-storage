@@ -26,8 +26,8 @@ The socket parent must be private (0700), especially for stale socket recovery.
 Limits: `OW_DEDUP_DISK_RESERVE_BYTES` defaults to 50 GiB,
 `OW_DEDUP_STAGING_LIMIT_BYTES` to 16 GiB, `OW_DEDUP_MAX_SOURCE_BYTES` to
 20 GiB, `OW_DEDUP_MAX_UNPACKED_BYTES` to 50 GiB, `OW_DEDUP_PACK_BYTES` to
-16 MiB, `OW_DEDUP_READ_BYTES_PER_SECOND` to 16 MiB/s. Disk pressure can add
-delays. These safeguards do not replace a filesystem quota, external monitoring,
+16 MiB, `OW_DEDUP_READ_BYTES_PER_SECOND` to 16 MiB/s. Host cgroup bandwidth
+limits may apply on top of the source read ceiling. These safeguards do not replace a filesystem quota, external monitoring,
 or a test under real traffic. A separate S3 service must have its own I/O and
 memory limits. Reserve checks operate on the staging filesystem, so local S3
 data and staging should be on that same filesystem for the reserve to apply.

@@ -237,17 +237,15 @@ fn same_source(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
-/// Keep a per-job read budget, and give the server a chance to recover when
-/// Linux reports prolonged I/O pressure. This is a conservative feedback
-/// control, not a guarantee of a particular latency for other services.
-struct AdaptiveReader<R> {
+/// Additional fixed per-job source read ceiling; the host-level shared cgroup
+/// imposes the scheduled budget on both Loader and S3 device I/O.
+struct RateLimitedReader<R> {
     inner: R,
     limit: u64,
     window_start: Instant,
     bytes: u64,
-    last_pressure: Instant,
 }
-impl<R: Read> Read for AdaptiveReader<R> {
+impl<R: Read> Read for RateLimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.limit == 0 {
             return Err(std::io::Error::other("read limit must be nonzero"));
@@ -262,27 +260,10 @@ impl<R: Read> Read for AdaptiveReader<R> {
             self.window_start = Instant::now();
             self.bytes = 0;
         }
-        if self.last_pressure.elapsed() >= Duration::from_secs(1) {
-            self.last_pressure = Instant::now();
-            if let Ok(pressure) = std::fs::read_to_string("/proc/pressure/io") {
-                let avg = pressure
-                    .lines()
-                    .find(|line| line.starts_with("some "))
-                    .and_then(|line| {
-                        line.split_whitespace()
-                            .find_map(|v| v.strip_prefix("avg10="))
-                    })
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                if avg >= 10.0 {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        }
         Ok(n)
     }
 }
-impl<R: Seek> Seek for AdaptiveReader<R> {
+impl<R: Seek> Seek for RateLimitedReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
@@ -300,12 +281,11 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
     if !metadata.is_file() || metadata.len() > settings.max_source {
         anyhow::bail!("invalid source file or size limit");
     }
-    let mut input = AdaptiveReader {
+    let mut input = RateLimitedReader {
         inner: file,
         limit: settings.read_bytes_per_second,
         window_start: Instant::now(),
         bytes: 0,
-        last_pressure: Instant::now(),
     };
     let before = file_hash(&mut input)?;
     if !same_source(&metadata, &input.inner.metadata()?) {
