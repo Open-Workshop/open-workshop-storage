@@ -114,33 +114,43 @@ def verify_object(s3, bucket, db, manifest, originals):
         loc = lookup_chunks(cursor, all_ids)
         cursor.execute("SELECT id, s3_key FROM exp_packs")
         packs = dict(cursor.fetchall())
-    for item in manifest["files"]:
-        h = hashlib.sha256()
-        for pack, offset, size, group in grouped_ranges(item["chunks"], loc):
-            obj = s3.get_object(Bucket=bucket, Key=packs[pack],
-                                Range=f'bytes={offset}-{offset + size - 1}')
-            body = obj['Body']
-            try:
-                payload = body.read(size + 1)
-            finally:
-                body.close()
-            if len(payload) != size:
-                raise RuntimeError('Unexpected S3 range length')
-            pos = 0
-            for digest, plain_size, stored_size in group:
-                frame = payload[pos:pos + stored_size]
-                pos += stored_size
-                out = ctypes.create_string_buffer(plain_size)
-                src = ctypes.create_string_buffer(frame)
-                got = zstd.ZSTD_decompress(out, plain_size, src, len(frame))
-                if zstd.ZSTD_isError(got) or got != plain_size:
-                    raise RuntimeError('Invalid Zstd frame')
-                plain = out.raw[:got]
-                if hashlib.sha256(plain).digest() != digest:
-                    raise RuntimeError('Chunk hash mismatch')
-                h.update(plain)
-        if h.hexdigest() != originals[item["path"]]:
-            raise RuntimeError('File differs from original ZIP: ' + item["path"])
+    # Verify in manifest order while coalescing frames even across file
+    # boundaries. The map preserves a separate file digest for each file.
+    hashes = [hashlib.sha256() for _ in manifest['files']]
+    chunks = []
+    owners = []
+    for index, item in enumerate(manifest['files']):
+        for chunk in item['chunks']:
+            chunks.append(chunk)
+            owners.append(index)
+    owner_pos = 0
+    for pack, offset, size, group in grouped_ranges(chunks, loc):
+        obj = s3.get_object(Bucket=bucket, Key=packs[pack],
+                            Range=f'bytes={offset}-{offset + size - 1}')
+        body = obj['Body']
+        try:
+            payload = body.read(size + 1)
+        finally:
+            body.close()
+        if len(payload) != size:
+            raise RuntimeError('Unexpected S3 range length')
+        pos = 0
+        for digest, plain_size, stored_size in group:
+            frame = payload[pos:pos + stored_size]
+            pos += stored_size
+            out = ctypes.create_string_buffer(plain_size)
+            src = ctypes.create_string_buffer(frame)
+            got = zstd.ZSTD_decompress(out, plain_size, src, len(frame))
+            if zstd.ZSTD_isError(got) or got != plain_size:
+                raise RuntimeError('Invalid Zstd frame')
+            plain = out.raw[:got]
+            if hashlib.sha256(plain).digest() != digest:
+                raise RuntimeError('Chunk hash mismatch')
+            hashes[owners[owner_pos]].update(plain)
+            owner_pos += 1
+    for index, item in enumerate(manifest['files']):
+        if hashes[index].hexdigest() != originals[item['path']]:
+            raise RuntimeError('File differs from original ZIP: ' + item['path'])
 
 
 def grouped_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):

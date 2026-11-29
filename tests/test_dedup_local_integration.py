@@ -1,5 +1,6 @@
 """Opt-in integration tests for the isolated local MySQL/S3 test environment."""
 import hashlib
+import json
 import importlib.util
 import os
 import tempfile
@@ -108,6 +109,28 @@ class LocalStorageTests(unittest.TestCase):
         self.assertEqual(list(self.module.plan_ranges(chunks, locs, 25)),
                          [('one', 0, 10), ('one', 10, 20),
                           ('one', 80, 15), ('two', 95, 10)])
+
+    def test_verification_coalesces_adjacent_frames_across_files(self):
+        result = self.run_import()
+        self.assertEqual(result['status'], 'verified')
+        with self.db.cursor() as cur:
+            cur.execute("SELECT manifest FROM exp_archives WHERE object_key=%s", (self.key,))
+            manifest = json.loads(cur.fetchone()[0])
+        with zipfile.ZipFile(self.sample) as source:
+            expected = {entry.filename: hashlib.sha256(source.read(entry)).hexdigest()
+                        for entry in source.infolist() if not entry.is_dir()}
+        class CountingS3:
+            def __init__(self, wrapped):
+                self.wrapped = wrapped
+                self.calls = 0
+            def get_object(self, **kwargs):
+                self.calls += 1
+                return self.wrapped.get_object(**kwargs)
+        client = CountingS3(self.s3)
+        self.module.verify_object(client, 'ow-storage-dev', self.db, manifest, expected)
+        refs = sum(len(item['chunks']) for item in manifest['files'])
+        self.assertGreaterEqual(refs, 2)
+        self.assertLess(client.calls, refs)
 
     def test_verification_failure_does_not_commit_manifest(self):
         original = self.module.verify_object
