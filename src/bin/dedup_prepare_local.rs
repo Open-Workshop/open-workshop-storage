@@ -43,10 +43,21 @@ fn chunk_name(id: ChunkId) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
-    let root = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let root = args
+        .next()
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("usage: dedup_prepare_local STAGING_DIRECTORY"))?;
+        .ok_or_else(|| anyhow::anyhow!("usage: dedup_prepare_local STAGING_DIRECTORY [1|2|3]"))?;
+    let compression_level: i32 = match args.next() {
+        Some(value) => value
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("compression level must be UTF-8"))?
+            .parse()?,
+        None => 1,
+    };
+    if !matches!(compression_level, 1..=3) || args.next().is_some() {
+        anyhow::bail!("experimental compression level must be 1, 2, or 3");
+    }
     fs::create_dir_all(&root)?;
     let mut sink = StagingSink { root };
     let params = ChunkParams {
@@ -61,7 +72,13 @@ fn main() -> anyhow::Result<()> {
         let result = (|| -> anyhow::Result<_> {
             let req: Request = serde_json::from_str(&line?)?;
             let input = File::open(req.source)?;
-            Ok(prepare_file(req.name, input, params, 3, &mut sink)?)
+            Ok(prepare_file(
+                req.name,
+                input,
+                params,
+                compression_level,
+                &mut sink,
+            )?)
         })();
         let response = match result {
             Ok(manifest) => Response {

@@ -9,6 +9,7 @@ import argparse
 import collections
 import ctypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,9 @@ import uuid
 import zipfile
 
 import boto3
+import msgpack
 import pymysql
+import zstandard
 
 MAX_FILES = 100_000
 MAX_UNPACKED = 2 * 1024**3
@@ -179,6 +182,19 @@ def plan_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):
         yield (pack, offset, size)
 
 
+def decode_stored_manifest(value):
+    """Decode JSON benchmark baseline or compact OWM1 value from MySQL."""
+    if isinstance(value, str):
+        return json.loads(value)
+    if not isinstance(value, bytes) or not value.startswith(b'OWM1'):
+        raise ValueError('Unsupported manifest format')
+    with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(value[4:])) as source:
+        packed = source.read(64 * 1024 * 1024 + 1)
+    if len(packed) > 64 * 1024 * 1024:
+        raise ValueError('Manifest exceeds decompression limit')
+    return msgpack.unpackb(packed, raw=False)
+
+
 def export_archive(s3, bucket, db, object_key, output):
     """Build a .tar.zst from stored independent frames without recompressing data."""
     with db.cursor() as cur:
@@ -186,7 +202,7 @@ def export_archive(s3, bucket, db, object_key, output):
         row = cur.fetchone()
         if not row:
             raise RuntimeError('Archive not found')
-        manifest = json.loads(row[0])
+        manifest = decode_stored_manifest(row[0])
         ids = list({block_id(c) for item in manifest["files"] for c in item["chunks"]})
         locations = lookup_chunks(cur, ids)
         cur.execute("SELECT id,s3_key FROM exp_packs")
@@ -246,7 +262,7 @@ def export_archive(s3, bucket, db, object_key, output):
     return {'object': object_key, 'status': 'exported', 'bytes': output.stat().st_size}
 
 
-def import_archive(source, object_key, worker, s3, bucket, db, staging_root, expected_sha256):
+def import_archive(source, object_key, worker, s3, bucket, db, staging_root, expected_sha256, compression_level=1):
     check_space()
     with source.open('rb') as stream:
         source_sha = hashlib.file_digest(stream, 'sha256').digest()
@@ -265,11 +281,13 @@ def import_archive(source, object_key, worker, s3, bucket, db, staging_root, exp
         chunks_dir = tmp / 'chunks'
         chunks_dir.mkdir()
         staged_file = tmp / 'current-file'
-        proc = subprocess.Popen([str(worker), str(chunks_dir)], stdin=subprocess.PIPE,
+        proc = subprocess.Popen([str(worker), str(chunks_dir), str(compression_level)], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, text=True, encoding='utf-8', bufsize=1)
         manifest = {"version": 1, "chunker": "fastcdc-2020",
                     "parameters": [32768, 131072, 524288],
-                    "compression": "zstd-3", "files": [], "directories": []}
+                    "compression": "zstd-independent-frames",
+                    "new_chunks_compression_level": compression_level,
+                    "files": [], "directories": []}
         originals = {}
         seen_names = set()
         try:
@@ -366,6 +384,7 @@ def main():
     parser.add_argument('--sample', required=True, type=Path, help='Downloaded corpus folder')
     parser.add_argument('--worker', required=True, type=Path, help='Rust helper executable')
     parser.add_argument('--count', type=int, default=3)
+    parser.add_argument('--compression-level', type=int, choices=(1, 2, 3), default=1)
     parser.add_argument('--export-key', help='Export an already imported logical key')
     parser.add_argument('--output', type=Path, help='Output .tar.zst; must not already exist')
     args = parser.parse_args()
@@ -373,8 +392,11 @@ def main():
         parser.error('--export-key and --output must be specified together')
     if args.count < 1 or args.count > 2000:
         parser.error('--count must be between 1 and 2000')
-    if os.getenv('MYSQL_DATABASE') != 'ow_storage_dev' or os.getenv('AWS_ENDPOINT_URL') != 'http://127.0.0.1:3900' or os.getenv('GARAGE_DEFAULT_BUCKET') != 'ow-storage-dev':
+    database = os.getenv('MYSQL_DATABASE')
+    if database not in ('ow_storage_dev', 'ow_storage_opt_dev') or os.getenv('AWS_ENDPOINT_URL') != 'http://127.0.0.1:3900' or os.getenv('GARAGE_DEFAULT_BUCKET') != 'ow-storage-dev':
         raise RuntimeError('Refusing non-local or non-development storage')
+    if database == 'ow_storage_opt_dev' and not args.export_key:
+        raise RuntimeError('Optimized benchmark database is read-only in this prototype')
     sample = json.loads((args.sample / 'sample.json').read_text(encoding='utf-8'))
     if not (args.sample / 'COMPLETE.txt').is_file():
         raise RuntimeError('Downloaded sample not verified as complete')
@@ -387,7 +409,7 @@ def main():
         raise RuntimeError('Not enough sample archives')
 
     db = pymysql.connect(host='127.0.0.1', user=os.environ['MYSQL_USER'],
-                         password=os.environ['MYSQL_PASSWORD'], database='ow_storage_dev',
+                         password=os.environ['MYSQL_PASSWORD'], database=database,
                          charset='utf8mb4', autocommit=False)
     s3 = boto3.client('s3', endpoint_url=os.environ['AWS_ENDPOINT_URL'],
                       region_name=os.environ['AWS_DEFAULT_REGION'])
@@ -416,7 +438,7 @@ def main():
                 if not record or record['game'] != row['game'] or record['bytes'] != row['zip_bytes']:
                     raise RuntimeError('Missing or inconsistent source verification')
                 result = import_archive(source, object_key, args.worker, s3, bucket,
-                                        db, staging, record['sha256'])
+                                        db, staging, record['sha256'], args.compression_level)
             except Exception as error:
                 db.rollback()
                 failures += 1

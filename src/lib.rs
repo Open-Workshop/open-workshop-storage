@@ -21,3 +21,18 @@ pub mod web;
 
 #[cfg(feature = "dedup-experimental")]
 pub mod dedup_experimental;
+
+#[cfg(feature = "dedup-experimental")]
+pub mod dedup_archive;
+
+#[cfg(feature = "dedup-storage")]
+pub mod dedup_queue;
+
+#[cfg(feature = "dedup-storage")]
+pub mod dedup_staging;
+
+#[cfg(feature = "dedup-storage")]
+pub mod dedup_commit;
+
+#[cfg(all(feature = "dedup-storage", unix))]
+pub mod dedup_service;

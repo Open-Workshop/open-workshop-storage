@@ -223,3 +223,91 @@ fn planned_ranges_reject_invalid_and_overflowing_locations() {
     assert!(plan_packed_ranges(&[chunk("pack", 0, 11)], 10).is_err());
     assert!(plan_packed_ranges(&[chunk("pack", u64::MAX, 1)], 10).is_err());
 }
+
+fn sample_archive_manifest() -> open_workshop_storage::dedup_experimental::ArchiveManifest {
+    use open_workshop_storage::dedup_experimental::{ArchiveFile, ArchiveManifest, ChunkRef};
+    ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-3".into(),
+        new_chunks_compression_level: None,
+        files: vec![ArchiveFile {
+            content: FileManifest {
+                path: "assets/иконка.bin".into(),
+                plain_size: 3,
+                chunks: vec![ChunkRef {
+                    id: ChunkId(std::array::from_fn(|i| i as u8)),
+                    plain_size: 3,
+                }],
+            },
+            unix_mode: 33188,
+            zip_datetime: [2026, 11, 29, 17, 30, 0],
+        }],
+        directories: vec!["assets".into()],
+        directory_metadata: vec![],
+    }
+}
+
+#[test]
+fn compact_metadata_round_trips_and_keeps_json_worker_compatible() {
+    use open_workshop_storage::dedup_experimental::{
+        decode_archive_manifest, encode_archive_manifest,
+    };
+    let original = sample_archive_manifest();
+    let encoded = encode_archive_manifest(&original, 1024 * 1024).unwrap();
+    assert_eq!(
+        decode_archive_manifest(&encoded, 1024 * 1024).unwrap(),
+        original
+    );
+    let mut mixed = original.clone();
+    mixed.compression = "zstd-independent-frames".into();
+    mixed.new_chunks_compression_level = Some(1);
+    let encoded = encode_archive_manifest(&mixed, 1024 * 1024).unwrap();
+    assert_eq!(
+        decode_archive_manifest(&encoded, 1024 * 1024).unwrap(),
+        mixed
+    );
+
+    let id = ChunkId(std::array::from_fn(|i| i as u8));
+    let json = serde_json::to_value(id).unwrap();
+    assert!(json.is_array());
+    assert_eq!(serde_json::from_value::<ChunkId>(json).unwrap(), id);
+}
+
+#[test]
+fn compact_metadata_reads_python_encoded_binary_digest_fixture() {
+    use open_workshop_storage::dedup_experimental::decode_archive_manifest;
+    let fixture = include_bytes!("fixtures/dedup-manifest-v1.msgpack.zst");
+    assert_eq!(
+        decode_archive_manifest(fixture, 1024 * 1024).unwrap(),
+        sample_archive_manifest()
+    );
+}
+
+#[test]
+fn compact_metadata_rejects_bad_header_corruption_limits_and_duplicate_paths() {
+    use open_workshop_storage::dedup_experimental::{
+        decode_archive_manifest, encode_archive_manifest, ManifestCodecError,
+    };
+    let mut manifest = sample_archive_manifest();
+    let encoded = encode_archive_manifest(&manifest, 1024 * 1024).unwrap();
+    assert!(matches!(
+        decode_archive_manifest(b"wrong", 1024),
+        Err(ManifestCodecError::InvalidFormat)
+    ));
+    assert!(matches!(
+        decode_archive_manifest(&encoded, 16),
+        Err(ManifestCodecError::TooLarge)
+    ));
+    assert!(matches!(
+        encode_archive_manifest(&manifest, 16),
+        Err(ManifestCodecError::TooLarge)
+    ));
+    assert!(decode_archive_manifest(&encoded[..encoded.len() / 2], 1024 * 1024).is_err());
+    manifest.directories.push("assets".into());
+    assert!(matches!(
+        encode_archive_manifest(&manifest, 1024 * 1024),
+        Err(ManifestCodecError::InvalidManifest)
+    ));
+}

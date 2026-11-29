@@ -1,6 +1,7 @@
 """Opt-in integration tests for the isolated local MySQL/S3 test environment."""
 import hashlib
 import json
+import subprocess
 import importlib.util
 import os
 import tempfile
@@ -131,6 +132,64 @@ class LocalStorageTests(unittest.TestCase):
         refs = sum(len(item['chunks']) for item in manifest['files'])
         self.assertGreaterEqual(refs, 2)
         self.assertLess(client.calls, refs)
+
+    def test_compact_database_export_matches_original(self):
+        import pymysql
+        import zstandard
+        compact_db = pymysql.connect(
+            host='127.0.0.1', user=os.environ['MYSQL_USER'],
+            password=os.environ['MYSQL_PASSWORD'], database='ow_storage_opt_dev',
+            charset='utf8mb4', autocommit=False,
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix='ow-compact-export-') as folder:
+                output = Path(folder) / 'mod.tar.zst'
+                self.module.export_archive(self.s3, 'ow-storage-dev', compact_db,
+                                           'game/1/mod/25908', output)
+                with zipfile.ZipFile(self.sample) as source:
+                    expected = {entry.filename: hashlib.sha256(source.read(entry)).hexdigest()
+                                for entry in source.infolist() if not entry.is_dir()}
+                actual = {}
+                with output.open('rb') as raw:
+                    with zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True) as decoded:
+                        with tarfile.open(fileobj=decoded, mode='r|') as archive:
+                            for entry in archive:
+                                if entry.isfile():
+                                    with archive.extractfile(entry) as file:
+                                        actual[entry.name] = hashlib.file_digest(file, 'sha256').hexdigest()
+                self.assertEqual(actual, expected)
+        finally:
+            compact_db.close()
+
+    def test_rust_worker_accepts_low_levels_and_keeps_frames_readable(self):
+        import zstandard
+        with tempfile.TemporaryDirectory(prefix='ow-level-test-') as folder:
+            folder = Path(folder)
+            source = folder / 'source'
+            source.write_bytes(bytes(range(256)) * 4000)
+            frames_by_level = {}
+            for level in (None, 1, 2):
+                staging = folder / ('stage-default' if level is None else f'stage-{level}')
+                args = [str(self.worker), str(staging)]
+                if level is not None:
+                    args.append(str(level))
+                request = json.dumps({'name': 'path/file', 'source': str(source)}) + '\n'
+                result = subprocess.run(args, input=request, text=True,
+                                        capture_output=True, check=True)
+                manifest = json.loads(result.stdout)['manifest']
+                decoded = bytearray()
+                frames = []
+                for chunk in manifest['chunks']:
+                    frame = (staging / bytes(chunk['id']).hex()).read_bytes()
+                    frames.append(frame)
+                    decoded.extend(zstandard.ZstdDecompressor().decompress(frame))
+                self.assertEqual(bytes(decoded), source.read_bytes())
+                frames_by_level[level] = frames
+            self.assertEqual(frames_by_level[None], frames_by_level[1])
+            self.assertNotEqual(
+                subprocess.run([str(self.worker), str(folder / 'invalid'), '0'],
+                               capture_output=True).returncode, 0
+            )
 
     def test_verification_failure_does_not_commit_manifest(self):
         original = self.module.verify_object

@@ -9,7 +9,7 @@ locations/manifests/reference links in local MySQL and verifies recovered
 contents using S3 range reads. No server-side Desync work is performed.
 
 Requires local WSL dev services and a Python virtual environment containing
-boto3, PyMySQL and zstandard (the latter is needed only for integration tests).
+boto3, PyMySQL, msgpack and zstandard.
 Source the credentials saved outside the repository.
 
 ```sh
@@ -30,6 +30,12 @@ disk space limits. Individual archive errors are reported and do not silently
 count as success. A DB failure after upload may leave an orphan S3 pack. It
 can export a local .tar.zst for verification, but does not implement production
 distribution, garbage collection, a durable queue, or unsafe automatic cleanup. No production format or chunking settings are final.
+
+New chunks default to Zstd level 1; pass `--compression-level 2` or `3` to
+compare. Reused chunks retain their original compression. `ow_storage_opt_dev`
+contains a compact read-only copy of metadata; no writes to that database are
+performed by the harness. The production-mode Loader has a separate schema
+and must not reuse either experimental database.
 
 Export an imported archive without decompressing or recompressing its blocks:
 

@@ -37,7 +37,7 @@ impl ChunkParams {
 
 /// The digest is of the uncompressed block, independent of its filename.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct ChunkId(pub [u8; 32]);
+pub struct ChunkId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChunkRef {
@@ -221,4 +221,146 @@ pub enum RangeError {
     InvalidLocation,
     #[error("chunk range offset or length overflow")]
     Overflow,
+}
+
+/// Experimental archive metadata. All fields belong in the database, not in
+/// the object store. Version 1 is not a committed production format.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveManifest {
+    pub version: u32,
+    pub chunker: String,
+    pub parameters: [u32; 3],
+    pub compression: String,
+    /// Requested level for new chunks; reused chunks may have other levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_chunks_compression_level: Option<u8>,
+    pub files: Vec<ArchiveFile>,
+    pub directories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directory_metadata: Vec<ArchiveDirectoryMetadata>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveDirectoryMetadata {
+    pub path: String,
+    pub unix_mode: u32,
+    pub zip_datetime: [u16; 6],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveFile {
+    #[serde(flatten)]
+    pub content: FileManifest,
+    pub unix_mode: u32,
+    pub zip_datetime: [u16; 6],
+}
+
+impl ArchiveManifest {
+    pub fn validate(&self) -> Result<(), ManifestCodecError> {
+        if self.version != 1
+            || self.chunker.is_empty()
+            || self.compression.is_empty()
+            || self
+                .new_chunks_compression_level
+                .is_some_and(|level| !(1..=22).contains(&level))
+        {
+            return Err(ManifestCodecError::InvalidManifest);
+        }
+        ChunkParams {
+            min: self.parameters[0] as usize,
+            average: self.parameters[1] as usize,
+            max: self.parameters[2] as usize,
+        }
+        .validate()?;
+        let mut names = std::collections::HashSet::new();
+        let mut directories = std::collections::HashSet::new();
+        for directory in &self.directories {
+            validate_path(directory)?;
+            if !names.insert(directory.as_str()) {
+                return Err(ManifestCodecError::InvalidManifest);
+            }
+            directories.insert(directory.as_str());
+        }
+        for file in &self.files {
+            file.content.validate()?;
+            if !names.insert(file.content.path.as_str()) {
+                return Err(ManifestCodecError::InvalidManifest);
+            }
+        }
+        let mut directory_names = std::collections::HashSet::new();
+        for directory in &self.directory_metadata {
+            if !directories.contains(directory.path.as_str()) || !directory_names.insert(&directory.path) {
+                return Err(ManifestCodecError::InvalidManifest);
+            }
+        }
+        Ok(())
+    }
+}
+
+const MANIFEST_MAGIC: &[u8; 4] = b"OWM1";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestCodecError {
+    #[error("invalid or unsupported archive manifest")]
+    InvalidManifest,
+    #[error("manifest exceeds allowed unpacked size")]
+    TooLarge,
+    #[error("invalid unpacked size limit")]
+    InvalidLimit,
+    #[error("manifest input is not a supported compact format")]
+    InvalidFormat,
+    #[error("manifest validation failed: {0}")]
+    Prepare(#[from] PrepareError),
+    #[error("manifest compression failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("manifest serialization failed: {0}")]
+    Encode(#[from] rmp_serde::encode::Error),
+    #[error("manifest deserialization failed: {0}")]
+    Decode(#[from] rmp_serde::decode::Error),
+}
+
+/// Serialize named MessagePack, then compress metadata independently at Zstd
+/// level 1. The result is an opaque database value with a format marker.
+pub fn encode_archive_manifest(
+    manifest: &ArchiveManifest,
+    max_unpacked_size: usize,
+) -> Result<Vec<u8>, ManifestCodecError> {
+    if max_unpacked_size == 0 {
+        return Err(ManifestCodecError::InvalidLimit);
+    }
+    manifest.validate()?;
+    let packed = rmp_serde::to_vec_named(manifest)?;
+    if packed.len() > max_unpacked_size {
+        return Err(ManifestCodecError::TooLarge);
+    }
+    let mut result = MANIFEST_MAGIC.to_vec();
+    result.extend_from_slice(&zstd::bulk::compress(&packed, 1)?);
+    Ok(result)
+}
+
+/// Decompress metadata with an explicit output bound before parsing. A caller
+/// must also apply production limits to counts and database value sizes.
+pub fn decode_archive_manifest(
+    value: &[u8],
+    max_unpacked_size: usize,
+) -> Result<ArchiveManifest, ManifestCodecError> {
+    if max_unpacked_size == 0 {
+        return Err(ManifestCodecError::InvalidLimit);
+    }
+    let limit = u64::try_from(max_unpacked_size)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(ManifestCodecError::InvalidLimit)?;
+    let frame = value
+        .strip_prefix(MANIFEST_MAGIC)
+        .ok_or(ManifestCodecError::InvalidFormat)?;
+    let decoder = zstd::stream::read::Decoder::new(frame)?;
+    let mut bytes = Vec::new();
+    decoder.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_unpacked_size {
+        return Err(ManifestCodecError::TooLarge);
+    }
+    let manifest: ArchiveManifest = rmp_serde::from_slice(&bytes)?;
+    manifest.validate()?;
+    Ok(manifest)
 }

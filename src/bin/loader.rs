@@ -17,9 +17,22 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
-    let _telemetry = tokio::task::spawn_blocking(|| telemetry::init("open-workshop-storage-loader"))
-        .await
-        .unwrap_or(None);
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--dedup")) {
+        #[cfg(all(feature = "dedup-storage", unix))]
+        return open_workshop_storage::dedup_service::run(
+            open_workshop_storage::dedup_service::Settings::from_env()?,
+        )
+        .await;
+        #[cfg(not(all(feature = "dedup-storage", unix)))]
+        anyhow::bail!("dedup loader mode requires a Unix build with the dedup-storage feature");
+    }
+    if std::env::args_os().nth(1).is_some() || std::env::var_os("OW_DEDUP_SOCKET").is_some() {
+        anyhow::bail!("unexpected Loader arguments or dedup configuration: use --dedup");
+    }
+    let _telemetry =
+        tokio::task::spawn_blocking(|| telemetry::init("open-workshop-storage-loader"))
+            .await
+            .unwrap_or(None);
     let config = AppConfig::load();
     let state = AppState::new(config)?;
     let app = build_loader_router(state);
