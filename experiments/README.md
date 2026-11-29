@@ -46,3 +46,14 @@ bounded to 4 MiB; it does not yet perform popularity-driven repacking.
 To process the complete downloaded sample, set `--count 1892`. Previously
 imported archives with matching source checksums are skipped on restart. Results
 are JSON lines; the run ends with a failure status if any archive failed.
+
+To report local corpus progress and compare with the stored Desync baseline once
+the identical sample is complete:
+
+```sh
+"$HOME/.local/share/ow-storage-dev/venv/bin/python" experiments/report_local.py \
+  --sample "/mnt/c/Users/miskl/Downloads/OW-dedup-sample-no-ARK"
+```
+
+During an active upload, database and S3 totals are sampled separately; an
+in-flight pack can temporarily appear only in S3.
