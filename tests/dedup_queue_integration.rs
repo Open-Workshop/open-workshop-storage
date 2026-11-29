@@ -8,7 +8,13 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
-    let queue = Queue::open(&url, "ow_dedup_integration_test").await?;
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")
+        .unwrap_or_else(|_| "ow_dedup_integration_test".into());
+    assert!(
+        database.ends_with("_test"),
+        "tests require a dedicated test database"
+    );
+    let queue = Queue::open(&url, &database).await?;
     let pool = sqlx::MySqlPool::connect(&url).await?;
     sqlx::query(
         "UPDATE ow_dedup_control SET disk_paused=FALSE, updated_at=CURRENT_TIMESTAMP() WHERE id=1",
@@ -82,11 +88,19 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     assert_eq!(job.id, id);
     assert_eq!(job.status, "running");
     assert_eq!(job.attributes["game"], 2);
+    worker.defer(&id, "S3 timeout: временный сбой").await?;
+    assert_eq!(
+        queue.get(&id).await?.unwrap().error.as_deref(),
+        Some("S3 timeout: временный сбой")
+    );
+    let retried = worker.next().await?.expect("deferred job retried");
+    assert_eq!(retried.id, id);
+    assert_eq!(retried.attempts, 2);
     worker.finish(&id, None).await?;
     worker.shutdown().await?;
     let completed = queue.get(&id).await?.unwrap();
     assert_eq!(completed.status, "complete");
-    assert_eq!(completed.attempts, 1);
+    assert_eq!(completed.attempts, 2);
 
     let id2 = queue
         .enqueue(

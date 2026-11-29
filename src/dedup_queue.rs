@@ -209,7 +209,7 @@ impl Queue {
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Option<Job>> {
-        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE id = ?")
+        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, CAST(error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?;
         row.map(row_to_job).transpose()
     }
@@ -316,7 +316,7 @@ impl Worker {
             return Ok(None);
         }
         let mut tx = self.connection.begin().await?;
-        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE")
+        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, CAST(error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE")
             .fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.commit().await?;

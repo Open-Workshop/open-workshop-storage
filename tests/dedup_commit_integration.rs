@@ -14,7 +14,13 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
-    let queue = Queue::open(&url, "ow_dedup_integration_test").await?;
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")
+        .unwrap_or_else(|_| "ow_dedup_integration_test".into());
+    assert!(
+        database.ends_with("_test"),
+        "tests require a dedicated test database"
+    );
+    let queue = Queue::open(&url, &database).await?;
     let db = sqlx::MySqlPool::connect(&url).await?;
     sqlx::query(
         "UPDATE ow_dedup_control SET disk_paused=FALSE, updated_at=CURRENT_TIMESTAMP() WHERE id=1",

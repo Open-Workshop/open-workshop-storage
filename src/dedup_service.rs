@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use object_store::{aws::AmazonS3Builder, ObjectStore};
+use object_store::{aws::AmazonS3Builder, ClientOptions, ObjectStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
@@ -47,6 +47,7 @@ pub struct Settings {
     pub max_unpacked: u64,
     pub pack_limit: usize,
     pub read_bytes_per_second: u64,
+    pub s3_timeout_seconds: u64,
 }
 
 impl Settings {
@@ -93,8 +94,10 @@ impl Settings {
             max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES", 50 * 1024 * 1024 * 1024)?,
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES", 16 * 1024 * 1024)?)?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND", 16 * 1024 * 1024)?,
+            s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS", 600)?,
         };
-        if settings.read_bytes_per_second == 0
+        if settings.s3_timeout_seconds == 0
+            || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
             || settings.max_source == 0
             || settings.max_unpacked == 0
@@ -422,6 +425,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         .with_region(&settings.s3_region)
         .with_access_key_id(&settings.s3_access_key)
         .with_secret_access_key(&settings.s3_secret_key)
+        .with_client_options(
+            ClientOptions::new().with_timeout(Duration::from_secs(settings.s3_timeout_seconds)),
+        )
         .with_allow_http(allow_http)
         .with_virtual_hosted_style_request(false)
         .build()?;
