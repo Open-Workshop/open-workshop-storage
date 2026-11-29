@@ -26,7 +26,8 @@ CARGO_TARGET_DIR="$HOME/ow-storage-build.1sKT2RO5/target" \
 
 The harness refuses non-local endpoints and non-development database/bucket
 names, serializes writers using a database advisory lock, and imposes input and
-disk space limits. A DB failure after upload may leave an orphan S3 pack. It
+disk space limits. Individual archive errors are reported and do not silently
+count as success. A DB failure after upload may leave an orphan S3 pack. It
 can export a local .tar.zst for verification, but does not implement production
 distribution, garbage collection, a durable queue, or unsafe automatic cleanup. No production format or chunking settings are final.
 
@@ -41,3 +42,7 @@ Export an imported archive without decompressing or recompressing its blocks:
 
 The export merges consecutive frames within each file into S3 range reads,
 bounded to 4 MiB; it does not yet perform popularity-driven repacking.
+
+To process the complete downloaded sample, set `--count 1892`. Previously
+imported archives with matching source checksums are skipped on restart. Results
+are JSON lines; the run ends with a failure status if any archive failed.

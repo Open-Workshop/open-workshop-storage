@@ -116,29 +116,35 @@ def verify_object(s3, bucket, db, manifest, originals):
         packs = dict(cursor.fetchall())
     for item in manifest["files"]:
         h = hashlib.sha256()
-        for chunk in item["chunks"]:
-            digest = block_id(chunk)
-            plain_size, pack, offset, size = loc[digest]
+        for pack, offset, size, group in grouped_ranges(item["chunks"], loc):
             obj = s3.get_object(Bucket=bucket, Key=packs[pack],
                                 Range=f'bytes={offset}-{offset + size - 1}')
-            frame = obj['Body'].read()
-            if len(frame) != size:
-                raise RuntimeError('Short S3 range read')
-            out = ctypes.create_string_buffer(plain_size)
-            src = ctypes.create_string_buffer(frame)
-            got = zstd.ZSTD_decompress(out, plain_size, src, len(frame))
-            if zstd.ZSTD_isError(got) or got != plain_size:
-                raise RuntimeError('Invalid Zstd frame')
-            plain = out.raw[:got]
-            if hashlib.sha256(plain).digest() != digest:
-                raise RuntimeError('Chunk hash mismatch')
-            h.update(plain)
+            body = obj['Body']
+            try:
+                payload = body.read(size + 1)
+            finally:
+                body.close()
+            if len(payload) != size:
+                raise RuntimeError('Unexpected S3 range length')
+            pos = 0
+            for digest, plain_size, stored_size in group:
+                frame = payload[pos:pos + stored_size]
+                pos += stored_size
+                out = ctypes.create_string_buffer(plain_size)
+                src = ctypes.create_string_buffer(frame)
+                got = zstd.ZSTD_decompress(out, plain_size, src, len(frame))
+                if zstd.ZSTD_isError(got) or got != plain_size:
+                    raise RuntimeError('Invalid Zstd frame')
+                plain = out.raw[:got]
+                if hashlib.sha256(plain).digest() != digest:
+                    raise RuntimeError('Chunk hash mismatch')
+                h.update(plain)
         if h.hexdigest() != originals[item["path"]]:
             raise RuntimeError('File differs from original ZIP: ' + item["path"])
 
 
-def plan_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):
-    """Merge only consecutive, ordered frames from one pack within a RAM limit."""
+def grouped_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):
+    """Merge consecutive ordered frames from a single pack within a RAM limit."""
     pending = None
     for chunk in chunks:
         digest = block_id(chunk)
@@ -148,13 +154,19 @@ def plan_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):
         if plain != chunk['plain_size'] or size <= 0 or size > max_bytes:
             raise RuntimeError('Invalid chunk location or size')
         if pending and pending[0] == pack and pending[1] + pending[2] == offset and pending[2] + size <= max_bytes:
-            pending = (pack, pending[1], pending[2] + size)
+            pending[2] += size
+            pending[3].append((digest, plain, size))
         else:
             if pending:
                 yield pending
-            pending = (pack, offset, size)
+            pending = [pack, offset, size, [(digest, plain, size)]]
     if pending:
         yield pending
+
+
+def plan_ranges(chunks, locations, max_bytes=4 * 1024 * 1024):
+    for pack, offset, size, _ in grouped_ranges(chunks, locations, max_bytes):
+        yield (pack, offset, size)
 
 
 def export_archive(s3, bucket, db, object_key, output):
@@ -349,8 +361,8 @@ def main():
     args = parser.parse_args()
     if bool(args.export_key) != bool(args.output):
         parser.error('--export-key and --output must be specified together')
-    if args.count < 1 or args.count > 100:
-        parser.error('--count must be between 1 and 100')
+    if args.count < 1 or args.count > 2000:
+        parser.error('--count must be between 1 and 2000')
     if os.getenv('MYSQL_DATABASE') != 'ow_storage_dev' or os.getenv('AWS_ENDPOINT_URL') != 'http://127.0.0.1:3900' or os.getenv('GARAGE_DEFAULT_BUCKET') != 'ow-storage-dev':
         raise RuntimeError('Refusing non-local or non-development storage')
     sample = json.loads((args.sample / 'sample.json').read_text(encoding='utf-8'))
@@ -382,16 +394,30 @@ def main():
             raise RuntimeError('Another experimental writer is running')
     try:
         tables(db)
+        failures = 0
         for row in rows:
             source = args.sample / f'game-{row["game"]}' / f'mod-{row["id"]}.zip'
-            if source.stat().st_size != row["zip_bytes"]:
-                raise RuntimeError('Sample source size changed')
-            record = verified.get(str(row['id']))
-            if not record or record['game'] != row['game'] or record['bytes'] != row['zip_bytes']:
-                raise RuntimeError('Missing or inconsistent source verification')
-            result = import_archive(source, f'game/{row["game"]}/mod/{row["id"]}',
-                                    args.worker, s3, bucket, db, staging, record['sha256'])
+            object_key = f'game/{row["game"]}/mod/{row["id"]}'
+            try:
+                check_space()
+                if source.stat().st_size != row["zip_bytes"]:
+                    raise RuntimeError('Sample source size changed')
+                record = verified.get(str(row['id']))
+                if not record or record['game'] != row['game'] or record['bytes'] != row['zip_bytes']:
+                    raise RuntimeError('Missing or inconsistent source verification')
+                result = import_archive(source, object_key, args.worker, s3, bucket,
+                                        db, staging, record['sha256'])
+            except Exception as error:
+                db.rollback()
+                failures += 1
+                result = {"object": object_key, "status": "error", "error": str(error)}
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+                # The reserve is shared by all subsequent operations.
+                check_space()
+                continue
             print(json.dumps(result, ensure_ascii=False), flush=True)
+        if failures:
+            raise RuntimeError(f'{failures} archives could not be processed; see individual errors')
     finally:
         with db.cursor() as cur:
             cur.execute("SELECT RELEASE_LOCK('ow_storage_experiment')")
