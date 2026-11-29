@@ -153,22 +153,33 @@ pub async fn commit_archive(
 
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
-    for id in existing.keys() {
-        let result = sqlx::query(
-            "UPDATE ow_dedup_chunks SET reference_count=reference_count+1 WHERE digest=?",
-        )
-        .bind(id.0.to_vec())
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() != 1 {
+    let existing_ids: Vec<ChunkId> = existing.keys().copied().collect();
+    for batch in existing_ids.chunks(LOOKUP_BATCH) {
+        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+            "UPDATE ow_dedup_chunks SET reference_count=reference_count+1 WHERE digest IN (",
+        );
+        let mut ids = query.separated(",");
+        for id in batch {
+            ids.push_bind(id.0.to_vec());
+        }
+        ids.push_unseparated(")");
+        let result = query.build().execute(&mut *tx).await?;
+        if result.rows_affected() != batch.len() as u64 {
             anyhow::bail!("existing chunk disappeared");
         }
     }
     for pack in &new_packs {
-        for chunk in &pack.chunks {
-            sqlx::query("INSERT INTO ow_dedup_chunks (digest,plain_bytes,pack_id,pack_offset,stored_bytes,reference_count) VALUES (?,?,?,?,?,1)")
-                .bind(chunk.id.0.to_vec()).bind(chunk.plain).bind(pack.id.to_vec()).bind(chunk.offset).bind(chunk.stored)
-                .execute(&mut *tx).await?;
+        for batch in pack.chunks.chunks(LOOKUP_BATCH) {
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new("INSERT INTO ow_dedup_chunks (digest,plain_bytes,pack_id,pack_offset,stored_bytes,reference_count) ");
+            query.push_values(batch, |mut row, chunk| {
+                row.push_bind(chunk.id.0.to_vec())
+                    .push_bind(chunk.plain)
+                    .push_bind(pack.id.to_vec())
+                    .push_bind(chunk.offset)
+                    .push_bind(chunk.stored)
+                    .push_bind(1u64);
+            });
+            query.build().execute(&mut *tx).await?;
         }
         let result = sqlx::query(
             "UPDATE ow_dedup_packs SET state='committed' WHERE id=? AND state='pending'",

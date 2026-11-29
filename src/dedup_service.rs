@@ -3,7 +3,7 @@
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -225,6 +225,15 @@ fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
     }
     Ok(hasher.finalize().into())
 }
+fn same_source(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
@@ -299,6 +308,9 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         last_pressure: Instant::now(),
     };
     let before = file_hash(&mut input)?;
+    if !same_source(&metadata, &input.inner.metadata()?) {
+        anyhow::bail!("source changed during hashing");
+    }
     input.seek(SeekFrom::Start(0))?;
     let mut spool = Staging::create_with_reserve(
         &settings.staging_root,
@@ -316,8 +328,7 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         max_unpacked_bytes: settings.max_unpacked,
     };
     let manifest = prepare_zip(&mut input, params, 1, limits, &mut spool)?;
-    let after = file_hash(&mut input)?;
-    if before != after || input.inner.metadata()?.len() != metadata.len() {
+    if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during processing");
     }
     Ok(Prepared {
@@ -447,5 +458,22 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     tokio::select! {
         result = worker => result,
         result = axum::serve(listener, router) => { result?; Ok(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_source;
+
+    #[test]
+    fn source_identity_detects_same_size_content_changes() {
+        let path = std::env::temp_dir().join(format!("ow-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"before").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(&path, b"after!").unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert!(!same_source(&before, &after));
+        std::fs::remove_file(path).unwrap();
     }
 }

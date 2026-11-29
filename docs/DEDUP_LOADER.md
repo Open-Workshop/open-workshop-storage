@@ -36,8 +36,9 @@ at least every 90 seconds; a stale heartbeat or `disk_paused=1` pauses work.
 On storage, an exclusive staging lock lets the Loader remove its own stale
 `ow-dedup-<uuid>.spool` files after a crash.
 
-The original file is only opened for reading; its hash is checked before and
-after ingestion. Chunks are individually compressed; metadata is in MySQL,
+The original file is only opened for reading; its hash is calculated once and
+its inode, size and nanosecond modification/change times are checked throughout
+ingestion. Chunks are individually compressed; metadata is in MySQL,
 frame packs are in S3. Uploads are registered as pending, read back and hashed;
 chunk references, manifest, pack state and job completion are committed in one
 database transaction. A crash may leave pending S3 objects or spool files.

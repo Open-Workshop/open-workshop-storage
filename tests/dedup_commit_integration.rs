@@ -103,6 +103,72 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         .await?
         .iter()
         .any(|v| v.game.as_deref() == Some("2")));
+    // Cross the 300-row SQL batch boundary for both new and reused chunks.
+    let namespace = uuid::Uuid::new_v4().to_string();
+    let mut first_ids = Vec::new();
+    for n in 1..=2u8 {
+        let key = format!("test/{namespace}/batch-{n}");
+        let id = queue
+            .enqueue(&key, "batch.zip", &serde_json::json!({}))
+            .await?;
+        let job = worker.next().await?.unwrap();
+        assert_eq!(job.id, id);
+        let mut spool = Staging::create(&root, 1024 * 1024)?;
+        let mut files = Vec::new();
+        for i in 0..310 {
+            let content = format!("{namespace}-unique-file-{i}");
+            let file = prepare_file(
+                format!("{i}.txt"),
+                content.as_bytes(),
+                params,
+                1,
+                &mut spool,
+            )?;
+            if n == 1 {
+                first_ids.push(file.chunks[0].id);
+            }
+            files.push(ArchiveFile {
+                content: file,
+                unix_mode: 0o100644,
+                zip_datetime: [2026, 11, 29, 0, 0, 0],
+            });
+        }
+        let manifest = ArchiveManifest {
+            version: 1,
+            chunker: "fastcdc-2020".into(),
+            parameters: [32768, 131072, 524288],
+            compression: "zstd-independent-frames".into(),
+            new_chunks_compression_level: Some(1),
+            files,
+            directories: vec![],
+            directory_metadata: vec![],
+        };
+        commit_archive(
+            &mut worker,
+            &store,
+            &job,
+            &manifest,
+            [n + 2; 32],
+            5000,
+            &mut spool,
+            1024 * 1024,
+        )
+        .await?;
+        let count: u64 =
+            sqlx::query_scalar("SELECT new_chunks FROM ow_dedup_archives WHERE object_key=?")
+                .bind(key.as_bytes())
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, if n == 1 { 310 } else { 0 });
+    }
+    for id in [first_ids[0], first_ids[299], first_ids[309]] {
+        let refs: u64 =
+            sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+                .bind(id.0.to_vec())
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(refs, 2);
+    }
     worker.shutdown().await?;
     std::fs::remove_dir(root)?;
     Ok(())
