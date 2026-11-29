@@ -10,14 +10,44 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     };
     let queue = Queue::open(&url, "ow_dedup_integration_test").await?;
     let pool = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE, updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE object_key LIKE 'test/%'")
         .execute(&pool)
         .await?;
     let token = uuid::Uuid::new_v4().to_string();
     let request_id = uuid::Uuid::new_v4();
-    let duplicate = queue.enqueue_with_id(&format!("test/{token}-idempotent"), "sample.zip", &serde_json::json!({}), request_id).await?;
-    assert_eq!(duplicate, queue.enqueue_with_id(&format!("test/{token}-idempotent"), "sample.zip", &serde_json::json!({}), request_id).await?);
-    assert!(queue.enqueue_with_id("different", "sample.zip", &serde_json::json!({}), request_id).await.is_err());
+    let duplicate = queue
+        .enqueue_with_id(
+            &format!("test/{token}-idempotent"),
+            "sample.zip",
+            &serde_json::json!({}),
+            request_id,
+        )
+        .await?;
+    assert_eq!(
+        duplicate,
+        queue
+            .enqueue_with_id(
+                &format!("test/{token}-idempotent"),
+                "sample.zip",
+                &serde_json::json!({}),
+                request_id
+            )
+            .await?
+    );
+    assert!(queue
+        .enqueue_with_id(
+            "different",
+            "sample.zip",
+            &serde_json::json!({}),
+            request_id
+        )
+        .await
+        .is_err());
     // Consume the idempotence test job before checking the next request.
     let mut first = queue.worker().await?;
     assert_eq!(first.next().await?.unwrap().id, duplicate);
@@ -32,6 +62,22 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
         .await?;
     let mut worker = queue.worker().await?;
     assert!(queue.worker().await.is_err());
+    sqlx::query("UPDATE ow_dedup_control SET disk_paused=TRUE WHERE id=1")
+        .execute(&pool)
+        .await?;
+    assert!(worker.next().await?.is_none());
+    sqlx::query("UPDATE ow_dedup_control SET disk_paused=FALSE WHERE id=1")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET updated_at=CURRENT_TIMESTAMP()-INTERVAL 2 MINUTE WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(worker.next().await?.is_none());
+    sqlx::query("UPDATE ow_dedup_control SET updated_at=CURRENT_TIMESTAMP() WHERE id=1")
+        .execute(&pool)
+        .await?;
     let job = worker.next().await?.expect("enqueued job");
     assert_eq!(job.id, id);
     assert_eq!(job.status, "running");

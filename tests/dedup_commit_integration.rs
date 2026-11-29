@@ -16,6 +16,11 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
     };
     let queue = Queue::open(&url, "ow_dedup_integration_test").await?;
     let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE, updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE object_key LIKE 'test/%'")
         .execute(&db)
         .await?;
@@ -93,7 +98,11 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
     assert!(stats.archives >= 2);
     assert!(stats.unique_chunks >= 1);
     assert!(stats.committed_packs >= 1);
-    assert!(queue.game_stats().await?.iter().any(|v| v.game.as_deref() == Some("2")));
+    assert!(queue
+        .game_stats()
+        .await?
+        .iter()
+        .any(|v| v.game.as_deref() == Some("2")));
     worker.shutdown().await?;
     std::fs::remove_dir(root)?;
     Ok(())

@@ -26,6 +26,10 @@ pub struct Worker {
     lock_name: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("dedup processing paused because the database server is low on disk space")]
+pub struct StoragePaused;
+
 #[derive(serde::Serialize)]
 pub struct StorageStats {
     pub archives: u64,
@@ -142,6 +146,10 @@ impl Queue {
             new_chunks BIGINT UNSIGNED NOT NULL, new_plain_bytes BIGINT UNSIGNED NOT NULL,\
             new_stored_bytes BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
             ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_control (id TINYINT UNSIGNED PRIMARY KEY, disk_paused BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("INSERT IGNORE INTO ow_dedup_control (id,disk_paused) VALUES (1,FALSE)")
+            .execute(&pool)
+            .await?;
         Ok(Self {
             pool,
             lock_name: format!("ow_dedup_worker:{expected_database}"),
@@ -154,7 +162,8 @@ impl Queue {
         source: &str,
         attributes: &serde_json::Value,
     ) -> anyhow::Result<String> {
-        self.enqueue_with_id(object_key, source, attributes, uuid::Uuid::new_v4()).await
+        self.enqueue_with_id(object_key, source, attributes, uuid::Uuid::new_v4())
+            .await
     }
 
     pub async fn enqueue_with_id(
@@ -186,8 +195,14 @@ impl Queue {
         .bind(attributes.to_string())
         .execute(&self.pool)
         .await?;
-        let stored = self.get(&id).await?.ok_or_else(|| anyhow::anyhow!("enqueued job disappeared"))?;
-        if stored.object_key != object_key || stored.source != source || stored.attributes != *attributes {
+        let stored = self
+            .get(&id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("enqueued job disappeared"))?;
+        if stored.object_key != object_key
+            || stored.source != source
+            || stored.attributes != *attributes
+        {
             anyhow::bail!("request ID already belongs to a different job");
         }
         Ok(id)
@@ -225,8 +240,17 @@ impl Queue {
 
     pub async fn game_stats(&self) -> anyhow::Result<Vec<GameStats>> {
         let rows = sqlx::query("SELECT CAST(JSON_UNQUOTE(JSON_EXTRACT(attributes,'$.game')) AS CHAR CHARACTER SET utf8mb4) AS game, COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source_bytes, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical_bytes, CAST(COALESCE(SUM(new_stored_bytes),0) AS UNSIGNED) AS new_stored_bytes FROM ow_dedup_archives GROUP BY game ORDER BY game").fetch_all(&self.pool).await?;
-        rows.into_iter().map(|row| Ok(GameStats { game: row.try_get("game")?, archives: row.try_get::<i64,_>("n")? as u64,
-            source_bytes: row.try_get("source_bytes")?, logical_bytes: row.try_get("logical_bytes")?, new_stored_bytes: row.try_get("new_stored_bytes")? })).collect()
+        rows.into_iter()
+            .map(|row| {
+                Ok(GameStats {
+                    game: row.try_get("game")?,
+                    archives: row.try_get::<i64, _>("n")? as u64,
+                    source_bytes: row.try_get("source_bytes")?,
+                    logical_bytes: row.try_get("logical_bytes")?,
+                    new_stored_bytes: row.try_get("new_stored_bytes")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn worker(&self) -> anyhow::Result<Worker> {
@@ -243,7 +267,7 @@ impl Queue {
         }
         // Only the lock owner can recover jobs interrupted by a previous process.
         sqlx::query(
-            "UPDATE ow_dedup_jobs SET status='queued', started_at=NULL WHERE status='running'",
+            "UPDATE ow_dedup_jobs SET status=IF(attempts>=3,'failed','queued'), error=IF(attempts>=3,'interrupted repeatedly; manual review required',error), started_at=NULL WHERE status='running'",
         )
         .execute(&mut *connection)
         .await?;
@@ -267,6 +291,13 @@ fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
 }
 
 impl Worker {
+    async fn disk_paused(&mut self) -> anyhow::Result<bool> {
+        let value: i8 = sqlx::query_scalar("SELECT (disk_paused OR TIMESTAMPDIFF(SECOND,updated_at,CURRENT_TIMESTAMP()) > 90) FROM ow_dedup_control WHERE id=1")
+            .fetch_one(&mut *self.connection)
+            .await?;
+        Ok(value != 0)
+    }
+
     pub(crate) async fn assert_lock(&mut self) -> anyhow::Result<()> {
         let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = CONNECTION_ID()")
             .bind(&self.lock_name)
@@ -275,9 +306,15 @@ impl Worker {
         if owns != Some(1) {
             anyhow::bail!("dedup worker lost its database lock");
         }
+        if self.disk_paused().await? {
+            return Err(StoragePaused.into());
+        }
         Ok(())
     }
     pub async fn next(&mut self) -> anyhow::Result<Option<Job>> {
+        if self.disk_paused().await? {
+            return Ok(None);
+        }
         let mut tx = self.connection.begin().await?;
         let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE")
             .fetch_optional(&mut *tx).await?;

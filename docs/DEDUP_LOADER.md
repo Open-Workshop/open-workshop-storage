@@ -11,6 +11,9 @@ fall back to the old HTTP listener when configuration is missing. The new mode
 exposes only a mode-0600 Unix socket (no TCP listener): `POST /jobs` accepts
 `object_key`, `source` relative to `OW_DEDUP_SOURCE_ROOT`, and a JSON object
 `attributes`; `GET /jobs/{id}` reports status and `GET /stats` returns totals.
+An optional UUID `request_id` makes job submission idempotent. `/stats/games`
+groups by the `game` attribute; newly stored bytes are attributed to the game
+that introduced the blocks first, so this is not independent per-game savings.
 
 Required environment variables: `OW_DEDUP_SOCKET`, `OW_DEDUP_SOURCE_ROOT`,
 `OW_DEDUP_STAGING_ROOT`, `OW_DEDUP_DATABASE_URL`, `OW_DEDUP_DATABASE_NAME`,
@@ -28,13 +31,17 @@ delays. These safeguards do not replace a filesystem quota, external monitoring,
 or a test under real traffic. A separate S3 service must have its own I/O and
 memory limits. Reserve checks operate on the staging filesystem, so local S3
 data and staging should be on that same filesystem for the reserve to apply.
+The separate database-host disk guard must update `ow_dedup_control.updated_at`
+at least every 90 seconds; a stale heartbeat or `disk_paused=1` pauses work.
+On storage, an exclusive staging lock lets the Loader remove its own stale
+`ow-dedup-<uuid>.spool` files after a crash.
 
 The original file is only opened for reading; its hash is checked before and
 after ingestion. Chunks are individually compressed; metadata is in MySQL,
 frame packs are in S3. Uploads are registered as pending, read back and hashed;
 chunk references, manifest, pack state and job completion are committed in one
 database transaction. A crash may leave pending S3 objects or spool files.
-Automatic orphan cleanup, safe replacement/deletion, production monitoring,
+Automatic orphan-pack cleanup, safe replacement/deletion, production monitoring,
 backup and restoration still need implementation and testing.
 
 The dedup service must not run under the legacy Loader unit. Use a dedicated

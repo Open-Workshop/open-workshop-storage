@@ -25,7 +25,7 @@ use crate::{
     dedup_archive::{prepare_zip, ArchiveLimits},
     dedup_commit::commit_archive,
     dedup_experimental::{ArchiveManifest, ChunkParams},
-    dedup_queue::{Job, Queue, Worker},
+    dedup_queue::{Job, Queue, StoragePaused, Worker},
     dedup_staging::Staging,
 };
 
@@ -67,6 +67,9 @@ impl Settings {
         }
         let source_root = std::fs::canonicalize(required("OW_DEDUP_SOURCE_ROOT")?)?;
         let staging_root = std::fs::canonicalize(required("OW_DEDUP_STAGING_ROOT")?)?;
+        if std::fs::metadata(&staging_root)?.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("staging directory must be private");
+        }
         if source_root == staging_root
             || staging_root.starts_with(&source_root)
             || source_root.starts_with(&staging_root)
@@ -91,7 +94,11 @@ impl Settings {
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES", 16 * 1024 * 1024)?)?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND", 16 * 1024 * 1024)?,
         };
-        if settings.read_bytes_per_second == 0 || settings.staging_limit == 0 || settings.max_source == 0 || settings.max_unpacked == 0 {
+        if settings.read_bytes_per_second == 0
+            || settings.staging_limit == 0
+            || settings.max_source == 0
+            || settings.max_unpacked == 0
+        {
             anyhow::bail!("dedup limits must be nonzero");
         }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
@@ -99,7 +106,9 @@ impl Settings {
         }
         let endpoint = &settings.s3_endpoint;
         if !endpoint.starts_with("https://") {
-            let host = endpoint.strip_prefix("http://").and_then(|value| value.split([':', '/']).next());
+            let host = endpoint
+                .strip_prefix("http://")
+                .and_then(|value| value.split([':', '/']).next());
             if !matches!(host, Some("127.0.0.1" | "localhost")) {
                 anyhow::bail!("unencrypted S3 is allowed only on loopback");
             }
@@ -136,8 +145,15 @@ async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoRe
         )
             .into_response();
     }
-    match api.queue.enqueue_with_id(&req.object_key, &req.source, &req.attributes,
-        req.request_id.unwrap_or_else(uuid::Uuid::new_v4)).await
+    match api
+        .queue
+        .enqueue_with_id(
+            &req.object_key,
+            &req.source,
+            &req.attributes,
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
     {
         Ok(id) => (
             StatusCode::ACCEPTED,
@@ -176,7 +192,10 @@ async fn get_stats(State(api): State<Api>) -> impl IntoResponse {
 async fn get_game_stats(State(api): State<Api>) -> impl IntoResponse {
     match api.queue.game_stats().await {
         Ok(stats) => (StatusCode::OK, Json(serde_json::json!(stats))).into_response(),
-        Err(err) => { tracing::warn!(error=%err, "dedup game statistics failed"); StatusCode::INTERNAL_SERVER_ERROR.into_response() }
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup game statistics failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 fn safe_relative(value: &str) -> bool {
@@ -292,7 +311,7 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         max: 524288,
     };
     let limits = ArchiveLimits {
-        max_entries: 1_000_000,
+        max_entries: 100_000,
         max_file_bytes: settings.max_unpacked,
         max_unpacked_bytes: settings.max_unpacked,
     };
@@ -344,7 +363,12 @@ async fn worker_loop(
             Err(err) => {
                 tracing::warn!(job_id=%job.id, error=%err, "dedup job failed");
                 let detail = format!("{err:#}");
-                if detail.contains("disk reserve reached") {
+                let backend_failure = err.chain().any(|cause| {
+                    cause.is::<object_store::Error>()
+                        || cause.is::<sqlx::Error>()
+                        || cause.is::<StoragePaused>()
+                });
+                if detail.contains("disk reserve reached") || backend_failure {
                     worker.defer(&job.id, &detail).await?;
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 } else {
@@ -356,6 +380,14 @@ async fn worker_loop(
 }
 
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
+    // Protect the private staging directory across databases or accidental
+    // second processes before removing only files that this Loader can create.
+    let staging_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(settings.staging_root.join(".loader.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&staging_lock)?;
     // A private runtime directory allows safe recovery of a stale socket after
     // a crash. Never remove a regular file, symlink or a listening socket.
     if let Ok(meta) = std::fs::symlink_metadata(&settings.socket) {
@@ -378,6 +410,20 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     }
     let queue = Queue::open(&settings.database_url, &settings.database_name).await?;
     let worker = queue.worker().await?;
+    for entry in std::fs::read_dir(&settings.staging_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name
+            .strip_prefix("ow-dedup-")
+            .and_then(|n| n.strip_suffix(".spool"))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(id).is_ok() && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
     let allow_http = settings.s3_endpoint.starts_with("http://");
     let store = AmazonS3Builder::new()
         .with_endpoint(&settings.s3_endpoint)
