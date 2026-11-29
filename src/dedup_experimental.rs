@@ -152,3 +152,73 @@ fn validate_path(path: &str) -> Result<(), PrepareError> {
     }
     Ok(())
 }
+
+/// Physical position of a complete compressed frame inside an immutable pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkLocation {
+    pub pack_key: String,
+    pub offset: u64,
+    pub stored_size: u32,
+}
+
+/// A range that preserves the order of frames in the requested manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackedRange {
+    pub pack_key: String,
+    pub offset: u64,
+    pub stored_size: u64,
+}
+
+/// Combine adjacent frames from the same pack without reordering them. Ranges
+/// must be fetched in order; the returned byte stream consists of complete
+/// Zstandard frames. The cap bounds read-ahead memory when a caller buffers a
+/// complete range. This is a planning primitive, not yet a live S3 client.
+pub fn plan_packed_ranges(
+    chunks: &[ChunkLocation],
+    max_range_bytes: u64,
+) -> Result<Vec<PackedRange>, RangeError> {
+    if max_range_bytes == 0 {
+        return Err(RangeError::InvalidLimit);
+    }
+    let mut planned: Vec<PackedRange> = Vec::new();
+    for chunk in chunks {
+        let size = u64::from(chunk.stored_size);
+        if chunk.pack_key.is_empty() || size == 0 || size > max_range_bytes {
+            return Err(RangeError::InvalidLocation);
+        }
+        let _end = chunk.offset.checked_add(size).ok_or(RangeError::Overflow)?;
+        if let Some(previous) = planned.last_mut() {
+            let previous_end = previous
+                .offset
+                .checked_add(previous.stored_size)
+                .ok_or(RangeError::Overflow)?;
+            let combined_size = previous
+                .stored_size
+                .checked_add(size)
+                .ok_or(RangeError::Overflow)?;
+            if previous.pack_key == chunk.pack_key
+                && previous_end == chunk.offset
+                && combined_size <= max_range_bytes
+            {
+                previous.stored_size = combined_size;
+                continue;
+            }
+        }
+        planned.push(PackedRange {
+            pack_key: chunk.pack_key.clone(),
+            offset: chunk.offset,
+            stored_size: size,
+        });
+    }
+    Ok(planned)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RangeError {
+    #[error("range limit must be greater than zero")]
+    InvalidLimit,
+    #[error("invalid chunk location or chunk larger than the range limit")]
+    InvalidLocation,
+    #[error("chunk range offset or length overflow")]
+    Overflow,
+}

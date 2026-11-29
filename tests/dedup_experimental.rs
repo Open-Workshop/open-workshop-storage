@@ -174,3 +174,52 @@ fn small_insertion_reuses_unmodified_content_defined_chunks() {
     assert!(store.writes > previous_writes);
     assert_eq!(restore(&second, &store), edited);
 }
+
+#[test]
+fn planned_ranges_coalesce_only_adjacent_frames_without_reordering() {
+    use open_workshop_storage::dedup_experimental::{
+        plan_packed_ranges, ChunkLocation, PackedRange,
+    };
+    let chunk = |pack: &str, offset, size| ChunkLocation {
+        pack_key: pack.into(),
+        offset,
+        stored_size: size,
+    };
+    let chunks = vec![
+        chunk("one", 0, 10),
+        chunk("one", 10, 20),
+        chunk("one", 80, 15),
+        chunk("two", 95, 10),
+        chunk("one", 0, 10),
+    ];
+    let range = |pack: &str, offset, size| PackedRange {
+        pack_key: pack.into(),
+        offset,
+        stored_size: size,
+    };
+    assert_eq!(
+        plan_packed_ranges(&chunks, 100).unwrap(),
+        vec![
+            range("one", 0, 30),
+            range("one", 80, 15),
+            range("two", 95, 10),
+            range("one", 0, 10),
+        ]
+    );
+    assert_eq!(plan_packed_ranges(&chunks, 25).unwrap().len(), 5);
+}
+
+#[test]
+fn planned_ranges_reject_invalid_and_overflowing_locations() {
+    use open_workshop_storage::dedup_experimental::{plan_packed_ranges, ChunkLocation};
+    let chunk = |pack: &str, offset, size| ChunkLocation {
+        pack_key: pack.into(),
+        offset,
+        stored_size: size,
+    };
+    assert!(plan_packed_ranges(&[], 0).is_err());
+    assert!(plan_packed_ranges(&[chunk("", 0, 1)], 10).is_err());
+    assert!(plan_packed_ranges(&[chunk("pack", 0, 0)], 10).is_err());
+    assert!(plan_packed_ranges(&[chunk("pack", 0, 11)], 10).is_err());
+    assert!(plan_packed_ranges(&[chunk("pack", u64::MAX, 1)], 10).is_err());
+}
