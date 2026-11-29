@@ -46,3 +46,8 @@ utoipa-swagger-ui = "10.0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[[bin]]
+name = "dedup_prepare_local"
+path = "src/bin/dedup_prepare_local.rs"
+required-features = ["dedup-experimental"]
