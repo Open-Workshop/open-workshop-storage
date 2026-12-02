@@ -243,6 +243,7 @@ fn sample_archive_manifest() -> open_workshop_storage::dedup_experimental::Archi
             },
             unix_mode: 33188,
             zip_datetime: [2026, 11, 29, 17, 30, 0],
+            source_metrics: None,
         }],
         directories: vec!["assets".into()],
         directory_metadata: vec![],

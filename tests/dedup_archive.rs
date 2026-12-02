@@ -47,6 +47,7 @@ fn zip_files(names: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
+    use sha2::{Digest, Sha256};
     let original = zip_files(&[
         ("one.txt", b"hello"),
         ("nested/two.txt", b"hello"),
@@ -68,6 +69,29 @@ fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
         b"hello"
     );
     assert!(manifest.files[2].content.chunks.is_empty());
+    assert_eq!(manifest.version, 3);
+    let zip = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
+    for (index, expected) in [b"hello".as_slice(), b"hello", b""].iter().enumerate() {
+        let metrics = manifest.files[index].source_metrics.as_ref().unwrap();
+        assert_eq!(
+            metrics.sha256.as_slice(),
+            Sha256::digest(expected).as_slice()
+        );
+        let entry = zip.file_names().nth(index).unwrap().to_owned();
+        let mut reader = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
+        let source = reader.by_name(&entry).unwrap();
+        assert_eq!(metrics.zip_compressed_bytes, source.compressed_size());
+        assert_eq!(metrics.zip_crc32, source.crc32());
+        assert_eq!(metrics.zip_method, 8);
+    }
+    let encoded =
+        open_workshop_storage::dedup_experimental::encode_archive_manifest(&manifest, 1_000_000)
+            .unwrap();
+    assert_eq!(
+        open_workshop_storage::dedup_experimental::decode_archive_manifest(&encoded, 1_000_000)
+            .unwrap(),
+        manifest
+    );
 }
 
 #[test]
@@ -205,7 +229,7 @@ fn symlink_target_is_preserved_without_following_it() {
         &mut Store::default(),
     )
     .unwrap();
-    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.version, 3);
     assert!(manifest.files.is_empty());
     assert_eq!(manifest.symlinks.len(), 1);
     assert_eq!(manifest.symlinks[0].path, "folder/global.lua");

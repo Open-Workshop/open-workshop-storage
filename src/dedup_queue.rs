@@ -59,7 +59,16 @@ pub struct GameStats {
     pub new_stored_bytes: u64,
 }
 
+#[derive(serde::Serialize)]
+pub struct QueueDepth {
+    pub queued_jobs: u64,
+    pub running_jobs: u64,
+}
+
 impl Queue {
+    pub(crate) fn read_pool(&self) -> MySqlPool {
+        self.pool.clone()
+    }
     /// Only a separately named database may be used. This prevents a typo from
     /// creating new tables in the old application database.
     pub async fn open(url: &str, expected_database: &str) -> anyhow::Result<Self> {
@@ -123,7 +132,8 @@ impl Queue {
             id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
             state ENUM('pending','committed') NOT NULL, stored_bytes BIGINT UNSIGNED NOT NULL,\
             frame_count BIGINT UNSIGNED NOT NULL, sha256 BINARY(32) NOT NULL,\
-            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            KEY pending_age (state,created_at)\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
@@ -146,6 +156,48 @@ impl Queue {
             new_chunks BIGINT UNSIGNED NOT NULL, new_plain_bytes BIGINT UNSIGNED NOT NULL,\
             new_stored_bytes BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
             ) ENGINE=InnoDB").execute(&pool).await?;
+        // Per-ingest counters are small and remain separate from the compact
+        // content manifest. Older archives legitimately have no metrics row.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_ingest_metrics (\
+            object_key VARBINARY(512) PRIMARY KEY, job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            hash_ms BIGINT UNSIGNED NOT NULL, prepare_ms BIGINT UNSIGNED NOT NULL,\
+            source_read_bytes BIGINT UNSIGNED NOT NULL, source_read_calls BIGINT UNSIGNED NOT NULL,\
+            source_seek_calls BIGINT UNSIGNED NOT NULL, staged_bytes BIGINT UNSIGNED NOT NULL,\
+            staged_chunks BIGINT UNSIGNED NOT NULL, manifest_bytes BIGINT UNSIGNED NOT NULL,\
+            s3_put_ms BIGINT UNSIGNED NOT NULL, s3_verify_ms BIGINT UNSIGNED NOT NULL,\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_lookup_metrics (\
+            object_key VARBINARY(512) PRIMARY KEY, batches BIGINT UNSIGNED NOT NULL,\
+            checked_chunks BIGINT UNSIGNED NOT NULL, existing_chunks BIGINT UNSIGNED NOT NULL,\
+            existing_plain_bytes BIGINT UNSIGNED NOT NULL, lookup_ms BIGINT UNSIGNED NOT NULL,\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_job_attempts (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, attempt INT UNSIGNED NOT NULL,\
+            status ENUM('running','complete','failed','deferred','interrupted') NOT NULL,\
+            started_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), finished_at TIMESTAMP(6) NULL,\
+            error TEXT NULL, PRIMARY KEY(job_id,attempt), KEY by_status(status,started_at),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_batches (\
+            id BINARY(16) PRIMARY KEY, archives INT UNSIGNED NOT NULL,\
+            packs INT UNSIGNED NOT NULL, new_chunks BIGINT UNSIGNED NOT NULL,\
+            new_stored_bytes BIGINT UNSIGNED NOT NULL, s3_put_ms BIGINT UNSIGNED NOT NULL,\
+            s3_verify_ms BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_batch_items (\
+            object_key VARBINARY(512) PRIMARY KEY, batch_id BINARY(16) NOT NULL,\
+            batch_reused_chunks BIGINT UNSIGNED NOT NULL, batch_reused_plain_bytes BIGINT UNSIGNED NOT NULL,\
+            KEY by_batch(batch_id), FOREIGN KEY (batch_id) REFERENCES ow_dedup_batches(id),\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_storage_identity (id TINYINT UNSIGNED PRIMARY KEY, endpoint VARBINARY(1024) NOT NULL, bucket VARBINARY(255) NOT NULL, region VARBINARY(255) NOT NULL) ENGINE=InnoDB")
+            .execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_control (id TINYINT UNSIGNED PRIMARY KEY, disk_paused BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB").execute(&pool).await?;
         sqlx::query("INSERT IGNORE INTO ow_dedup_control (id,disk_paused) VALUES (1,FALSE)")
             .execute(&pool)
@@ -214,6 +266,14 @@ impl Queue {
         row.map(row_to_job).transpose()
     }
 
+    /// An explicit operator retry preserves the stable job ID and attempt
+    /// history; it cannot change or republish a completed job.
+    pub async fn retry_failed(&self, id: &str) -> anyhow::Result<Option<Job>> {
+        sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
+            .bind(id).execute(&self.pool).await?;
+        self.get(id).await
+    }
+
     /// Aggregate committed records; does not scan S3 or original archives.
     pub async fn stats(&self) -> anyhow::Result<StorageStats> {
         let archives = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical, CAST(COALESCE(SUM(chunk_occurrences),0) AS UNSIGNED) AS occurrences FROM ow_dedup_archives").fetch_one(&self.pool).await?;
@@ -238,6 +298,27 @@ impl Queue {
         })
     }
 
+    /// The migrator polls this frequently. Use the status index and do not
+    /// scan the potentially millions of archive, pack or chunk records.
+    pub async fn queue_depth(&self) -> anyhow::Result<QueueDepth> {
+        let rows = sqlx::query("SELECT CAST(status AS CHAR) AS status, COUNT(*) AS n FROM ow_dedup_jobs WHERE status IN ('queued','running') GROUP BY status")
+            .fetch_all(&self.pool).await?;
+        let mut depth = QueueDepth {
+            queued_jobs: 0,
+            running_jobs: 0,
+        };
+        for row in rows {
+            let status: String = row.try_get("status")?;
+            let count = row.try_get::<i64, _>("n")? as u64;
+            match status.as_str() {
+                "queued" => depth.queued_jobs = count,
+                "running" => depth.running_jobs = count,
+                _ => anyhow::bail!("unexpected queue status"),
+            }
+        }
+        Ok(depth)
+    }
+
     pub async fn game_stats(&self) -> anyhow::Result<Vec<GameStats>> {
         let rows = sqlx::query("SELECT CAST(JSON_UNQUOTE(JSON_EXTRACT(attributes,'$.game')) AS CHAR CHARACTER SET utf8mb4) AS game, COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source_bytes, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical_bytes, CAST(COALESCE(SUM(new_stored_bytes),0) AS UNSIGNED) AS new_stored_bytes FROM ow_dedup_archives GROUP BY game ORDER BY game").fetch_all(&self.pool).await?;
         rows.into_iter()
@@ -253,7 +334,7 @@ impl Queue {
             .collect()
     }
 
-    pub async fn worker(&self) -> anyhow::Result<Worker> {
+    async fn acquire_worker(&self) -> anyhow::Result<Worker> {
         let mut connection = self.pool.acquire().await?;
         // Advisory locks belong to the connection. Never return this connection
         // to the pool with a lock held, even on an error or dropped worker.
@@ -265,16 +346,29 @@ impl Queue {
         if result != Some(1) {
             anyhow::bail!("another dedup worker already owns the queue");
         }
-        // Only the lock owner can recover jobs interrupted by a previous process.
-        sqlx::query(
-            "UPDATE ow_dedup_jobs SET status=IF(attempts>=3,'failed','queued'), error=IF(attempts>=3,'interrupted repeatedly; manual review required',error), started_at=NULL WHERE status='running'",
-        )
-        .execute(&mut *connection)
-        .await?;
         Ok(Worker {
             connection,
             lock_name: self.lock_name.clone(),
         })
+    }
+
+    pub async fn worker(&self) -> anyhow::Result<Worker> {
+        let mut worker = self.acquire_worker().await?;
+        worker.recover_interrupted().await?;
+        Ok(worker)
+    }
+
+    /// Validate the database's S3 identity before recovering or claiming jobs.
+    pub async fn worker_for_storage(
+        &self,
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+    ) -> anyhow::Result<Worker> {
+        let mut worker = self.acquire_worker().await?;
+        worker.bind_storage(endpoint, bucket, region).await?;
+        worker.recover_interrupted().await?;
+        Ok(worker)
     }
 }
 
@@ -291,6 +385,67 @@ fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
 }
 
 impl Worker {
+    async fn recover_interrupted(&mut self) -> anyhow::Result<()> {
+        let mut tx = self.connection.begin().await?;
+        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='interrupted',a.finished_at=CURRENT_TIMESTAMP(6),a.error='worker interrupted' WHERE j.status='running' AND a.status='running'")
+            .execute(&mut *tx).await?;
+        // Transient S3 failures also increment attempts. Only consecutive
+        // worker interruptions indicate a repeatedly crashing job.
+        sqlx::query("UPDATE ow_dedup_jobs j SET status=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'failed','queued'), error=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'interrupted repeatedly; manual review required',error), started_at=NULL WHERE j.status='running'")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn bind_storage(
+        &mut self,
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+    ) -> anyhow::Result<()> {
+        let endpoint = endpoint.trim_end_matches('/');
+        if endpoint.is_empty()
+            || endpoint.len() > 1024
+            || bucket.is_empty()
+            || bucket.len() > 255
+            || region.is_empty()
+            || region.len() > 255
+            || endpoint.contains(['@', '?', '#'])
+        {
+            anyhow::bail!("invalid S3 storage identity");
+        }
+        let current =
+            sqlx::query("SELECT endpoint,bucket,region FROM ow_dedup_storage_identity WHERE id=1")
+                .fetch_optional(&mut *self.connection)
+                .await?;
+        if let Some(row) = current {
+            let stored_endpoint: Vec<u8> = row.try_get("endpoint")?;
+            let stored_bucket: Vec<u8> = row.try_get("bucket")?;
+            let stored_region: Vec<u8> = row.try_get("region")?;
+            if stored_endpoint != endpoint.as_bytes()
+                || stored_bucket != bucket.as_bytes()
+                || stored_region != region.as_bytes()
+            {
+                anyhow::bail!("dedup database is bound to a different S3 storage identity");
+            }
+            return Ok(());
+        }
+        let nonempty: i8 = sqlx::query_scalar("SELECT (EXISTS(SELECT 1 FROM ow_dedup_archives LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_chunks LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_packs LIMIT 1))")
+            .fetch_one(&mut *self.connection).await?;
+        if nonempty != 0 {
+            anyhow::bail!("dedup database contains data but has no S3 identity; verify and bind it explicitly before use");
+        }
+        sqlx::query(
+            "INSERT INTO ow_dedup_storage_identity (id,endpoint,bucket,region) VALUES (1,?,?,?)",
+        )
+        .bind(endpoint.as_bytes())
+        .bind(bucket.as_bytes())
+        .bind(region.as_bytes())
+        .execute(&mut *self.connection)
+        .await?;
+        Ok(())
+    }
+
     async fn disk_paused(&mut self) -> anyhow::Result<bool> {
         let value: i8 = sqlx::query_scalar("SELECT (disk_paused OR TIMESTAMPDIFF(SECOND,updated_at,CURRENT_TIMESTAMP()) > 90) FROM ow_dedup_control WHERE id=1")
             .fetch_one(&mut *self.connection)
@@ -325,6 +480,13 @@ impl Worker {
         let mut job = row_to_job(row)?;
         sqlx::query("UPDATE ow_dedup_jobs SET status='running', attempts=attempts+1, started_at=CURRENT_TIMESTAMP(6), error=NULL WHERE id=?")
             .bind(&job.id).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO ow_dedup_job_attempts (job_id,attempt,status) VALUES (?,?,'running')",
+        )
+        .bind(&job.id)
+        .bind(job.attempts + 1)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         job.status = "running".into();
         job.attempts += 1;
@@ -333,21 +495,29 @@ impl Worker {
     }
 
     pub async fn finish(&mut self, id: &str, error: Option<&str>) -> anyhow::Result<()> {
+        let mut tx = self.connection.begin().await?;
         let result = sqlx::query("UPDATE ow_dedup_jobs SET status=?, error=?, finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
             .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id)
-            .execute(&mut *self.connection).await?;
+            .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             anyhow::bail!("job is not running");
         }
+        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status=?,a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
+            .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub async fn defer(&mut self, id: &str, reason: &str) -> anyhow::Result<()> {
+        let mut tx = self.connection.begin().await?;
         let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running'")
-            .bind(reason).bind(id).execute(&mut *self.connection).await?;
+            .bind(reason).bind(id).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             anyhow::bail!("job is not running");
         }
+        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='deferred',a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
+            .bind(reason).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 

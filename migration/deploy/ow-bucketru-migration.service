@@ -1,0 +1,24 @@
+[Unit]
+Description=Open Workshop catalog migration to Bucket.ru
+Requires=ow-bucketru-loader.service
+After=ow-bucketru-loader.service ow-dedup-mysql-tunnel.service
+
+[Service]
+Type=simple
+User=ow-dedup-loader
+Group=ow-dedup-loader
+EnvironmentFile=/etc/ow-dedup/migration.env
+Environment=OW_DEDUP_SOCKET=/run/ow-bucketru-loader/loader.sock
+Environment=OW_DEDUP_SOURCE_ROOT=/var/www/open-workshop-storage/storage/archive/mods
+ExecStart=/usr/bin/python3 -u /var/www/open-workshop-storage/migration/migrate_catalog.py watch --run-id bucketru-20261202 --auto-plan
+Restart=on-failure
+RestartSec=30
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

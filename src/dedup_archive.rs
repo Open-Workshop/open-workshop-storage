@@ -3,12 +3,26 @@
 //! It only prepares content and metadata; committing data to persistent storage
 //! must be handled separately and atomically by the storage adapter.
 
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::dedup_experimental::{
     prepare_file, ArchiveDirectoryMetadata, ArchiveFile, ArchiveManifest, ArchiveSymlink,
-    ChunkParams, ChunkSink, ManifestCodecError, PrepareError,
+    ChunkParams, ChunkSink, ManifestCodecError, PrepareError, SourceFileMetrics,
 };
+
+struct HashingReader<R> {
+    inner: R,
+    sha256: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sha256.update(&buf[..n]);
+        Ok(n)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ArchiveLimits {
@@ -119,7 +133,7 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         return Err(ArchiveError::DuplicateNames);
     }
     let mut manifest = ArchiveManifest {
-        version: 1,
+        version: 3,
         chunker: "fastcdc-2020".into(),
         parameters: [params.min as u32, params.average as u32, params.max as u32],
         compression: "zstd-independent-frames".into(),
@@ -189,7 +203,6 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             if target.len() as u64 != declared || target.contains(&0) {
                 return Err(ArchiveError::UnsupportedFileType);
             }
-            manifest.version = 2;
             manifest.symlinks.push(ArchiveSymlink {
                 path,
                 target,
@@ -199,13 +212,15 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             continue;
         }
         let max_read = declared.checked_add(1).ok_or(ArchiveError::Limit)?;
-        let content = prepare_file(
-            path,
-            (&mut entry).take(max_read),
-            params,
-            compression_level,
-            sink,
-        )?;
+        let compressed_bytes = entry.compressed_size();
+        let crc32 = entry.crc32();
+        #[allow(deprecated)]
+        let method = entry.compression().to_u16();
+        let mut hashing = HashingReader {
+            inner: (&mut entry).take(max_read),
+            sha256: Sha256::new(),
+        };
+        let content = prepare_file(path, &mut hashing, params, compression_level, sink)?;
         if content.plain_size != declared {
             return Err(ArchiveError::Limit);
         }
@@ -213,8 +228,17 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             content,
             unix_mode: mode,
             zip_datetime: timestamp,
+            source_metrics: Some(SourceFileMetrics {
+                sha256: hashing.sha256.finalize().into(),
+                zip_compressed_bytes: compressed_bytes,
+                zip_crc32: crc32,
+                zip_method: method,
+            }),
         });
     }
+    // Nothing buffered by a sink may remain unpublished when preparation
+    // succeeds; on any error the entire temporary spool is discarded.
+    sink.finish()?;
     manifest.validate()?;
     Ok(manifest)
 }

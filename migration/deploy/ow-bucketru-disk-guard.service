@@ -1,0 +1,6 @@
+[Unit]
+Description=Protect MySQL free space during Bucket.ru migration
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ow-dedup/bucketru-disk-guard.sh

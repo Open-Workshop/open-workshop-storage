@@ -1,6 +1,7 @@
 //! Publish a prepared archive to isolated S3 and MySQL storage.
 //! This module is not yet connected to the production loader.
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use bytes::Bytes;
 use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -9,7 +10,7 @@ use sqlx::{Acquire, MySql, QueryBuilder, Row};
 
 use crate::dedup_experimental::{encode_archive_manifest, ArchiveManifest, ChunkId};
 use crate::dedup_queue::{Job, Worker};
-use crate::dedup_staging::Staging;
+use crate::dedup_staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
@@ -20,10 +21,101 @@ struct NewChunk {
     plain: u32,
     offset: u64,
     stored: u32,
+    references: u64,
 }
 struct NewPack {
     id: [u8; 16],
     chunks: Vec<NewChunk>,
+}
+
+/// Counters measured while preparing the original; no source re-read required.
+#[derive(Clone, Debug, Default)]
+pub struct IngestMetrics {
+    pub hash_ms: u64,
+    pub prepare_ms: u64,
+    pub source_read_bytes: u64,
+    pub source_read_calls: u64,
+    pub source_seek_calls: u64,
+    pub lookup: LookupMetrics,
+}
+
+/// A bounded batch lets independent small archives share immutable S3 packs.
+/// Each archive remains a separate logical object and has its own manifest.
+pub struct BatchItem<'a> {
+    pub job: &'a Job,
+    pub manifest: &'a ArchiveManifest,
+    pub source_sha256: [u8; 32],
+    pub source_bytes: u64,
+    pub spool: &'a mut Staging,
+    pub metrics: &'a IngestMetrics,
+}
+
+#[derive(Default)]
+struct BatchArchiveStats {
+    blob: Vec<u8>,
+    logical: u64,
+    occurrences: u64,
+    distinct: u64,
+    new_chunks: u64,
+    new_plain: u64,
+    new_stored: u64,
+    batch_reused_chunks: u64,
+    batch_reused_plain: u64,
+}
+
+struct BatchChunk {
+    plain: u32,
+    references: u64,
+    owner: usize,
+}
+
+/// Remove only old, unreferenced uploads created by this Loader. The worker
+/// lock serializes this with ingest; a long grace period covers timed-out PUTs.
+pub async fn cleanup_abandoned_packs(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    grace_seconds: u64,
+    limit: u32,
+) -> anyhow::Result<u64> {
+    if grace_seconds < 86_400 || limit == 0 || limit > 100 {
+        anyhow::bail!("invalid pending-pack cleanup limits");
+    }
+    worker.assert_lock().await?;
+    let rows = sqlx::query("SELECT p.id,p.s3_key FROM ow_dedup_packs p WHERE p.state='pending' AND p.created_at<=DATE_SUB(CURRENT_TIMESTAMP(6),INTERVAL ? SECOND) AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id) ORDER BY p.created_at LIMIT ?")
+        .bind(grace_seconds).bind(limit).fetch_all(&mut *worker.connection).await?;
+    let mut removed = 0;
+    for row in rows {
+        worker.assert_lock().await?;
+        let id: Vec<u8> = row.try_get("id")?;
+        let key: Vec<u8> = row.try_get("s3_key")?;
+        let id = uuid::Uuid::from_slice(&id)?;
+        let key = std::str::from_utf8(&key)?;
+        if key != format!("packs/{id}") {
+            anyhow::bail!("refusing cleanup of unexpected pack key");
+        }
+        match store.delete(&Path::from(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Keep the row unless it is still pending and still unreferenced.
+        let result = sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=ow_dedup_packs.id)")
+            .bind(id.as_bytes().to_vec()).execute(&mut *worker.connection).await?;
+        if result.rows_affected() != 1 {
+            anyhow::bail!("pending pack state changed during cleanup");
+        }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+#[derive(Default)]
+struct UploadTimings {
+    put_ms: u64,
+    verify_ms: u64,
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Immutable pack keys are registered in MySQL before upload. A crash can
@@ -39,6 +131,7 @@ pub async fn commit_archive(
     source_bytes: u64,
     spool: &mut Staging,
     pack_limit: usize,
+    metrics: &IngestMetrics,
 ) -> anyhow::Result<()> {
     if pack_limit < 1024 * 1024 || pack_limit > 128 * 1024 * 1024 {
         anyhow::bail!("pack size limit must be between 1 and 128 MiB");
@@ -48,6 +141,7 @@ pub async fn commit_archive(
     }
     worker.assert_lock().await?;
     let blob = encode_archive_manifest(manifest, MAX_MANIFEST_BYTES)?;
+    let manifest_bytes = blob.len() as u64;
     let old: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT source_sha256 FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.object_key.as_bytes())
@@ -110,6 +204,7 @@ pub async fn commit_archive(
         }
     }
     let mut new_packs = Vec::new();
+    let mut timings = UploadTimings::default();
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut new_plain = 0u64;
@@ -130,6 +225,7 @@ pub async fn commit_archive(
                     store,
                     std::mem::take(&mut buffer),
                     std::mem::take(&mut packed),
+                    &mut timings,
                 )
                 .await?,
             );
@@ -146,6 +242,7 @@ pub async fn commit_archive(
             plain: meta.plain_bytes,
             offset: buffer.len() as u64,
             stored: meta.stored_bytes,
+            references: 1,
         });
         buffer.extend_from_slice(&frame);
         new_plain += meta.plain_bytes as u64;
@@ -153,7 +250,7 @@ pub async fn commit_archive(
     }
     if !buffer.is_empty() {
         spool.check_reserve(buffer.len() as u64)?;
-        new_packs.push(upload_pack(worker, store, buffer, packed).await?);
+        new_packs.push(upload_pack(worker, store, buffer, packed, &mut timings).await?);
     }
 
     worker.assert_lock().await?;
@@ -182,7 +279,7 @@ pub async fn commit_archive(
                     .push_bind(pack.id.to_vec())
                     .push_bind(chunk.offset)
                     .push_bind(chunk.stored)
-                    .push_bind(1u64);
+                    .push_bind(chunk.references);
             });
             query.build().execute(&mut *tx).await?;
         }
@@ -201,10 +298,295 @@ pub async fn commit_archive(
         .bind(source_bytes).bind(logical).bind((manifest.files.len() + manifest.symlinks.len()) as u64).bind(occurrences)
         .bind(ordered.len() as u64).bind((ordered.len()-existing.len()) as u64).bind(new_plain).bind(new_stored)
         .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO ow_dedup_ingest_metrics (object_key,job_id,hash_ms,prepare_ms,source_read_bytes,source_read_calls,source_seek_calls,staged_bytes,staged_chunks,manifest_bytes,s3_put_ms,s3_verify_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(job.object_key.as_bytes()).bind(&job.id)
+        .bind(metrics.hash_ms).bind(metrics.prepare_ms).bind(metrics.source_read_bytes)
+        .bind(metrics.source_read_calls).bind(metrics.source_seek_calls)
+        .bind(spool.bytes()).bind(spool.chunks().len() as u64).bind(manifest_bytes)
+        .bind(timings.put_ms).bind(timings.verify_ms)
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO ow_dedup_lookup_metrics (object_key,batches,checked_chunks,existing_chunks,existing_plain_bytes,lookup_ms) VALUES (?,?,?,?,?,?)")
+        .bind(job.object_key.as_bytes()).bind(metrics.lookup.batches).bind(metrics.lookup.chunks)
+        .bind(metrics.lookup.existing_chunks).bind(metrics.lookup.existing_plain_bytes).bind(metrics.lookup.elapsed_ms)
+        .execute(&mut *tx).await?;
     let result = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
         .bind(&job.id).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         anyhow::bail!("job is not running");
+    }
+    sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
+        .bind(&job.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Publish multiple archives atomically while packing their new frames
+/// together. A failure leaves every job uncommitted; uploaded pending objects
+/// are later reclaimed by the normal orphan cleanup.
+pub async fn commit_batch(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    items: &mut [BatchItem<'_>],
+    pack_limit: usize,
+) -> anyhow::Result<()> {
+    if items.len() < 2
+        || items.len() > 64
+        || !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit)
+    {
+        anyhow::bail!("invalid ingest batch limits");
+    }
+    worker.assert_lock().await?;
+    let mut keys = HashSet::new();
+    for item in items.iter() {
+        if item.job.status != "running" || !keys.insert(item.job.object_key.as_bytes()) {
+            anyhow::bail!("batch contains duplicate keys or non-running jobs");
+        }
+    }
+    let mut key_query: QueryBuilder<MySql> =
+        QueryBuilder::new("SELECT object_key FROM ow_dedup_archives WHERE object_key IN (");
+    let mut list = key_query.separated(",");
+    for item in items.iter() {
+        list.push_bind(item.job.object_key.as_bytes().to_vec());
+    }
+    list.push_unseparated(") LIMIT 1");
+    if key_query
+        .build()
+        .fetch_optional(&mut *worker.connection)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("batch includes an existing archive; retry individually");
+    }
+    let mut archives = Vec::with_capacity(items.len());
+    let mut ordered = Vec::new();
+    let mut chunks: HashMap<ChunkId, BatchChunk> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut stats = BatchArchiveStats {
+            blob: encode_archive_manifest(item.manifest, MAX_MANIFEST_BYTES)?,
+            ..BatchArchiveStats::default()
+        };
+        let mut seen = HashSet::new();
+        for file in &item.manifest.files {
+            stats.logical = stats
+                .logical
+                .checked_add(file.content.plain_size)
+                .ok_or_else(|| anyhow::anyhow!("logical size overflow"))?;
+            for chunk in &file.content.chunks {
+                stats.occurrences = stats
+                    .occurrences
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("chunk count overflow"))?;
+                if !seen.insert(chunk.id) {
+                    continue;
+                }
+                match chunks.entry(chunk.id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        ordered.push(chunk.id);
+                        entry.insert(BatchChunk {
+                            plain: chunk.plain_size,
+                            references: 1,
+                            owner: index,
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let info = entry.get_mut();
+                        if info.plain != chunk.plain_size {
+                            anyhow::bail!("duplicate chunk size mismatch");
+                        }
+                        info.references = info
+                            .references
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("reference count overflow"))?;
+                    }
+                }
+            }
+        }
+        for link in &item.manifest.symlinks {
+            stats.logical = stats
+                .logical
+                .checked_add(link.target.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("logical size overflow"))?;
+        }
+        stats.distinct = seen.len() as u64;
+        archives.push(stats);
+    }
+    let mut existing = HashMap::new();
+    for batch in ordered.chunks(LOOKUP_BATCH) {
+        let mut query: QueryBuilder<MySql> =
+            QueryBuilder::new("SELECT digest,plain_bytes FROM ow_dedup_chunks WHERE digest IN (");
+        let mut list = query.separated(",");
+        for id in batch {
+            list.push_bind(id.0.to_vec());
+        }
+        list.push_unseparated(")");
+        for row in query.build().fetch_all(&mut *worker.connection).await? {
+            let bytes: Vec<u8> = row.try_get("digest")?;
+            let id = ChunkId(
+                bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid stored digest"))?,
+            );
+            existing.insert(id, row.try_get::<u32, _>("plain_bytes")?);
+        }
+    }
+    for (id, info) in &chunks {
+        if let Some(size) = existing.get(id) {
+            if *size != info.plain {
+                anyhow::bail!("existing chunk size mismatch");
+            }
+        } else if items[info.owner]
+            .spool
+            .chunks()
+            .get(id)
+            .map(|v| v.plain_bytes)
+            != Some(info.plain)
+        {
+            anyhow::bail!("missing or mismatched staged chunk");
+        }
+    }
+    // Attribute within-batch reuse to each later archive, not to repeated
+    // occurrences of a chunk inside the same archive.
+    for (index, item) in items.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for file in &item.manifest.files {
+            for chunk in &file.content.chunks {
+                if seen.insert(chunk.id)
+                    && !existing.contains_key(&chunk.id)
+                    && chunks[&chunk.id].owner != index
+                {
+                    archives[index].batch_reused_chunks += 1;
+                    archives[index].batch_reused_plain += u64::from(chunk.plain_size);
+                }
+            }
+        }
+    }
+    let mut packs = Vec::new();
+    let mut buffer = Vec::new();
+    let mut packed = Vec::new();
+    let mut timings = UploadTimings::default();
+    for id in ordered.iter().filter(|id| !existing.contains_key(id)) {
+        let info = &chunks[id];
+        let meta = *items[info.owner]
+            .spool
+            .chunks()
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("missing staged chunk"))?;
+        if meta.stored_bytes as usize > pack_limit {
+            anyhow::bail!("one frame exceeds the pack limit");
+        }
+        if !buffer.is_empty() && buffer.len() + meta.stored_bytes as usize > pack_limit {
+            items[info.owner].spool.check_reserve(buffer.len() as u64)?;
+            packs.push(
+                upload_pack(
+                    worker,
+                    store,
+                    std::mem::take(&mut buffer),
+                    std::mem::take(&mut packed),
+                    &mut timings,
+                )
+                .await?,
+            );
+        }
+        let frame = items[info.owner].spool.read_frame(*id)?;
+        let plain = zstd::bulk::decompress(&frame, meta.plain_bytes as usize)?;
+        if plain.len() != meta.plain_bytes as usize || Sha256::digest(&plain).as_slice() != id.0 {
+            anyhow::bail!("staged chunk failed verification");
+        }
+        packed.push(NewChunk {
+            id: *id,
+            plain: info.plain,
+            offset: buffer.len() as u64,
+            stored: meta.stored_bytes,
+            references: info.references,
+        });
+        buffer.extend_from_slice(&frame);
+        archives[info.owner].new_chunks += 1;
+        archives[info.owner].new_plain += u64::from(info.plain);
+        archives[info.owner].new_stored += u64::from(meta.stored_bytes);
+    }
+    if !buffer.is_empty() {
+        items[0].spool.check_reserve(buffer.len() as u64)?;
+        packs.push(upload_pack(worker, store, buffer, packed, &mut timings).await?);
+    }
+    worker.assert_lock().await?;
+    let mut tx = worker.connection.begin().await?;
+    let existing_ids: Vec<_> = ordered
+        .iter()
+        .filter(|id| existing.contains_key(id))
+        .copied()
+        .collect();
+    for batch in existing_ids.chunks(LOOKUP_BATCH) {
+        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+            "UPDATE ow_dedup_chunks SET reference_count=reference_count+CASE digest ",
+        );
+        for id in batch {
+            query
+                .push("WHEN ")
+                .push_bind(id.0.to_vec())
+                .push(" THEN ")
+                .push_bind(chunks[id].references)
+                .push(" ");
+        }
+        query.push("ELSE 0 END WHERE digest IN (");
+        let mut list = query.separated(",");
+        for id in batch {
+            list.push_bind(id.0.to_vec());
+        }
+        list.push_unseparated(")");
+        if query.build().execute(&mut *tx).await?.rows_affected() != batch.len() as u64 {
+            anyhow::bail!("existing chunk disappeared");
+        }
+    }
+    for pack in &packs {
+        for batch in pack.chunks.chunks(LOOKUP_BATCH) {
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new("INSERT INTO ow_dedup_chunks (digest,plain_bytes,pack_id,pack_offset,stored_bytes,reference_count) ");
+            query.push_values(batch, |mut row, chunk| {
+                row.push_bind(chunk.id.0.to_vec())
+                    .push_bind(chunk.plain)
+                    .push_bind(pack.id.to_vec())
+                    .push_bind(chunk.offset)
+                    .push_bind(chunk.stored)
+                    .push_bind(chunk.references);
+            });
+            query.build().execute(&mut *tx).await?;
+        }
+        if sqlx::query("UPDATE ow_dedup_packs SET state='committed' WHERE id=? AND state='pending'")
+            .bind(pack.id.to_vec())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 1
+        {
+            anyhow::bail!("pending pack disappeared");
+        }
+    }
+    let batch_id = *uuid::Uuid::new_v4().as_bytes();
+    sqlx::query("INSERT INTO ow_dedup_batches (id,archives,packs,new_chunks,new_stored_bytes,s3_put_ms,s3_verify_ms) VALUES (?,?,?,?,?,?,?)")
+        .bind(batch_id.to_vec()).bind(items.len() as u32).bind(packs.len() as u32)
+        .bind(archives.iter().map(|s| s.new_chunks).sum::<u64>())
+        .bind(archives.iter().map(|s| s.new_stored).sum::<u64>())
+        .bind(timings.put_ms).bind(timings.verify_ms).execute(&mut *tx).await?;
+    for (item, stats) in items.iter().zip(&archives) {
+        sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(item.job.object_key.as_bytes()).bind(item.source_sha256.to_vec()).bind(&stats.blob).bind(item.job.attributes.to_string())
+            .bind(item.source_bytes).bind(stats.logical).bind((item.manifest.files.len()+item.manifest.symlinks.len()) as u64)
+            .bind(stats.occurrences).bind(stats.distinct).bind(stats.new_chunks).bind(stats.new_plain).bind(stats.new_stored)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO ow_dedup_ingest_metrics (object_key,job_id,hash_ms,prepare_ms,source_read_bytes,source_read_calls,source_seek_calls,staged_bytes,staged_chunks,manifest_bytes,s3_put_ms,s3_verify_ms) VALUES (?,?,?,?,?,?,?,?,?,?,0,0)")
+            .bind(item.job.object_key.as_bytes()).bind(&item.job.id).bind(item.metrics.hash_ms).bind(item.metrics.prepare_ms)
+            .bind(item.metrics.source_read_bytes).bind(item.metrics.source_read_calls).bind(item.metrics.source_seek_calls)
+            .bind(item.spool.bytes()).bind(item.spool.chunks().len() as u64).bind(stats.blob.len() as u64).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO ow_dedup_lookup_metrics (object_key,batches,checked_chunks,existing_chunks,existing_plain_bytes,lookup_ms) VALUES (?,?,?,?,?,?)")
+            .bind(item.job.object_key.as_bytes()).bind(item.metrics.lookup.batches).bind(item.metrics.lookup.chunks)
+            .bind(item.metrics.lookup.existing_chunks).bind(item.metrics.lookup.existing_plain_bytes).bind(item.metrics.lookup.elapsed_ms).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO ow_dedup_batch_items (object_key,batch_id,batch_reused_chunks,batch_reused_plain_bytes) VALUES (?,?,?,?)")
+            .bind(item.job.object_key.as_bytes()).bind(batch_id.to_vec()).bind(stats.batch_reused_chunks).bind(stats.batch_reused_plain).execute(&mut *tx).await?;
+        if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
+            .bind(&item.job.id).execute(&mut *tx).await?.rows_affected() != 1 {
+            anyhow::bail!("batch job is not running");
+        }
+        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
+            .bind(&item.job.id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -215,6 +597,7 @@ async fn upload_pack(
     store: &dyn ObjectStore,
     data: Vec<u8>,
     chunks: Vec<NewChunk>,
+    timings: &mut UploadTimings,
 ) -> anyhow::Result<NewPack> {
     worker.assert_lock().await?;
     let id = *uuid::Uuid::new_v4().as_bytes();
@@ -224,7 +607,8 @@ async fn upload_pack(
         .bind(id.to_vec()).bind(key.as_bytes()).bind(data.len() as u64).bind(chunks.len() as u64).bind(&hash)
         .execute(&mut *worker.connection).await?;
     let path = Path::from(key);
-    store
+    let started = Instant::now();
+    let put_result = store
         .put_opts(
             &path,
             Bytes::from(data).into(),
@@ -233,8 +617,19 @@ async fn upload_pack(
                 ..Default::default()
             },
         )
-        .await?;
-    let recovered = store.get(&path).await?.bytes().await?;
+        .await;
+    timings.put_ms = timings.put_ms.saturating_add(elapsed_ms(started));
+    let started = Instant::now();
+    // A provider can persist a PUT and lose its response. A conditional retry
+    // may then report "already exists" even though our exact bytes are there.
+    // Read back and verify the immutable object before treating that as failure.
+    let recovered = async { store.get(&path).await?.bytes().await }.await;
+    timings.verify_ms = timings.verify_ms.saturating_add(elapsed_ms(started));
+    let recovered = match (put_result, recovered) {
+        (_, Ok(bytes)) => bytes,
+        (Err(put_error), Err(_)) => return Err(put_error.into()),
+        (Ok(_), Err(read_error)) => return Err(read_error.into()),
+    };
     if Sha256::digest(&recovered).as_slice() != hash {
         anyhow::bail!("S3 pack verification failed");
     }

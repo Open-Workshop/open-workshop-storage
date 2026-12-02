@@ -78,6 +78,25 @@ impl FileManifest {
 pub trait ChunkSink {
     fn contains(&mut self, id: ChunkId) -> io::Result<bool>;
     fn put(&mut self, id: ChunkId, plain_size: u32, frame: &[u8]) -> io::Result<()>;
+
+    /// Implementations may buffer raw data and batch an existence lookup.
+    fn prepare_chunk(
+        &mut self,
+        id: ChunkId,
+        plain_size: u32,
+        data: &[u8],
+        level: i32,
+    ) -> io::Result<()> {
+        if !self.contains(id)? {
+            let frame = zstd::bulk::compress(data, level)?;
+            self.put(id, plain_size, &frame)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,11 +139,7 @@ pub fn prepare_file<R: Read, S: ChunkSink>(
             return Err(PrepareError::InvalidManifest);
         }
         let id = ChunkId(Sha256::digest(&chunk.data).into());
-        if !sink.contains(id)? {
-            // bulk::compress returns a complete, independent Zstandard frame.
-            let frame = zstd::bulk::compress(&chunk.data, compression_level)?;
-            sink.put(id, plain_size, &frame)?;
-        }
+        sink.prepare_chunk(id, plain_size, &chunk.data, compression_level)?;
         manifest.plain_size = manifest
             .plain_size
             .checked_add(u64::from(plain_size))
@@ -264,11 +279,25 @@ pub struct ArchiveFile {
     pub content: FileManifest,
     pub unix_mode: u32,
     pub zip_datetime: [u16; 6],
+    /// Captured while reading the source, without a second pass over its data.
+    /// Old manifests do not contain this information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_metrics: Option<SourceFileMetrics>,
+}
+
+/// Lossless source facts, useful for integrity checks and later analysis.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceFileMetrics {
+    #[serde(with = "serde_bytes")]
+    pub sha256: [u8; 32],
+    pub zip_compressed_bytes: u64,
+    pub zip_crc32: u32,
+    pub zip_method: u16,
 }
 
 impl ArchiveManifest {
     pub fn validate(&self) -> Result<(), ManifestCodecError> {
-        if !matches!(self.version, 1 | 2)
+        if !matches!(self.version, 1 | 2 | 3)
             || (self.version == 1 && !self.symlinks.is_empty())
             || self.chunker.is_empty()
             || self.compression.is_empty()
@@ -295,6 +324,9 @@ impl ArchiveManifest {
         }
         for file in &self.files {
             file.content.validate()?;
+            if (self.version >= 3) != file.source_metrics.is_some() {
+                return Err(ManifestCodecError::InvalidManifest);
+            }
             if !names.insert(file.content.path.as_str()) {
                 return Err(ManifestCodecError::InvalidManifest);
             }

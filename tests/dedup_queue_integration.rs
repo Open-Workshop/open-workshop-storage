@@ -101,6 +101,13 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     let completed = queue.get(&id).await?.unwrap();
     assert_eq!(completed.status, "complete");
     assert_eq!(completed.attempts, 2);
+    let attempts: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(status AS CHAR) FROM ow_dedup_job_attempts WHERE job_id=? ORDER BY attempt",
+    )
+    .bind(&id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(attempts, ["deferred", "complete"]);
 
     let id2 = queue
         .enqueue(
@@ -132,5 +139,55 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     let failed = queue.get(&id2).await?.unwrap();
     assert_eq!(failed.status, "failed");
     assert_eq!(failed.error.as_deref(), Some("test failure"));
+    let queued = queue.retry_failed(&id2).await?.unwrap();
+    assert_eq!(queued.status, "queued");
+    assert_eq!(queued.attempts, 2);
+    assert!(queued.error.is_none());
+    assert_eq!(queue.retry_failed(&id2).await?.unwrap().status, "queued");
+    let mut worker = queue.worker().await?;
+    let retried = worker.next().await?.unwrap();
+    assert_eq!(retried.id, id2);
+    assert_eq!(retried.attempts, 3);
+    worker.finish(&id2, None).await?;
+    worker.shutdown().await?;
+    assert_eq!(queue.retry_failed(&id2).await?.unwrap().status, "complete");
+    let attempts: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(status AS CHAR) FROM ow_dedup_job_attempts WHERE job_id=? ORDER BY attempt",
+    )
+    .bind(&id2)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(attempts, ["interrupted", "failed", "complete"]);
+    assert!(queue.retry_failed("missing").await?.is_none());
+
+    // Repeated recoverable S3 errors are not repeated process crashes.
+    let id3 = queue
+        .enqueue(
+            &format!("test/{token}-deferred-before-crash"),
+            "sample.zip",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let mut worker = queue.worker().await?;
+    for _ in 0..3 {
+        assert_eq!(worker.next().await?.unwrap().id, id3);
+        worker.defer(&id3, "temporary S3 failure").await?;
+    }
+    assert_eq!(worker.next().await?.unwrap().id, id3);
+    drop(worker);
+    let mut recovered = None;
+    for _ in 0..50 {
+        match queue.worker().await {
+            Ok(w) => {
+                recovered = Some(w);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    let mut worker = recovered.expect("worker lock released on drop");
+    assert_eq!(worker.next().await?.unwrap().id, id3);
+    worker.finish(&id3, None).await?;
+    worker.shutdown().await?;
     Ok(())
 }

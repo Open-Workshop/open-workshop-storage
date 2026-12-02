@@ -1,7 +1,7 @@
 #![cfg(feature = "dedup-storage")]
 
 use object_store::memory::InMemory;
-use open_workshop_storage::dedup_commit::commit_archive;
+use open_workshop_storage::dedup_commit::{commit_archive, IngestMetrics};
 use open_workshop_storage::dedup_experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
 };
@@ -69,6 +69,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 content: file,
                 unix_mode: 0o100644,
                 zip_datetime: [2026, 11, 29, 0, 0, 0],
+                source_metrics: None,
             }],
             directories: vec![],
             directory_metadata: vec![],
@@ -83,6 +84,14 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             123,
             &mut spool,
             1024 * 1024,
+            &IngestMetrics {
+                hash_ms: 17,
+                prepare_ms: 23,
+                source_read_bytes: 1234,
+                source_read_calls: 4,
+                source_seek_calls: 2,
+                ..IngestMetrics::default()
+            },
         )
         .await?;
         assert_eq!(queue.get(&id).await?.unwrap().status, "complete");
@@ -94,6 +103,15 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         );
         assert_eq!(row.try_get::<u64, _>("source_bytes")?, 123);
         assert_eq!(row.try_get::<u64, _>("new_stored_bytes")? > 0, n == 1);
+        let metrics = sqlx::query("SELECT hash_ms,prepare_ms,source_read_bytes,source_read_calls,source_seek_calls,staged_chunks,manifest_bytes FROM ow_dedup_ingest_metrics WHERE object_key=?")
+            .bind(key.as_bytes()).fetch_one(&db).await?;
+        assert_eq!(metrics.try_get::<u64, _>("hash_ms")?, 17);
+        assert_eq!(metrics.try_get::<u64, _>("prepare_ms")?, 23);
+        assert_eq!(metrics.try_get::<u64, _>("source_read_bytes")?, 1234);
+        assert_eq!(metrics.try_get::<u64, _>("source_read_calls")?, 4);
+        assert_eq!(metrics.try_get::<u64, _>("source_seek_calls")?, 2);
+        assert_eq!(metrics.try_get::<u64, _>("staged_chunks")?, 1);
+        assert!(metrics.try_get::<u64, _>("manifest_bytes")? > 0);
     }
     let refs: u64 =
         sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
@@ -138,6 +156,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 content: file,
                 unix_mode: 0o100644,
                 zip_datetime: [2026, 11, 29, 0, 0, 0],
+                source_metrics: None,
             });
         }
         let manifest = ArchiveManifest {
@@ -160,6 +179,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             5000,
             &mut spool,
             1024 * 1024,
+            &IngestMetrics::default(),
         )
         .await?;
         let count: u64 =

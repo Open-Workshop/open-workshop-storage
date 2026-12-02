@@ -16,17 +16,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use object_store::{aws::AmazonS3Builder, ClientOptions, ObjectStore};
+use object_store::{aws::AmazonS3Builder, prefix::PrefixStore, ClientOptions, ObjectStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 
 use crate::{
     dedup_archive::{prepare_zip, ArchiveLimits},
-    dedup_commit::commit_archive,
+    dedup_commit::{
+        cleanup_abandoned_packs, commit_archive, commit_batch, BatchItem, IngestMetrics,
+    },
     dedup_experimental::{ArchiveManifest, ChunkParams},
     dedup_queue::{Job, Queue, StoragePaused, Worker},
-    dedup_staging::Staging,
+    dedup_staging::{BufferedStaging, Staging},
 };
 
 #[derive(Clone)]
@@ -38,6 +40,7 @@ pub struct Settings {
     pub database_name: String,
     pub s3_endpoint: String,
     pub s3_bucket: String,
+    pub s3_prefix: String,
     pub s3_region: String,
     pub s3_access_key: String,
     pub s3_secret_key: String,
@@ -85,6 +88,7 @@ impl Settings {
             database_name: required("OW_DEDUP_DATABASE_NAME")?,
             s3_endpoint: required("OW_DEDUP_S3_ENDPOINT")?,
             s3_bucket: required("OW_DEDUP_S3_BUCKET")?,
+            s3_prefix: std::env::var("OW_DEDUP_S3_PREFIX").unwrap_or_default(),
             s3_region: required("OW_DEDUP_S3_REGION")?,
             s3_access_key: required("OW_DEDUP_S3_ACCESS_KEY")?,
             s3_secret_key: required("OW_DEDUP_S3_SECRET_KEY")?,
@@ -106,6 +110,18 @@ impl Settings {
         }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");
+        }
+        if settings.s3_prefix.len() > 128
+            || (!settings.s3_prefix.is_empty()
+                && (!safe_relative(&settings.s3_prefix)
+                    || settings.s3_prefix.ends_with('/')
+                    || settings.s3_prefix.contains("//")
+                    || !settings
+                        .s3_prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))))
+        {
+            anyhow::bail!("invalid S3 prefix");
         }
         let endpoint = &settings.s3_endpoint;
         if !endpoint.starts_with("https://") {
@@ -183,11 +199,37 @@ async fn get_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl
         }
     }
 }
+async fn retry_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
+    match api.queue.retry_failed(&id).await {
+        // A completed or rapidly failed job can be observed if a retry's
+        // response was lost. Returning its ID makes the retry idempotent;
+        // the client reconciles the authoritative status separately.
+        Ok(Some(job)) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"id": job.id, "status": job.status})),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup retry failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
 async fn get_stats(State(api): State<Api>) -> impl IntoResponse {
     match api.queue.stats().await {
         Ok(stats) => (StatusCode::OK, Json(serde_json::json!(stats))).into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "dedup statistics failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+async fn get_queue_depth(State(api): State<Api>) -> impl IntoResponse {
+    match api.queue.queue_depth().await {
+        Ok(depth) => (StatusCode::OK, Json(serde_json::json!(depth))).into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup queue depth failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -214,6 +256,127 @@ struct Prepared {
     manifest: ArchiveManifest,
     source_sha: [u8; 32],
     source_bytes: u64,
+    metrics: IngestMetrics,
+}
+
+struct StagedJob {
+    job: Job,
+    prepared: Prepared,
+}
+
+fn manifest_memory_estimate(manifest: &ArchiveManifest) -> usize {
+    let mut bytes = 0usize;
+    for file in &manifest.files {
+        bytes = bytes
+            .saturating_add(256)
+            .saturating_add(file.content.path.len())
+            .saturating_add(file.content.chunks.len().saturating_mul(64));
+    }
+    for directory in &manifest.directories {
+        bytes = bytes.saturating_add(128 + directory.len());
+    }
+    for link in &manifest.symlinks {
+        bytes = bytes.saturating_add(256 + link.path.len() + link.target.len());
+    }
+    bytes
+}
+
+async fn flush_staged(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    pack_limit: usize,
+    pending: &mut Vec<StagedJob>,
+) -> anyhow::Result<bool> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let result = if pending.len() == 1 {
+        let item = &mut pending[0];
+        commit_archive(
+            worker,
+            store,
+            &item.job,
+            &item.prepared.manifest,
+            item.prepared.source_sha,
+            item.prepared.source_bytes,
+            &mut item.prepared.spool,
+            pack_limit,
+            &item.prepared.metrics,
+        )
+        .await
+    } else {
+        let mut items: Vec<_> = pending
+            .iter_mut()
+            .map(|item| BatchItem {
+                job: &item.job,
+                manifest: &item.prepared.manifest,
+                source_sha256: item.prepared.source_sha,
+                source_bytes: item.prepared.source_bytes,
+                spool: &mut item.prepared.spool,
+                metrics: &item.prepared.metrics,
+            })
+            .collect();
+        commit_batch(worker, store, &mut items, pack_limit).await
+    };
+    match result {
+        Ok(()) => {
+            tracing::info!(jobs = pending.len(), "dedup batch complete");
+            pending.clear();
+            Ok(false)
+        }
+        Err(err)
+            if is_backend_failure(&err) || format!("{err:#}").contains("disk reserve reached") =>
+        {
+            let detail = format!("{err:#}");
+            for item in pending.iter() {
+                worker.defer(&item.job.id, &detail).await?;
+            }
+            pending.clear();
+            Ok(true)
+        }
+        Err(err) if pending.len() > 1 => {
+            // A malformed or already existing archive must not fail the other
+            // archives. Retry individually to isolate the offending job.
+            tracing::warn!(error=%err, jobs=pending.len(), "dedup batch falling back to individual jobs");
+            let mut deferred = false;
+            for mut item in pending.drain(..) {
+                if deferred {
+                    worker
+                        .defer(&item.job.id, "backend unavailable after batch fallback")
+                        .await?;
+                    continue;
+                }
+                let result = commit_archive(
+                    worker,
+                    store,
+                    &item.job,
+                    &item.prepared.manifest,
+                    item.prepared.source_sha,
+                    item.prepared.source_bytes,
+                    &mut item.prepared.spool,
+                    pack_limit,
+                    &item.prepared.metrics,
+                )
+                .await;
+                if let Err(error) = result {
+                    let detail = format!("{error:#}");
+                    if is_backend_failure(&error) || detail.contains("disk reserve reached") {
+                        worker.defer(&item.job.id, &detail).await?;
+                        deferred = true;
+                    } else {
+                        worker.finish(&item.job.id, Some(&detail)).await?;
+                    }
+                }
+            }
+            Ok(deferred)
+        }
+        Err(err) => {
+            let detail = format!("{err:#}");
+            worker.finish(&pending[0].job.id, Some(&detail)).await?;
+            pending.clear();
+            Ok(false)
+        }
+    }
 }
 fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))?;
@@ -247,6 +410,9 @@ struct RateLimitedReader<R> {
     limit: u64,
     window_start: Instant,
     bytes: u64,
+    total_bytes: u64,
+    read_calls: u64,
+    seek_calls: u64,
 }
 impl<R: Read> Read for RateLimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -255,6 +421,8 @@ impl<R: Read> Read for RateLimitedReader<R> {
         }
         let n = self.inner.read(buf)?;
         self.bytes = self.bytes.saturating_add(n as u64);
+        self.total_bytes = self.total_bytes.saturating_add(n as u64);
+        self.read_calls = self.read_calls.saturating_add(1);
         let target = Duration::from_secs_f64(self.bytes as f64 / self.limit as f64);
         if let Some(wait) = target.checked_sub(self.window_start.elapsed()) {
             std::thread::sleep(wait);
@@ -268,10 +436,16 @@ impl<R: Read> Read for RateLimitedReader<R> {
 }
 impl<R: Seek> Seek for RateLimitedReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.seek_calls = self.seek_calls.saturating_add(1);
         self.inner.seek(pos)
     }
 }
-fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
+fn prepare(
+    settings: &Settings,
+    job: &Job,
+    pool: sqlx::MySqlPool,
+    runtime: tokio::runtime::Handle,
+) -> anyhow::Result<Prepared> {
     if !safe_relative(&job.source) {
         anyhow::bail!("invalid source path");
     }
@@ -289,17 +463,23 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         limit: settings.read_bytes_per_second,
         window_start: Instant::now(),
         bytes: 0,
+        total_bytes: 0,
+        read_calls: 0,
+        seek_calls: 0,
     };
+    let started = Instant::now();
     let before = file_hash(&mut input)?;
+    let hash_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during hashing");
     }
     input.seek(SeekFrom::Start(0))?;
-    let mut spool = Staging::create_with_reserve(
+    let staging = Staging::create_with_reserve(
         &settings.staging_root,
         settings.staging_limit,
         settings.disk_reserve,
     )?;
+    let mut spool = BufferedStaging::new(staging, pool, runtime);
     let params = ChunkParams {
         min: 32768,
         average: 131072,
@@ -310,7 +490,10 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         max_file_bytes: settings.max_unpacked,
         max_unpacked_bytes: settings.max_unpacked,
     };
+    let started = Instant::now();
     let manifest = prepare_zip(&mut input, params, 1, limits, &mut spool)?;
+    let prepare_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (spool, lookup) = spool.into_parts();
     if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during processing");
     }
@@ -319,51 +502,129 @@ fn prepare(settings: &Settings, job: &Job) -> anyhow::Result<Prepared> {
         manifest,
         source_sha: before,
         source_bytes: metadata.len(),
+        metrics: IngestMetrics {
+            hash_ms,
+            prepare_ms,
+            source_read_bytes: input.total_bytes,
+            source_read_calls: input.read_calls,
+            source_seek_calls: input.seek_calls,
+            lookup,
+        },
     })
 }
 async fn worker_loop(
     mut worker: Worker,
+    lookup_pool: sqlx::MySqlPool,
     settings: Settings,
     store: Arc<dyn ObjectStore>,
 ) -> anyhow::Result<()> {
+    let mut next_cleanup = Instant::now() + Duration::from_secs(600);
+    let mut pending = Vec::<StagedJob>::new();
+    let mut pending_bytes = 0u64;
+    let mut pending_manifest_memory = 0usize;
     loop {
+        if Instant::now() >= next_cleanup {
+            // Cleanup is part of recovering interrupted uploads, not pack
+            // optimization. Leave the DB record intact on a timed-out delete.
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                cleanup_abandoned_packs(&mut worker, store.as_ref(), 86_400, 10),
+            )
+            .await
+            {
+                Ok(Ok(count)) if count > 0 => tracing::info!(count, "abandoned packs removed"),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => tracing::warn!(error=%err, "abandoned pack cleanup deferred"),
+                Err(_) => tracing::warn!("abandoned pack cleanup timed out"),
+            }
+            next_cleanup = Instant::now() + Duration::from_secs(600);
+        }
         let Some(job) = worker.next().await? else {
+            if flush_staged(
+                &mut worker,
+                store.as_ref(),
+                settings.pack_limit,
+                &mut pending,
+            )
+            .await?
+            {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            pending_bytes = 0;
+            pending_manifest_memory = 0;
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         };
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
         let prep_settings = settings.clone();
         let prep_job = job.clone();
-        let prepared =
-            tokio::task::spawn_blocking(move || prepare(&prep_settings, &prep_job)).await?;
-        let result = match prepared {
-            Ok(mut prepared) => {
-                commit_archive(
-                    &mut worker,
-                    store.as_ref(),
-                    &job,
-                    &prepared.manifest,
-                    prepared.source_sha,
-                    prepared.source_bytes,
-                    &mut prepared.spool,
-                    settings.pack_limit,
-                )
-                .await
+        let prep_pool = lookup_pool.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare(&prep_settings, &prep_job, prep_pool, runtime)
+        })
+        .await?;
+        match prepared {
+            Ok(prepared) => {
+                let staged_bytes = prepared.spool.bytes();
+                let manifest_memory = manifest_memory_estimate(&prepared.manifest);
+                if !pending.is_empty()
+                    && (pending.len() >= 64
+                        || pending_bytes.saturating_add(staged_bytes) > settings.pack_limit as u64
+                        || pending_manifest_memory.saturating_add(manifest_memory)
+                            > 16 * 1024 * 1024)
+                {
+                    let deferred = flush_staged(
+                        &mut worker,
+                        store.as_ref(),
+                        settings.pack_limit,
+                        &mut pending,
+                    )
+                    .await?;
+                    pending_bytes = 0;
+                    pending_manifest_memory = 0;
+                    if deferred {
+                        worker
+                            .defer(&job.id, "backend unavailable after batch deferral")
+                            .await?;
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        continue;
+                    }
+                }
+                pending_bytes = pending_bytes.saturating_add(staged_bytes);
+                pending_manifest_memory = pending_manifest_memory.saturating_add(manifest_memory);
+                pending.push(StagedJob { job, prepared });
+                if pending.len() >= 64
+                    || pending_bytes >= settings.pack_limit as u64
+                    || pending_manifest_memory >= 16 * 1024 * 1024
+                {
+                    let deferred = flush_staged(
+                        &mut worker,
+                        store.as_ref(),
+                        settings.pack_limit,
+                        &mut pending,
+                    )
+                    .await?;
+                    pending_bytes = 0;
+                    pending_manifest_memory = 0;
+                    if deferred {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                }
             }
-            Err(err) => Err(err),
-        };
-        match result {
-            Ok(()) => tracing::info!(job_id=%job.id, "dedup job complete"),
             Err(err) => {
                 tracing::warn!(job_id=%job.id, error=%err, "dedup job failed");
                 let detail = format!("{err:#}");
-                let backend_failure = err.chain().any(|cause| {
-                    cause.is::<object_store::Error>()
-                        || cause.is::<sqlx::Error>()
-                        || cause.is::<StoragePaused>()
-                });
+                let backend_failure = is_backend_failure(&err);
                 if detail.contains("disk reserve reached") || backend_failure {
                     worker.defer(&job.id, &detail).await?;
+                    for item in pending.drain(..) {
+                        worker
+                            .defer(&item.job.id, "backend unavailable during batch preparation")
+                            .await?;
+                    }
+                    pending_bytes = 0;
+                    pending_manifest_memory = 0;
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 } else {
                     worker.finish(&job.id, Some(&detail)).await?;
@@ -371,6 +632,19 @@ async fn worker_loop(
             }
         }
     }
+}
+
+pub(crate) fn is_backend_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<object_store::Error>()
+            || cause.is::<sqlx::Error>()
+            || cause.is::<StoragePaused>()
+            // std::io::Error does not necessarily expose the wrapped SQL
+            // error itself through Error::source(). Buffered staging retains
+            // it as the io error's payload, so inspect that explicitly.
+            || cause.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref())
+                .is_some_and(|inner| inner.is::<sqlx::Error>())
+    })
 }
 
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
@@ -403,7 +677,14 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         }
     }
     let queue = Queue::open(&settings.database_url, &settings.database_name).await?;
-    let worker = queue.worker().await?;
+    let bucket_identity = if settings.s3_prefix.is_empty() {
+        settings.s3_bucket.clone()
+    } else {
+        format!("{}/{}", settings.s3_bucket, settings.s3_prefix)
+    };
+    let worker = queue
+        .worker_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
+        .await?;
     for entry in std::fs::read_dir(&settings.staging_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -431,16 +712,24 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         .with_allow_http(allow_http)
         .with_virtual_hosted_style_request(false)
         .build()?;
+    let store: Arc<dyn ObjectStore> = if settings.s3_prefix.is_empty() {
+        Arc::new(store)
+    } else {
+        Arc::new(PrefixStore::new(store, settings.s3_prefix.as_str()))
+    };
     let listener = UnixListener::bind(&settings.socket)?;
     std::fs::set_permissions(&settings.socket, std::fs::Permissions::from_mode(0o600))?;
+    let lookup_pool = queue.read_pool();
     let router = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/jobs", post(enqueue))
         .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/retry", post(retry_job))
         .route("/stats", get(get_stats))
+        .route("/queue", get(get_queue_depth))
         .route("/stats/games", get(get_game_stats))
         .with_state(Api { queue });
-    let worker = worker_loop(worker, settings, Arc::new(store));
+    let worker = worker_loop(worker, lookup_pool, settings, store);
     tokio::select! {
         result = worker => result,
         result = axum::serve(listener, router) => { result?; Ok(()) }

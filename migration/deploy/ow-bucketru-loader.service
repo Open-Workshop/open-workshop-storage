@@ -1,0 +1,37 @@
+[Unit]
+Description=Open Workshop deduplicating loader for Bucket.ru
+Wants=network-online.target ow-dedup-mysql-tunnel.service
+After=network-online.target ow-dedup-mysql-tunnel.service
+
+[Service]
+Type=simple
+User=ow-dedup-loader
+Group=ow-dedup-loader
+RuntimeDirectory=ow-bucketru-loader
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/ow-dedup/bucketru.env
+Environment=OW_DEDUP_SOCKET=/run/ow-bucketru-loader/loader.sock
+Environment=OW_DEDUP_SOURCE_ROOT=/var/www/open-workshop-storage/storage/archive/mods
+Environment=OW_DEDUP_STAGING_ROOT=/var/lib/ow-bucketru-loader/staging
+Environment=OW_DEDUP_DISK_RESERVE_BYTES=107374182400
+Environment=OW_DEDUP_READ_BYTES_PER_SECOND=16777216
+Environment=OW_DEDUP_S3_TIMEOUT_SECONDS=120
+Environment=RUST_LOG=info
+ExecStart=/opt/ow-bucketru/bin/loader --dedup
+Restart=always
+RestartSec=15
+Slice=ow-dedup.slice
+MemoryHigh=384M
+MemoryMax=600M
+CPUQuota=80%
+Nice=10
+IOSchedulingClass=best-effort
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/ow-bucketru-loader
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
