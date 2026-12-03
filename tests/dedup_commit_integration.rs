@@ -1,7 +1,7 @@
 #![cfg(feature = "dedup-storage")]
 
 use object_store::memory::InMemory;
-use open_workshop_storage::dedup_commit::{commit_archive, IngestMetrics};
+use open_workshop_storage::dedup_commit::{commit_archive, delete_archive_metadata, IngestMetrics};
 use open_workshop_storage::dedup_experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
 };
@@ -41,8 +41,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
     };
     let mut worker = queue.worker().await?;
     let mut first_chunk = None;
+    let mut keys = Vec::new();
     for n in 1..=2u8 {
         let key = format!("test/{}/{}", uuid::Uuid::new_v4(), n);
+        keys.push(key.clone());
         let id = queue
             .enqueue(&key, "input.zip", &serde_json::json!({"game": 2}))
             .await?;
@@ -59,18 +61,24 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         if n == 1 {
             first_chunk = Some(file.chunks[0].id);
         }
+        let mut files = vec![ArchiveFile {
+            content: file,
+            unix_mode: 0o100644,
+            zip_datetime: [2026, 11, 29, 0, 0, 0],
+            source_metrics: None,
+        }];
+        if n == 1 {
+            let mut repeated = files[0].clone();
+            repeated.content.path = "copy.txt".into();
+            files.push(repeated);
+        }
         let manifest = ArchiveManifest {
             version: 1,
             chunker: "fastcdc-2020".into(),
             parameters: [32768, 131072, 524288],
             compression: "zstd-independent-frames".into(),
             new_chunks_compression_level: Some(1),
-            files: vec![ArchiveFile {
-                content: file,
-                unix_mode: 0o100644,
-                zip_datetime: [2026, 11, 29, 0, 0, 0],
-                source_metrics: None,
-            }],
+            files,
             directories: vec![],
             directory_metadata: vec![],
             symlinks: vec![],
@@ -128,6 +136,21 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         .await?
         .iter()
         .any(|v| v.game.as_deref() == Some("2")));
+    assert!(delete_archive_metadata(&mut worker, &keys[0]).await?);
+    assert!(!delete_archive_metadata(&mut worker, &keys[0]).await?);
+    let refs: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+            .bind(first_chunk.unwrap().0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(refs, 1, "another archive still owns the shared chunk");
+    assert!(delete_archive_metadata(&mut worker, &keys[1]).await?);
+    let refs: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+            .bind(first_chunk.unwrap().0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(refs, 0, "unreferenced data is retained for safe readers");
     // Cross the 300-row SQL batch boundary for both new and reused chunks.
     let namespace = uuid::Uuid::new_v4().to_string();
     let mut first_ids = Vec::new();
@@ -197,6 +220,35 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 .await?;
         assert_eq!(refs, 2);
     }
+    let broken = first_ids[309];
+    sqlx::query("UPDATE ow_dedup_chunks SET reference_count=0 WHERE digest=?")
+        .bind(broken.0.to_vec())
+        .execute(&db)
+        .await?;
+    assert!(
+        delete_archive_metadata(&mut worker, &format!("test/{namespace}/batch-1"))
+            .await
+            .is_err()
+    );
+    let still_exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
+            .bind(format!("test/{namespace}/batch-1").as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        still_exists, 1,
+        "inconsistent references do not delete the archive"
+    );
+    let refs: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+            .bind(first_ids[0].0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(refs, 2, "decrements across SQL batches roll back");
+    sqlx::query("UPDATE ow_dedup_chunks SET reference_count=2 WHERE digest=?")
+        .bind(broken.0.to_vec())
+        .execute(&db)
+        .await?;
     worker.shutdown().await?;
     std::fs::remove_dir(root)?;
     Ok(())

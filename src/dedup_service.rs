@@ -1,5 +1,5 @@
 //! Isolated Loader mode: durable queue, local Unix socket, S3/MySQL storage.
-//! No legacy upload, delete or migration routes are exposed by this mode.
+//! No legacy upload or migration routes are exposed by this mode.
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -24,7 +24,8 @@ use tokio::net::UnixListener;
 use crate::{
     dedup_archive::{prepare_zip, ArchiveLimits},
     dedup_commit::{
-        cleanup_abandoned_packs, commit_archive, commit_batch, BatchItem, IngestMetrics,
+        cleanup_abandoned_packs, commit_archive, commit_batch, commit_delete, BatchItem,
+        IngestMetrics,
     },
     dedup_experimental::{ArchiveManifest, ChunkParams},
     dedup_queue::{Job, Queue, StoragePaused, Worker},
@@ -154,6 +155,40 @@ fn empty_object() -> serde_json::Value {
 #[derive(Serialize)]
 struct Accepted {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteRequest {
+    object_key: String,
+    request_id: Option<uuid::Uuid>,
+}
+
+async fn enqueue_delete(
+    State(api): State<Api>,
+    Json(req): Json<DeleteRequest>,
+) -> impl IntoResponse {
+    match api
+        .queue
+        .enqueue_delete(
+            &req.object_key,
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
+    {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!(Accepted { id })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup delete enqueue failed");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
@@ -556,6 +591,38 @@ async fn worker_loop(
             continue;
         };
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
+        if job.operation == "delete" {
+            // Preserve queue order: no earlier prepared write may commit after
+            // this delete. On backend trouble retry the delete as well.
+            let deferred = flush_staged(
+                &mut worker,
+                store.as_ref(),
+                settings.pack_limit,
+                &mut pending,
+            )
+            .await?;
+            pending_bytes = 0;
+            pending_manifest_memory = 0;
+            if deferred {
+                worker
+                    .defer(&job.id, "backend unavailable before delete")
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            match commit_delete(&mut worker, &job).await {
+                Ok(removed) => tracing::info!(job_id=%job.id, removed, "dedup delete complete"),
+                Err(err) if is_backend_failure(&err) => {
+                    worker.defer(&job.id, &format!("{err:#}")).await?;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                Err(err) => worker.finish(&job.id, Some(&format!("{err:#}"))).await?,
+            }
+            continue;
+        }
+        if job.operation != "ingest" {
+            anyhow::bail!("unknown job operation");
+        }
         let prep_settings = settings.clone();
         let prep_job = job.clone();
         let prep_pool = lookup_pool.clone();
@@ -727,6 +794,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))
+        .route("/jobs/delete", post(enqueue_delete))
         .route("/stats/games", get(get_game_stats))
         .with_state(Api { queue });
     let worker = worker_loop(worker, lookup_pool, settings, store);

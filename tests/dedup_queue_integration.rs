@@ -1,5 +1,6 @@
 #![cfg(feature = "dedup-storage")]
 
+use open_workshop_storage::dedup_commit::commit_delete;
 use open_workshop_storage::dedup_queue::Queue;
 
 // Explicit opt-in: the database must be isolated and dedicated to tests.
@@ -159,6 +160,30 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     .await?;
     assert_eq!(attempts, ["interrupted", "failed", "complete"]);
     assert!(queue.retry_failed("missing").await?.is_none());
+
+    let delete_id = uuid::Uuid::new_v4();
+    let delete_key = format!("test/{token}-delete");
+    let id = queue.enqueue_delete(&delete_key, delete_id).await?;
+    assert_eq!(queue.enqueue_delete(&delete_key, delete_id).await?, id);
+    assert!(queue
+        .enqueue_delete("test/different", delete_id)
+        .await
+        .is_err());
+    assert!(queue
+        .enqueue_with_id(&delete_key, "input.zip", &serde_json::json!({}), delete_id)
+        .await
+        .is_err());
+    assert_eq!(queue.get(&id).await?.unwrap().operation, "delete");
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.unwrap();
+    assert_eq!(job.id, id);
+    assert!(
+        !commit_delete(&mut worker, &job).await?,
+        "absent objects delete idempotently"
+    );
+    assert_eq!(queue.get(&id).await?.unwrap().status, "complete");
+    assert_eq!(queue.enqueue_delete(&delete_key, delete_id).await?, id);
+    worker.shutdown().await?;
 
     // Repeated recoverable S3 errors are not repeated process crashes.
     let id3 = queue

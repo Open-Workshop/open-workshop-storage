@@ -11,6 +11,7 @@ pub struct Queue {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Job {
     pub id: String,
+    pub operation: String,
     pub object_key: String,
     pub source: String,
     pub status: String,
@@ -39,6 +40,10 @@ pub struct StorageStats {
     pub unique_chunks: u64,
     pub unique_plain_bytes: u64,
     pub unique_stored_bytes: u64,
+    /// Still physically stored; potentially recoverable only after safe pack compaction.
+    pub unreferenced_chunks: u64,
+    pub unreferenced_plain_bytes: u64,
+    pub unreferenced_stored_bytes: u64,
     pub committed_packs: u64,
     pub committed_pack_bytes: u64,
     pub pending_packs: u64,
@@ -123,6 +128,17 @@ impl Queue {
             created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
             started_at TIMESTAMP(6) NULL, finished_at TIMESTAMP(6) NULL,\
             KEY pending (status, created_at, id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // An absent row means the original ingest operation. Keeping the
+        // extension separate avoids rewriting the live queue during upgrade.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            kind ENUM('delete') NOT NULL,\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
@@ -254,6 +270,7 @@ impl Queue {
         if stored.object_key != object_key
             || stored.source != source
             || stored.attributes != *attributes
+            || stored.operation != "ingest"
         {
             anyhow::bail!("request ID already belongs to a different job");
         }
@@ -261,9 +278,43 @@ impl Queue {
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Option<Job>> {
-        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, CAST(error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE id = ?")
+        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id = ?")
             .bind(id).fetch_optional(&self.pool).await?;
         row.map(row_to_job).transpose()
+    }
+
+    /// Queue metadata-only deletion alongside ingests. A stable request ID
+    /// makes retries safe; the same ID cannot identify a different operation.
+    pub async fn enqueue_delete(
+        &self,
+        object_key: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
+            anyhow::bail!("invalid object key");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,'',JSON_OBJECT()) ON DUPLICATE KEY UPDATE id=id")
+            .bind(&id).bind(object_key.as_bytes()).execute(&mut *tx).await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        let key: Vec<u8> = row.try_get("object_key")?;
+        let source: Vec<u8> = row.try_get("source")?;
+        let attrs: String = row.try_get("attributes")?;
+        let operation: Option<String> = row.try_get("operation")?;
+        if key != object_key.as_bytes()
+            || !source.is_empty()
+            || serde_json::from_str::<serde_json::Value>(&attrs)? != serde_json::json!({})
+            || operation.as_deref().is_some_and(|kind| kind != "delete")
+        {
+            tx.rollback().await?;
+            anyhow::bail!("request ID already belongs to a different job");
+        }
+        sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete') ON DUPLICATE KEY UPDATE job_id=job_id")
+            .bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     /// An explicit operator retry preserves the stable job ID and attempt
@@ -277,7 +328,7 @@ impl Queue {
     /// Aggregate committed records; does not scan S3 or original archives.
     pub async fn stats(&self) -> anyhow::Result<StorageStats> {
         let archives = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical, CAST(COALESCE(SUM(chunk_occurrences),0) AS UNSIGNED) AS occurrences FROM ow_dedup_archives").fetch_one(&self.pool).await?;
-        let chunks = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(plain_bytes),0) AS UNSIGNED) AS plain_total, CAST(COALESCE(SUM(stored_bytes),0) AS UNSIGNED) AS stored_total FROM ow_dedup_chunks").fetch_one(&self.pool).await?;
+        let chunks = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(plain_bytes),0) AS UNSIGNED) AS plain_total, CAST(COALESCE(SUM(stored_bytes),0) AS UNSIGNED) AS stored_total, CAST(COALESCE(SUM(reference_count=0),0) AS UNSIGNED) AS unreferenced, CAST(COALESCE(SUM(IF(reference_count=0,plain_bytes,0)),0) AS UNSIGNED) AS unreferenced_plain, CAST(COALESCE(SUM(IF(reference_count=0,stored_bytes,0)),0) AS UNSIGNED) AS unreferenced_stored FROM ow_dedup_chunks").fetch_one(&self.pool).await?;
         let packs = sqlx::query("SELECT CAST(COALESCE(SUM(state='committed'),0) AS UNSIGNED) AS committed, CAST(COALESCE(SUM(IF(state='committed',stored_bytes,0)),0) AS UNSIGNED) AS committed_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(IF(state='pending',stored_bytes,0)),0) AS UNSIGNED) AS pending_bytes FROM ow_dedup_packs").fetch_one(&self.pool).await?;
         let jobs = sqlx::query("SELECT CAST(COALESCE(SUM(status='queued'),0) AS UNSIGNED) AS queued, CAST(COALESCE(SUM(status='running'),0) AS UNSIGNED) AS running, CAST(COALESCE(SUM(status='failed'),0) AS UNSIGNED) AS failed FROM ow_dedup_jobs").fetch_one(&self.pool).await?;
         Ok(StorageStats {
@@ -288,6 +339,9 @@ impl Queue {
             unique_chunks: chunks.try_get::<i64, _>("n")? as u64,
             unique_plain_bytes: chunks.try_get("plain_total")?,
             unique_stored_bytes: chunks.try_get("stored_total")?,
+            unreferenced_chunks: chunks.try_get("unreferenced")?,
+            unreferenced_plain_bytes: chunks.try_get("unreferenced_plain")?,
+            unreferenced_stored_bytes: chunks.try_get("unreferenced_stored")?,
             committed_packs: packs.try_get("committed")?,
             committed_pack_bytes: packs.try_get("committed_bytes")?,
             pending_packs: packs.try_get("pending")?,
@@ -375,6 +429,7 @@ impl Queue {
 fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
     Ok(Job {
         id: row.try_get("id")?,
+        operation: row.try_get("operation")?,
         object_key: String::from_utf8(row.try_get("object_key")?)?,
         source: String::from_utf8(row.try_get("source")?)?,
         status: row.try_get("status")?,
@@ -471,7 +526,7 @@ impl Worker {
             return Ok(None);
         }
         let mut tx = self.connection.begin().await?;
-        let row = sqlx::query("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) AS id, object_key, source, CAST(status AS CHAR) AS status, attempts, CAST(error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(attributes AS CHAR) AS attributes FROM ow_dedup_jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE")
+        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE")
             .fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.commit().await?;

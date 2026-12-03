@@ -24,6 +24,15 @@ reading the migrated payload again. Pending unreferenced packs are cleaned only
 after a grace period. A free-space watchdog must update `ow_dedup_control`;
 its stale heartbeat pauses processing.
 
+The private Loader API accepts `POST /jobs/delete` with `object_key` and an
+optional UUID `request_id`. Deletions use the same persistent single-writer
+queue as ingests, flush earlier batches first, and commit the manifest removal,
+one reference decrement per distinct chunk, and job completion atomically.
+Retrying the same request ID is safe. Referenced chunks and committed packs
+are not physically removed: zero-reference chunks remain available for reuse
+and protect readers until a future reader-safe compactor is implemented.
+`/stats` includes their count and size; they are not yet reclaimed space.
+
 The `deploy/` templates describe the isolated Bucket.ru service and the MySQL
 disk watchdog used for this deployment. Credentials are supplied through
 root-only systemd environment files and are never stored in this repository.

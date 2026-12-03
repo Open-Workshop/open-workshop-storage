@@ -121,6 +121,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     aws_secret_access_key=os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     region_name=os.environ.get("AWS_DEFAULT_REGION", "garage"))
                 lookup_hits, batch_hits, batch_ids = [], [], []
+                shared_chunk = None
                 for index, mod_id in enumerate(ids):
                     key = f"archive/mods/{mod_id}/main.zip".encode()
                     with storage.cursor() as cur:
@@ -159,6 +160,8 @@ class LoaderEndToEnd(unittest.TestCase):
                         self.assertEqual(file["source_metrics"]["sha256"], hashlib.sha256(restored).digest())
                         if file["path"] == "data/shared.bin":
                             self.assertEqual(bytes(restored), shared)
+                            if index == 0:
+                                shared_chunk = file["chunks"][0]["id"]
                         padding = (-file["plain_size"]) % 512
                         if padding:
                             tar_zstd.extend(zstd.compress(bytes(padding)))
@@ -184,6 +187,28 @@ class LoaderEndToEnd(unittest.TestCase):
                 with storage.cursor() as cur:
                     cur.execute("SELECT archives,packs FROM ow_dedup_batches WHERE id=%s", (batch_ids[0],))
                     self.assertEqual(cur.fetchone(), (2, 1))
+                # Exercise the actual service's sequential delete API. The
+                # second archive and its shared chunks must survive.
+                delete_id = str(uuid.uuid4())
+                first_key = f"archive/mods/{ids[0]}/main.zip"
+                request = {"object_key": first_key, "request_id": delete_id}
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/delete", request)["id"], delete_id)
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/delete", request)["id"], delete_id)
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    job = migration.loader_request(sock, "GET", "/jobs/" + delete_id)
+                    if job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(job["status"], "complete", job.get("error"))
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=%s", (first_key.encode(),))
+                    self.assertEqual(cur.fetchone()[0], 0)
+                    cur.execute("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=%s", (f"archive/mods/{ids[1]}/main.zip".encode(),))
+                    self.assertEqual(cur.fetchone()[0], 1)
+                    cur.execute("SELECT reference_count FROM ow_dedup_chunks WHERE digest=%s", (shared_chunk,))
+                    self.assertEqual(cur.fetchone()[0], 1)
                 log.close()
         finally:
             if process is not None:
