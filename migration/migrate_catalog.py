@@ -242,14 +242,16 @@ def main():
     db = pymysql.connect(host=os.getenv("OW_MIGRATION_DB_HOST", "127.0.0.1"), port=int(os.getenv("OW_MIGRATION_DB_PORT", "3306")),
         user=os.environ["OW_MIGRATION_DB_USER"], password=os.environ["OW_MIGRATION_DB_PASSWORD"], database=dbname,
         charset="utf8mb4", autocommit=False, connect_timeout=10, read_timeout=60, write_timeout=60)
-    # MySQL advisory lock names are bounded; hash long run IDs deterministically.
-    lock = "ow_migration_v2:" + hashlib.sha256(args.run_id.encode()).hexdigest()[:40]
-    with db.cursor() as cur:
-        cur.execute("SELECT GET_LOCK(%s,0)", (lock,))
-        if cur.fetchone()[0] != 1:
-            raise RuntimeError("another client already owns this migration run")
     try:
-        schema(db)
+        # Observers must remain usable while the long-running worker owns the
+        # exclusive lock. Only commands that change a run need that lock.
+        if args.command not in ("report", "diagnostics"):
+            lock = "ow_migration_v2:" + hashlib.sha256(args.run_id.encode()).hexdigest()[:40]
+            with db.cursor() as cur:
+                cur.execute("SELECT GET_LOCK(%s,0)", (lock,))
+                if cur.fetchone()[0] != 1:
+                    raise RuntimeError("another client already owns this migration run")
+            schema(db)
         if args.command == "plan":
             plan(db, args.run_id, args.catalog_db, set(args.exclude_game), args.batch_size)
         elif args.command == "retry":

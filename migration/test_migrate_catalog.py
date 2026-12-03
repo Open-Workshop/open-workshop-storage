@@ -1,8 +1,11 @@
 """Opt-in integration test against dedicated local MySQL test databases."""
 
 import json
+import hashlib
 import os
 import socketserver
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -112,6 +115,24 @@ class MigrationTest(unittest.TestCase):
                     self.assertEqual(sum(row["size_mismatches"] for row in diagnostics), 6)
                     self.assertEqual(sum(row["count"] for row in diagnostics if row["status"] == "missing"), 1)
                     self.assertEqual(sum(row["count"] for row in diagnostics if row["status"] == "oversize"), 1)
+                    # Monitoring must work concurrently with the watcher,
+                    # while a second writer must still be rejected.
+                    lock = "ow_migration_v2:" + hashlib.sha256(run.encode()).hexdigest()[:40]
+                    with db.cursor() as cur:
+                        cur.execute("SELECT GET_LOCK(%s,0)", (lock,))
+                        self.assertEqual(cur.fetchone()[0], 1)
+                    env = os.environ.copy()
+                    env["OW_MIGRATION_DB_NAME"] = database
+                    script = str(Path(migration.__file__).resolve())
+                    for command in ("report", "diagnostics"):
+                        result = subprocess.run([sys.executable, script, command, "--run-id", run], env=env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout)["run_id"], run)
+                    writer = subprocess.run([sys.executable, script, "plan", "--run-id", run, "--catalog-db", catalog], env=env, capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(writer.returncode, 0)
+                    self.assertIn("another client already owns", writer.stderr)
+                    with db.cursor() as cur:
+                        cur.execute("SELECT RELEASE_LOCK(%s)", (lock,))
                 finally:
                     server.shutdown()
                     server.server_close()
