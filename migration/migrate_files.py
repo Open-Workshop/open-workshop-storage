@@ -96,6 +96,17 @@ def scan_directory(db, run_id, root):
             if not stat.S_ISDIR(os.lstat(base).st_mode) or os.path.commonpath((root, os.path.realpath(base))) != root:
                 raise OSError("directory is not inside the source root")
             scanned = 0
+            directories, files = [], []
+
+            def flush_entries():
+                if directories:
+                    cur.executemany("INSERT IGNORE INTO ow_file_migration_dirs(run_id,path) VALUES(%s,%s)", directories)
+                    directories.clear()
+                if files:
+                    cur.executemany("INSERT IGNORE INTO ow_file_migration_items(run_id,path,request_id,size_bytes,mtime_ns) VALUES(%s,%s,%s,%s,%s)", files)
+                    files.clear()
+                db.commit()
+
             with os.scandir(base) as entries:
                 for entry in entries:
                     path = relative + "/" + entry.name
@@ -113,16 +124,16 @@ def scan_directory(db, run_id, root):
                         issue(cur, run_id, path, f"stat failed: errno {exc.errno}")
                         continue
                     if stat.S_ISDIR(info.st_mode):
-                        cur.execute("INSERT IGNORE INTO ow_file_migration_dirs(run_id,path) VALUES(%s,%s)", (run_id, encoded))
+                        directories.append((run_id, encoded))
                     elif stat.S_ISREG(info.st_mode):
                         request_id = str(uuid.uuid5(NAMESPACE, run_id + "\0" + path))
-                        cur.execute("INSERT IGNORE INTO ow_file_migration_items(run_id,path,request_id,size_bytes,mtime_ns) VALUES(%s,%s,%s,%s,%s)",
-                                    (run_id, encoded, request_id, info.st_size, info.st_mtime_ns))
+                        files.append((run_id, encoded, request_id, info.st_size, info.st_mtime_ns))
                     else:
                         issue(cur, run_id, path, "not a regular file or directory")
                     scanned += 1
                     if scanned % 256 == 0:
-                        db.commit()
+                        flush_entries()
+            flush_entries()
             cur.execute("UPDATE ow_file_migration_dirs SET status='complete',error=NULL WHERE run_id=%s AND path=%s", (run_id, row[0]))
         except OSError as exc:
             cur.execute("UPDATE ow_file_migration_dirs SET status='failed',error=%s WHERE run_id=%s AND path=%s",
@@ -271,7 +282,11 @@ def main():
             print(json.dumps({'retried': retry(db, args.run_id, root, set(args.retry_status), args.retry_directories, args.batch_size)}))
             return
         while True:
-            scanned = scan_directory(db, args.run_id, root)
+            scanned = False
+            for _ in range(16):
+                if not scan_directory(db, args.run_id, root):
+                    break
+                scanned = True
             reconcile(db, args.run_id, args.socket, args.batch_size)
             submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size)
             current = report(db, args.run_id)

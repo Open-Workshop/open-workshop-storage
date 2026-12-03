@@ -56,6 +56,38 @@ class Handler(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(os.getenv('OW_MIGRATION_TEST') == '1', 'requires dedicated local test DB')
 class FileMigrationTest(unittest.TestCase):
+    def test_large_directory_scan_is_batched_and_replayable(self):
+        database = os.environ['OW_MIGRATION_TEST_DATABASE']
+        self.assertTrue(database.endswith('_test'))
+        self.assertIn(os.environ.get('OW_MIGRATION_DB_HOST', '127.0.0.1'), ('localhost', '127.0.0.1'))
+        db = pymysql.connect(host=os.environ.get('OW_MIGRATION_DB_HOST', '127.0.0.1'),
+            user=os.environ['OW_MIGRATION_DB_USER'], password=os.environ['OW_MIGRATION_DB_PASSWORD'],
+            database=database, autocommit=False)
+        run = 'batch-test-' + uuid.uuid4().hex
+        try:
+            migration.schema(db)
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'avatar').mkdir()
+                (root / 'resource').mkdir()
+                for n in range(260):
+                    (root / 'resource' / f'{n:04}.webp').write_bytes(b'x')
+                migration.init_run(db, run, str(root))
+                while migration.scan_directory(db, run, str(root)):
+                    pass
+                self.assertEqual(migration.report(db, run)['files'][0]['count'], 260)
+                with db.cursor() as cur:
+                    cur.execute("UPDATE ow_file_migration_dirs SET status='pending' WHERE run_id=%s AND path=%s", (run, b'resource'))
+                db.commit()
+                self.assertTrue(migration.scan_directory(db, run, str(root)))
+                self.assertEqual(migration.report(db, run)['files'][0]['count'], 260)
+        finally:
+            with db.cursor() as cur:
+                for table in ('ow_file_migration_issues', 'ow_file_migration_items', 'ow_file_migration_dirs', 'ow_file_migration_runs'):
+                    cur.execute(f'DELETE FROM {table} WHERE run_id=%s', (run,))
+            db.commit()
+            db.close()
+
     def test_scan_resume_idempotent_submit_and_anomalies(self):
         database = os.environ['OW_MIGRATION_TEST_DATABASE']
         self.assertTrue(database.endswith('_test'))
