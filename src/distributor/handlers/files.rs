@@ -42,13 +42,13 @@ pub struct BlurhashBatchResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct DownloadPath {
-    storage_type: String,
-    path: String,
+    pub(crate) storage_type: String,
+    pub(crate) path: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct DownloadQuery {
-    filename: Option<String>,
+    pub(crate) filename: Option<String>,
 }
 
 fn error_response(status: StatusCode, content: impl Into<String>) -> Response {

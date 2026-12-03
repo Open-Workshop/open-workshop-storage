@@ -9,9 +9,11 @@ unsafe_code = "forbid"
 
 [features]
 dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:zip"]
-dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:uuid", "dep:fs2", "dep:s3"]
+dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:uuid", "dep:fs2", "dep:s3", "dep:tar", "dep:time"]
 
 [dependencies]
+tar = { version = "0.4", default-features = false, optional = true }
+time = { version = "0.3", optional = true }
 rmp-serde = { version = "1.3.1", optional = true }
 serde_bytes = { version = "0.11.19", optional = true }
 zip = { version = "2.4.2", default-features = false, features = ["deflate", "bzip2", "deflate64", "zstd"], optional = true }
@@ -166,3 +168,11 @@ path = "tests/integration/loader/dedup/dedup_whole_integration.rs"
 [[test]]
 name = "dedup_whole_transfer_integration"
 path = "tests/integration/loader/dedup/dedup_whole_transfer_integration.rs"
+
+[[test]]
+name = "dedup_tar_frames"
+path = "tests/integration/distributor/dedup_tar_frames.rs"
+
+[[test]]
+name = "dedup_catalog"
+path = "tests/integration/distributor/dedup_catalog.rs"

@@ -13,3 +13,6 @@ pub mod runtime;
 pub mod state;
 pub mod telemetry;
 pub mod web;
+
+#[cfg(feature = "dedup-experimental")]
+pub mod dedup_format;

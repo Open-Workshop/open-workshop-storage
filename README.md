@@ -9,7 +9,7 @@ Both binaries share the same environment-variable configuration and the same sto
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture and checks and [AGENTS.md](AGENTS.md) for project rules.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture and checks and [AGENTS.md](AGENTS.md) for project rules. The in-progress deduplicated archive reader is described in [docs/DEDUP_DISTRIBUTOR.md](docs/DEDUP_DISTRIBUTOR.md).
 
 ## Requirements
 

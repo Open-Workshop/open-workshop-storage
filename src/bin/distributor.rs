@@ -23,7 +23,21 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or(None);
     let config = AppConfig::load();
     let state = AppState::new(config)?;
-    let app = build_distributor_router(state);
+    #[cfg(feature = "dedup-storage")]
+    let app = if let Some(reader) =
+        open_workshop_storage::distributor::dedup::reader::Reader::from_env().await?
+    {
+        open_workshop_storage::distributor::routes::build_dedup_distributor_router(state, reader)
+    } else {
+        build_distributor_router(state)
+    };
+    #[cfg(not(feature = "dedup-storage"))]
+    let app = {
+        if std::env::var_os("OW_DISTRIBUTOR_DEDUP_ENABLED").is_some_and(|v| v != "0") {
+            anyhow::bail!("dedup distributor mode requires the dedup-storage feature");
+        }
+        build_distributor_router(state)
+    };
     let host = std::env::var("OPEN_WORKSHOP_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = std::env::var("OPEN_WORKSHOP_PORT")
         .ok()

@@ -1,0 +1,118 @@
+//! Opt-in reader configuration for the new storage backend.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::Uri;
+use object_store::{
+    aws::AmazonS3Builder, path::Path, prefix::PrefixStore, ClientOptions, ObjectStore,
+};
+use tokio::sync::Semaphore;
+
+use crate::distributor::dedup::catalog::Catalog;
+
+pub struct Reader {
+    pub catalog: Catalog,
+    pub store: Arc<dyn ObjectStore>,
+    pub requests: Arc<Semaphore>,
+    pub max_range_bytes: u64,
+    pub plan_budget_bytes: usize,
+}
+
+impl Reader {
+    /// Nothing changes for existing deployments unless explicitly enabled.
+    pub async fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
+        match std::env::var("OW_DISTRIBUTOR_DEDUP_ENABLED").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(None),
+            Ok("1") => {}
+            _ => anyhow::bail!("OW_DISTRIBUTOR_DEDUP_ENABLED must be 0 or 1"),
+        }
+        fn required(name: &str) -> anyhow::Result<String> {
+            let value = std::env::var(name)?;
+            if value.is_empty() {
+                anyhow::bail!("{name} must not be empty");
+            }
+            Ok(value)
+        }
+        fn limit(name: &str, default: usize, max: usize) -> anyhow::Result<usize> {
+            let value = std::env::var(name)
+                .ok()
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(default);
+            if value == 0 || value > max {
+                anyhow::bail!("{name} is outside allowed bounds");
+            }
+            Ok(value)
+        }
+        let database_url = required("OW_DISTRIBUTOR_DATABASE_URL")?;
+        let database_name = required("OW_DISTRIBUTOR_DATABASE_NAME")?;
+        let endpoint = required("OW_DISTRIBUTOR_S3_ENDPOINT")?;
+        let bucket = required("OW_DISTRIBUTOR_S3_BUCKET")?;
+        let prefix = std::env::var("OW_DISTRIBUTOR_S3_PREFIX").unwrap_or_default();
+        let region = required("OW_DISTRIBUTOR_S3_REGION")?;
+        let access = required("OW_DISTRIBUTOR_S3_ACCESS_KEY")?;
+        let secret = required("OW_DISTRIBUTOR_S3_SECRET_KEY")?;
+        let uri: Uri = endpoint.parse()?;
+        let allow_http = uri.scheme_str() == Some("http")
+            && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if uri.authority().is_none()
+            || uri.query().is_some()
+            || endpoint.contains('@')
+            || (uri.scheme_str() != Some("https") && !allow_http)
+        {
+            anyhow::bail!("S3 endpoint must use HTTPS or local HTTP");
+        }
+        if !prefix.is_empty()
+            && (prefix.starts_with('/') || prefix.ends_with('/') || Path::parse(&prefix).is_err())
+        {
+            anyhow::bail!("invalid S3 prefix");
+        }
+        let bound_bucket = if prefix.is_empty() {
+            bucket.clone()
+        } else {
+            format!("{bucket}/{prefix}")
+        };
+        let catalog = Catalog::connect(
+            &database_url,
+            &database_name,
+            &endpoint,
+            &bound_bucket,
+            &region,
+        )
+        .await?;
+        let store = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name(bucket)
+            .with_region(region)
+            .with_access_key_id(access)
+            .with_secret_access_key(secret)
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(60)))
+            .with_allow_http(allow_http)
+            .with_virtual_hosted_style_request(false)
+            .build()?;
+        let store: Arc<dyn ObjectStore> = if prefix.is_empty() {
+            Arc::new(store)
+        } else {
+            Arc::new(PrefixStore::new(store, prefix))
+        };
+        let concurrency = limit("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 4, 64)?;
+        let max_range_bytes = limit(
+            "OW_DISTRIBUTOR_MAX_RANGE_BYTES",
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )? as u64;
+        let plan_budget_bytes = limit(
+            "OW_DISTRIBUTOR_PLAN_BYTES",
+            16 * 1024 * 1024,
+            128 * 1024 * 1024,
+        )?;
+        Ok(Some(Arc::new(Self {
+            catalog,
+            store,
+            requests: Arc::new(Semaphore::new(concurrency)),
+            max_range_bytes,
+            plan_budget_bytes,
+        })))
+    }
+}
