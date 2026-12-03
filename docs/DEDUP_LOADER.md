@@ -41,9 +41,19 @@ On storage, an exclusive staging lock lets the Loader remove its own stale
 The original file is only opened for reading; its hash is calculated once and
 its inode, size and nanosecond modification/change times are checked throughout
 ingestion. Chunks are individually compressed; metadata is in MySQL,
-frame packs are in S3. Uploads are registered as pending, read back and hashed;
-chunk references, manifest, pack state and job completion are committed in one
-database transaction. A crash may leave pending S3 objects or spool files.
+frame packs are in S3. Uploads are registered as pending before transmission.
+By default every pack is read back and hashed. `OW_DEDUP_S3_VERIFY_MODE=checksum`
+enables the provider's SHA-256 validation for successful PUTs, with independent
+full readback for approximately one randomly selected pack in 16; a failed or
+ambiguous PUT is always read back and compared before recovery. Enable this
+mode only after confirming the provider rejects wrong SHA-256 checksums. The
+`verification_method` column records the method for each newly committed pack;
+NULL on older rows means that per-pack method was not recorded. Two packs can
+upload concurrently for pack limits up to 16 MiB; larger packs remain serial
+to bound memory. S3 PUT and readback timings are sums of request durations and
+can exceed elapsed wall time when uploads overlap. Chunk references, manifest,
+pack state and job completion are committed in one database transaction. A
+crash may leave pending S3 objects or spool files.
 Old unreferenced pending packs are cleaned after a grace period; archive
 replacement and deletion update references transactionally and retain retired
 data for a future reader-safe compactor. See `migration/README.md` for the

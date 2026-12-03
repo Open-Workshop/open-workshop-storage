@@ -1,6 +1,11 @@
 #![cfg(feature = "dedup-storage")]
 
-use object_store::{aws::AmazonS3Builder, memory::InMemory, ClientOptions, RetryConfig};
+use object_store::{
+    aws::AmazonS3Builder,
+    memory::InMemory,
+    throttle::{ThrottleConfig, ThrottledStore},
+    ClientOptions, ObjectStoreExt, RetryConfig,
+};
 use open_workshop_storage::dedup_commit::{commit_archive, delete_archive_metadata, IngestMetrics};
 use open_workshop_storage::dedup_experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
@@ -8,6 +13,127 @@ use open_workshop_storage::dedup_experimental::{
 use open_workshop_storage::dedup_queue::Queue;
 use open_workshop_storage::dedup_staging::Staging;
 use sqlx::Row;
+
+#[tokio::test]
+async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    assert!(database.ends_with("_test"));
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-parallel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let mut random = u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into()?);
+    if random == 0 {
+        random = 1;
+    }
+    let data: Vec<u8> = (0..5 * 1024 * 1024)
+        .map(|_| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as u8
+        })
+        .collect();
+    let mut spool = Staging::create(&root, 10 * 1024 * 1024)?;
+    let file = prepare_file(
+        "random.bin".into(),
+        data.as_slice(),
+        ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        1,
+        &mut spool,
+    )?;
+    let manifest = ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(1),
+        files: vec![ArchiveFile {
+            content: file,
+            unix_mode: 0o100644,
+            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            source_metrics: None,
+        }],
+        directories: vec![],
+        directory_metadata: vec![],
+        symlinks: vec![],
+    };
+    let store = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_put_per_call: std::time::Duration::from_millis(400),
+            wait_get_per_call: std::time::Duration::from_millis(400),
+            ..Default::default()
+        },
+    );
+    let key = format!("parallel-test/{}", uuid::Uuid::new_v4());
+    let job_id = queue
+        .enqueue(&key, "source", &serde_json::json!({}))
+        .await?;
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.expect("queued job");
+    assert_eq!(job.id, job_id);
+    let started = std::time::Instant::now();
+    commit_archive(
+        &mut worker,
+        &store,
+        &job,
+        &manifest,
+        [3; 32],
+        data.len() as u64,
+        &mut spool,
+        1024 * 1024,
+        &IngestMetrics::default(),
+    )
+    .await?;
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let (put_ms, get_ms): (u64, u64) = sqlx::query_as(
+        "SELECT s3_put_ms,s3_verify_ms FROM ow_dedup_ingest_metrics WHERE object_key=?",
+    )
+    .bind(key.as_bytes())
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        put_ms + get_ms > 2400,
+        "test must contain multiple delayed packs"
+    );
+    assert!(
+        wall_ms + 500 < put_ms + get_ms,
+        "expected overlap: wall={wall_ms}, network sum={}",
+        put_ms + get_ms
+    );
+    assert_eq!(queue.get(&job_id).await?.unwrap().status, "complete");
+    store.config_mut(|cfg| {
+        cfg.wait_get_per_call = std::time::Duration::ZERO;
+    });
+    let mut restored = Vec::new();
+    for chunk in &manifest.files[0].content.chunks {
+        let (pack, offset, length): (Vec<u8>, u64, u32) = sqlx::query_as("SELECT p.s3_key,c.pack_offset,c.stored_bytes FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id WHERE c.digest=? AND p.state='committed'")
+            .bind(chunk.id.0.to_vec()).fetch_one(&db).await?;
+        let path = object_store::path::Path::from(std::str::from_utf8(&pack)?);
+        let frame = store
+            .get_range(&path, offset..offset + u64::from(length))
+            .await?;
+        restored.extend(zstd::bulk::decompress(&frame, chunk.plain_size as usize)?);
+    }
+    assert_eq!(restored, data);
+    worker.shutdown().await?;
+    drop(spool);
+    std::fs::remove_dir(&root)?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow::Result<()> {

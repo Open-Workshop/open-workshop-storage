@@ -175,6 +175,14 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // Historical rows have NULL: they predate per-pack verification
+        // tracking and were uploaded using full readback.
+        let verify_column: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_packs' AND column_name='verification_method'")
+            .fetch_one(&pool).await?;
+        if verify_column == 0 {
+            sqlx::query("ALTER TABLE ow_dedup_packs ADD COLUMN verification_method ENUM('readback','checksum','checksum_sample','readback_recovered') NULL")
+                .execute(&pool).await?;
+        }
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_chunks (\
             digest BINARY(32) PRIMARY KEY, plain_bytes INT UNSIGNED NOT NULL,\

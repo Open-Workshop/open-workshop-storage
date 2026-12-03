@@ -96,6 +96,8 @@ class LoaderEndToEnd(unittest.TestCase):
                     "OW_DEDUP_S3_SECRET_KEY": os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     "OW_DEDUP_S3_PREFIX": prefix,
                     "OW_DEDUP_DISK_RESERVE_BYTES": "0", "OW_DEDUP_READ_BYTES_PER_SECOND": "100000000",
+                    "OW_DEDUP_PACK_BYTES": "1048576",
+                    "OW_DEDUP_S3_VERIFY_MODE": os.environ.get("OW_E2E_VERIFY_MODE", "readback"),
                     "RUST_LOG": "warn"})
                 log = open(root / "loader.log", "w+")
                 process = subprocess.Popen([os.environ["OW_E2E_LOADER_BIN"], "--dedup"], env=env, stdout=log, stderr=log)
@@ -333,6 +335,43 @@ class LoaderEndToEnd(unittest.TestCase):
                 with storage.cursor() as cur:
                     cur.execute("SELECT archives,packs FROM ow_dedup_batches WHERE id=%s", (batch_ids[0],))
                     self.assertEqual(cur.fetchone(), (2, 1))
+                # Exercise a single real archive spanning several S3 packs;
+                # reconstruct from the committed index after parallel PUTs.
+                large_data = os.urandom(3 * 1024 * 1024 + 19)
+                with zipfile.ZipFile(source / 'multi-pack.zip', 'w', zipfile.ZIP_STORED) as z:
+                    z.writestr('multi.bin', large_data)
+                large_id = str(uuid.uuid4())
+                large_key = 'e2e/multi-pack/' + token
+                migration.loader_request(sock, 'POST', '/jobs', {'request_id': large_id,
+                    'object_key': large_key, 'source': 'multi-pack.zip'})
+                deadline = time.monotonic() + (300 if remote else 60)
+                while time.monotonic() < deadline:
+                    large_job = migration.loader_request(sock, 'GET', '/jobs/' + large_id)
+                    if large_job['status'] in ('complete', 'failed'):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(large_job['status'], 'complete', large_job.get('error'))
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute('SELECT manifest FROM ow_dedup_archives WHERE object_key=%s', (large_key.encode(),))
+                    large_blob = cur.fetchone()[0]
+                large_manifest = msgpack.unpackb(zstandard.ZstdDecompressor().decompress(large_blob[4:]), raw=False)
+                cached_packs, verification_methods, restored = {}, set(), bytearray()
+                for chunk in large_manifest['files'][0]['chunks']:
+                    with storage.cursor() as cur:
+                        cur.execute('SELECT p.s3_key,c.pack_offset,c.stored_bytes,p.verification_method FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id WHERE c.digest=%s AND p.state=%s', (chunk['id'], 'committed'))
+                        pack, offset, length, method = cur.fetchone()
+                    verification_methods.add(method)
+                    key_in_s3 = (prefix + '/' if prefix else '') + pack.decode()
+                    if key_in_s3 not in cached_packs:
+                        cached_packs[key_in_s3] = s3.get_object(Bucket=os.environ['GARAGE_DEFAULT_BUCKET'], Key=key_in_s3)['Body'].read()
+                    restored.extend(zstandard.ZstdDecompressor().decompress(cached_packs[key_in_s3][offset:offset+length]))
+                self.assertGreaterEqual(len(cached_packs), 3)
+                self.assertEqual(restored, large_data)
+                if os.environ.get('OW_E2E_VERIFY_MODE', 'readback') == 'checksum':
+                    self.assertTrue(verification_methods <= {'checksum', 'checksum_sample', 'readback_recovered'}, verification_methods)
+                else:
+                    self.assertEqual(verification_methods, {'readback'})
                 # Replace an existing archive through the real queue while
                 # keeping a shared chunk referenced by the second archive.
                 first_key = f"archive/mods/{ids[0]}/main.zip"

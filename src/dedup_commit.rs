@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, MySql, QueryBuilder, Row, Transaction};
@@ -15,6 +16,9 @@ use crate::dedup_staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+// Bound additional upload/readback buffers on the 2 GiB storage host. Large
+// custom packs retain serial behavior rather than multiplying memory usage.
+const PARALLEL_PACK_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn encode_manifest_bounded(manifest: &ArchiveManifest, limit: usize) -> anyhow::Result<Vec<u8>> {
     match encode_archive_manifest(manifest, limit) {
@@ -164,6 +168,7 @@ struct NewChunk {
 struct NewPack {
     id: [u8; 16],
     chunks: Vec<NewChunk>,
+    verification_method: &'static str,
 }
 
 /// Counters measured while preparing the original; no source re-read required.
@@ -175,6 +180,9 @@ pub struct IngestMetrics {
     pub source_read_calls: u64,
     pub source_seek_calls: u64,
     pub lookup: LookupMetrics,
+    /// True only when the S3 client sends SHA-256 checksums and the
+    /// configured provider is known to reject incorrect checksums.
+    pub s3_checksum_verified: bool,
 }
 
 /// A bounded batch lets independent small archives share immutable S3 packs.
@@ -354,6 +362,12 @@ pub async fn commit_archive(
     }
     let mut new_packs = Vec::new();
     let mut timings = UploadTimings::default();
+    let mut uploads = FuturesUnordered::new();
+    let concurrency = if pack_limit <= PARALLEL_PACK_MAX_BYTES {
+        2
+    } else {
+        1
+    };
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut new_plain = 0u64;
@@ -368,16 +382,18 @@ pub async fn commit_archive(
         }
         if !buffer.is_empty() && buffer.len() + meta.stored_bytes as usize > pack_limit {
             spool.check_reserve(buffer.len() as u64)?;
-            new_packs.push(
-                upload_pack(
-                    worker,
-                    store,
-                    std::mem::take(&mut buffer),
-                    std::mem::take(&mut packed),
-                    &mut timings,
-                )
-                .await?,
-            );
+            queue_pack(
+                worker,
+                store,
+                std::mem::take(&mut buffer),
+                std::mem::take(&mut packed),
+                &mut uploads,
+                &mut new_packs,
+                &mut timings,
+                concurrency,
+                metrics.s3_checksum_verified,
+            )
+            .await?;
         }
         let frame = spool.read_frame(*id)?;
         // Staging is temporary: verify bytes before publishing, including the
@@ -399,8 +415,12 @@ pub async fn commit_archive(
     }
     if !buffer.is_empty() {
         spool.check_reserve(buffer.len() as u64)?;
-        new_packs.push(upload_pack(worker, store, buffer, packed, &mut timings).await?);
+        queue_pack(
+            worker, store, buffer, packed, &mut uploads, &mut new_packs,
+            &mut timings, concurrency, metrics.s3_checksum_verified,
+        ).await?;
     }
+    drain_packs(&mut uploads, &mut new_packs, &mut timings).await?;
 
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
@@ -454,8 +474,9 @@ pub async fn commit_archive(
             query.build().execute(&mut *tx).await?;
         }
         let result = sqlx::query(
-            "UPDATE ow_dedup_packs SET state='committed' WHERE id=? AND state='pending'",
+            "UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='pending'",
         )
+        .bind(pack.verification_method)
         .bind(pack.id.to_vec())
         .execute(&mut *tx)
         .await?;
@@ -506,6 +527,10 @@ pub async fn commit_batch(
         anyhow::bail!("invalid ingest batch limits");
     }
     worker.assert_lock().await?;
+    let checksum_verified = items[0].metrics.s3_checksum_verified;
+    if items.iter().any(|item| item.metrics.s3_checksum_verified != checksum_verified) {
+        anyhow::bail!("batch mixes S3 verification modes");
+    }
     let mut keys = HashSet::new();
     for item in items.iter() {
         if item.job.status != "running"
@@ -649,6 +674,12 @@ pub async fn commit_batch(
         }
     }
     let mut packs = Vec::new();
+    let mut uploads = FuturesUnordered::new();
+    let concurrency = if pack_limit <= PARALLEL_PACK_MAX_BYTES {
+        2
+    } else {
+        1
+    };
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut timings = UploadTimings::default();
@@ -664,16 +695,18 @@ pub async fn commit_batch(
         }
         if !buffer.is_empty() && buffer.len() + meta.stored_bytes as usize > pack_limit {
             items[info.owner].spool.check_reserve(buffer.len() as u64)?;
-            packs.push(
-                upload_pack(
-                    worker,
-                    store,
-                    std::mem::take(&mut buffer),
-                    std::mem::take(&mut packed),
-                    &mut timings,
-                )
-                .await?,
-            );
+            queue_pack(
+                worker,
+                store,
+                std::mem::take(&mut buffer),
+                std::mem::take(&mut packed),
+                &mut uploads,
+                &mut packs,
+                &mut timings,
+                concurrency,
+                checksum_verified,
+            )
+            .await?;
         }
         let frame = items[info.owner].spool.read_frame(*id)?;
         let plain = zstd::bulk::decompress(&frame, meta.plain_bytes as usize)?;
@@ -694,8 +727,12 @@ pub async fn commit_batch(
     }
     if !buffer.is_empty() {
         items[0].spool.check_reserve(buffer.len() as u64)?;
-        packs.push(upload_pack(worker, store, buffer, packed, &mut timings).await?);
+        queue_pack(
+            worker, store, buffer, packed, &mut uploads, &mut packs,
+            &mut timings, concurrency, checksum_verified,
+        ).await?;
     }
+    drain_packs(&mut uploads, &mut packs, &mut timings).await?;
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
     let existing_ids: Vec<_> = ordered
@@ -738,7 +775,8 @@ pub async fn commit_batch(
             });
             query.build().execute(&mut *tx).await?;
         }
-        if sqlx::query("UPDATE ow_dedup_packs SET state='committed' WHERE id=? AND state='pending'")
+        if sqlx::query("UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='pending'")
+            .bind(pack.verification_method)
             .bind(pack.id.to_vec())
             .execute(&mut *tx)
             .await?
@@ -780,13 +818,34 @@ pub async fn commit_batch(
     Ok(())
 }
 
-async fn upload_pack(
+type PendingPacks<'a> = FuturesUnordered<BoxFuture<'a, anyhow::Result<(NewPack, UploadTimings)>>>;
+
+fn collect_pack(result: anyhow::Result<(NewPack, UploadTimings)>, packs: &mut Vec<NewPack>, timings: &mut UploadTimings) -> anyhow::Result<()> {
+    let (pack, item) = result?;
+    timings.put_ms = timings.put_ms.saturating_add(item.put_ms);
+    timings.verify_ms = timings.verify_ms.saturating_add(item.verify_ms);
+    packs.push(pack);
+    Ok(())
+}
+
+async fn drain_packs(uploads: &mut PendingPacks<'_>, packs: &mut Vec<NewPack>, timings: &mut UploadTimings) -> anyhow::Result<()> {
+    while let Some(result) = uploads.next().await {
+        collect_pack(result, packs, timings)?;
+    }
+    Ok(())
+}
+
+async fn queue_pack<'a>(
     worker: &mut Worker,
-    store: &dyn ObjectStore,
+    store: &'a dyn ObjectStore,
     data: Vec<u8>,
     chunks: Vec<NewChunk>,
+    uploads: &mut PendingPacks<'a>,
+    packs: &mut Vec<NewPack>,
     timings: &mut UploadTimings,
-) -> anyhow::Result<NewPack> {
+    concurrency: usize,
+    checksum_verified: bool,
+) -> anyhow::Result<()> {
     worker.assert_lock().await?;
     let id = *uuid::Uuid::new_v4().as_bytes();
     let key = format!("packs/{}", uuid::Uuid::from_bytes(id));
@@ -794,6 +853,23 @@ async fn upload_pack(
     sqlx::query("INSERT INTO ow_dedup_packs (id,s3_key,state,stored_bytes,frame_count,sha256) VALUES (?,?,'pending',?,?,?)")
         .bind(id.to_vec()).bind(key.as_bytes()).bind(data.len() as u64).bind(chunks.len() as u64).bind(&hash)
         .execute(&mut *worker.connection).await?;
+    uploads.push(Box::pin(upload_registered_pack(store, data, chunks, id, key, hash, checksum_verified)));
+    if uploads.len() >= concurrency {
+        collect_pack(uploads.next().await.expect("registered upload"), packs, timings)?;
+    }
+    Ok(())
+}
+
+async fn upload_registered_pack(
+    store: &dyn ObjectStore,
+    data: Vec<u8>,
+    chunks: Vec<NewChunk>,
+    id: [u8; 16],
+    key: String,
+    hash: Vec<u8>,
+    checksum_verified: bool,
+) -> anyhow::Result<(NewPack, UploadTimings)> {
+    let mut timings = UploadTimings::default();
     let path = Path::from(key);
     let started = Instant::now();
     let put_result = store
@@ -807,6 +883,16 @@ async fn upload_pack(
         )
         .await;
     timings.put_ms = timings.put_ms.saturating_add(elapsed_ms(started));
+    // Sample one out of 16 UUID-selected packs for independent readback.
+    // Always read back after an ambiguous PUT because Bucket.ru does not
+    // expose the stored SHA-256 through HEAD metadata.
+    let sample = id[0] & 15 == 0;
+    if put_result.is_ok() && checksum_verified && !sample {
+        return Ok((NewPack { id, chunks, verification_method: "checksum" }, timings));
+    }
+    let method = if put_result.is_err() { "readback_recovered" }
+        else if checksum_verified { "checksum_sample" }
+        else { "readback" };
     let started = Instant::now();
     // A provider can persist a PUT and lose its response. A conditional retry
     // may then report "already exists" even though our exact bytes are there.
@@ -821,7 +907,7 @@ async fn upload_pack(
     if Sha256::digest(&recovered).as_slice() != hash {
         anyhow::bail!("S3 pack verification failed");
     }
-    Ok(NewPack { id, chunks })
+    Ok((NewPack { id, chunks, verification_method: method }, timings))
 }
 
 #[cfg(test)]
@@ -830,6 +916,34 @@ mod manifest_limit_tests {
     use crate::dedup_experimental::{
         ArchiveFile, ChunkRef, FileManifest, SourceFileMetrics, TextSketch,
     };
+
+    #[tokio::test]
+    async fn checksum_mode_samples_and_recovers_ambiguous_puts() {
+        use object_store::{memory::InMemory, throttle::{ThrottleConfig, ThrottledStore}};
+        let store = ThrottledStore::new(InMemory::new(), ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(100), ..Default::default()
+        });
+        let data = b"payload".to_vec();
+        let hash = Sha256::digest(&data).to_vec();
+        let mut unsampled = [1u8; 16];
+        unsampled[0] = 1;
+        let (pack, timings) = upload_registered_pack(&store, data.clone(), vec![], unsampled,
+            "packs/checksum".into(), hash.clone(), true).await.unwrap();
+        assert_eq!(pack.verification_method, "checksum");
+        assert_eq!(timings.verify_ms, 0);
+        let sampled = [0u8; 16];
+        let (pack, timings) = upload_registered_pack(&store, data.clone(), vec![], sampled,
+            "packs/sample".into(), hash.clone(), true).await.unwrap();
+        assert_eq!(pack.verification_method, "checksum_sample");
+        assert!(timings.verify_ms >= 90);
+        // Existing object simulates a persisted PUT whose response was lost:
+        // the conditional retry fails, so we must read and compare its bytes.
+        let (pack, _) = upload_registered_pack(&store, data.clone(), vec![], unsampled,
+            "packs/checksum".into(), hash.clone(), true).await.unwrap();
+        assert_eq!(pack.verification_method, "readback_recovered");
+        assert!(upload_registered_pack(&store, data, vec![], unsampled,
+            "packs/checksum".into(), vec![0; 32], true).await.is_err());
+    }
 
     #[test]
     fn optional_sketch_cannot_reject_an_otherwise_valid_manifest() {

@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use object_store::{aws::AmazonS3Builder, prefix::PrefixStore, ClientOptions, ObjectStore};
+use object_store::{aws::{AmazonS3Builder, Checksum}, prefix::PrefixStore, ClientOptions, ObjectStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
@@ -55,6 +55,7 @@ pub struct Settings {
     pub pack_limit: usize,
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
+    pub s3_checksum_verified: bool,
 }
 
 impl Settings {
@@ -111,6 +112,11 @@ impl Settings {
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES", 16 * 1024 * 1024)?)?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND", 16 * 1024 * 1024)?,
             s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS", 600)?,
+            s3_checksum_verified: match std::env::var("OW_DEDUP_S3_VERIFY_MODE").as_deref() {
+                Ok("checksum") => true,
+                Ok("readback") | Err(std::env::VarError::NotPresent) => false,
+                _ => anyhow::bail!("OW_DEDUP_S3_VERIFY_MODE must be readback or checksum"),
+            },
         };
         if settings.s3_timeout_seconds == 0
             || settings.read_bytes_per_second == 0
@@ -652,6 +658,7 @@ fn prepare(
             source_read_calls: input.read_calls,
             source_seek_calls: input.seek_calls,
             lookup,
+            s3_checksum_verified: settings.s3_checksum_verified,
         },
     })
 }
@@ -1046,7 +1053,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         }
     }
     let allow_http = settings.s3_endpoint.starts_with("http://");
-    let store = AmazonS3Builder::new()
+    let store_builder = AmazonS3Builder::new()
         .with_endpoint(&settings.s3_endpoint)
         .with_bucket_name(&settings.s3_bucket)
         .with_region(&settings.s3_region)
@@ -1056,8 +1063,12 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             ClientOptions::new().with_timeout(Duration::from_secs(settings.s3_timeout_seconds)),
         )
         .with_allow_http(allow_http)
-        .with_virtual_hosted_style_request(false)
-        .build()?;
+        .with_virtual_hosted_style_request(false);
+    let store = if settings.s3_checksum_verified {
+        store_builder.with_checksum_algorithm(Checksum::SHA256)
+    } else {
+        store_builder
+    }.build()?;
     let store: Arc<dyn ObjectStore> = if settings.s3_prefix.is_empty() {
         Arc::new(store)
     } else {
