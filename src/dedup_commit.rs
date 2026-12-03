@@ -125,7 +125,12 @@ async fn delete_archive_transaction(
         anyhow::bail!("archive changed during deletion");
     }
     true
-    } else { false };
+    } else {
+        let whole: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
+            .bind(object_key.as_bytes()).fetch_one(&mut *tx).await?;
+        if whole != 0 { anyhow::bail!("logical key belongs to a whole file"); }
+        false
+    };
     if let Some(id) = job_id {
         let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
             .bind(id).execute(&mut *tx).await?.rows_affected();
@@ -273,6 +278,13 @@ pub async fn commit_archive(
         anyhow::bail!("expected a running ingest or replacement job");
     }
     worker.assert_lock().await?;
+    let other: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
+        .bind(job.object_key.as_bytes())
+        .fetch_one(&mut *worker.connection)
+        .await?;
+    if other != 0 {
+        anyhow::bail!("logical key belongs to a whole file");
+    }
     let blob = encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?;
     let manifest_bytes = blob.len() as u64;
     let old: Option<(Vec<u8>, Vec<u8>)> =
@@ -502,6 +514,21 @@ pub async fn commit_batch(
         {
             anyhow::bail!("batch contains duplicate keys or jobs other than running ingests");
         }
+    }
+    let mut other_keys: QueryBuilder<MySql> =
+        QueryBuilder::new("SELECT object_key FROM ow_dedup_files WHERE object_key IN (");
+    let mut others = other_keys.separated(",");
+    for item in items.iter() {
+        others.push_bind(item.job.object_key.as_bytes().to_vec());
+    }
+    others.push_unseparated(") LIMIT 1");
+    if other_keys
+        .build()
+        .fetch_optional(&mut *worker.connection)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("batch includes a key belonging to a whole file");
     }
     let mut key_query: QueryBuilder<MySql> =
         QueryBuilder::new("SELECT object_key FROM ow_dedup_archives WHERE object_key IN (");

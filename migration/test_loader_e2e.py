@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import tarfile
+import threading
 import time
 import unittest
 import uuid
@@ -20,6 +21,7 @@ import pymysql
 import zstandard
 
 import migrate_catalog as migration
+import migrate_files as file_migration
 
 
 @unittest.skipUnless(os.getenv("OW_STORAGE_E2E_TEST") == "1", "requires local test services")
@@ -32,7 +34,7 @@ class LoaderEndToEnd(unittest.TestCase):
         remote = os.getenv("OW_E2E_REMOTE_S3") == "1"
         self.assertEqual(os.environ["AWS_ENDPOINT_URL"], "https://s3.buckets.ru" if remote else "http://127.0.0.1:3900")
         user, password = os.environ["MYSQL_USER"], os.environ["MYSQL_PASSWORD"]
-        params = dict(host="127.0.0.1", user=user, password=password, autocommit=False)
+        params = dict(host="127.0.0.1", port=int(os.environ.get("OW_E2E_DB_PORT", "3306")), user=user, password=password, autocommit=False)
         storage = pymysql.connect(database=dbname, **params)
         mig = pymysql.connect(database=migration_db, **params)
         catalog_db = pymysql.connect(database=catalog, **params)
@@ -41,12 +43,17 @@ class LoaderEndToEnd(unittest.TestCase):
         first_id = 1_000_000_000_000 + int(token[:10], 16)
         ids = (first_id, first_id + 1)
         run = "e2e-" + token
+        file_run = "files-e2e-" + token
+        file_schema_created = False
         process = None
+        watchdog_stop = threading.Event()
+        watchdog = None
         try:
             with tempfile.TemporaryDirectory(prefix="ow-loader-e2e-") as temp:
                 root = Path(temp)
                 source, staging, runtime = (root / "source", root / "staging", root / "run")
-                for directory in (source, staging, runtime):
+                file_source = root / "whole-source"
+                for directory in (source, file_source, staging, runtime):
                     directory.mkdir(mode=0o700)
                 shared = os.urandom(200_000)
                 xml_content = f"<mods token='{token}'>" + "".join(f"<entry id='{i}'>example</entry>" for i in range(50)) + "</mods>"
@@ -65,14 +72,21 @@ class LoaderEndToEnd(unittest.TestCase):
                         link.external_attr = 0o120777 << 16
                         z.writestr(link, "data/shared.bin")
                 with catalog_db.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM mods")
+                    self.assertEqual(cur.fetchone()[0], 0, "E2E catalog must be isolated and empty")
                     cur.executemany("INSERT INTO mods (id,game,size) VALUES (%s,%s,%s)",
                         [(mid, 6 if index == 0 else 1, (source / str(mid) / "main.zip").stat().st_size)
                          for index, mid in enumerate(ids)])
+                    # Explicit missing source; do not rely on leftovers from
+                    # a different test in a shared catalog.
+                    cur.execute("INSERT INTO mods (id,game,size) VALUES (%s,%s,%s)",
+                                (first_id + 2, 1, 123))
                 catalog_db.commit()
-                url = f"mysql://{quote(user, safe='')}:{quote(password, safe='')}@127.0.0.1/{dbname}"
+                url = f"mysql://{quote(user, safe='')}:{quote(password, safe='')}@127.0.0.1:{params['port']}/{dbname}"
                 env = os.environ.copy()
                 env.update({"OW_DEDUP_SOCKET": str(runtime / "loader.sock"),
-                    "OW_DEDUP_SOURCE_ROOT": str(source), "OW_DEDUP_STAGING_ROOT": str(staging),
+                    "OW_DEDUP_SOURCE_ROOT": str(source), "OW_DEDUP_FILE_SOURCE_ROOT": str(file_source),
+                    "OW_DEDUP_STAGING_ROOT": str(staging),
                     "OW_DEDUP_DATABASE_URL": url, "OW_DEDUP_DATABASE_NAME": dbname,
                     "OW_DEDUP_S3_ENDPOINT": os.environ["AWS_ENDPOINT_URL"],
                     "OW_DEDUP_S3_BUCKET": os.environ["GARAGE_DEFAULT_BUCKET"],
@@ -95,6 +109,17 @@ class LoaderEndToEnd(unittest.TestCase):
                 if not Path(sock).exists():
                     log.seek(0)
                     self.fail("Loader did not start: " + log.read()[-3000:])
+                # The production disk watchdog is separate. Keep only the
+                # isolated E2E database heartbeat fresh during slow cloud I/O,
+                # without changing disk_paused, which individual tests use.
+                def heartbeat():
+                    with pymysql.connect(database=dbname, **params) as connection:
+                        while not watchdog_stop.wait(10):
+                            with connection.cursor() as cur:
+                                cur.execute("UPDATE ow_dedup_control SET updated_at=CURRENT_TIMESTAMP() WHERE id=1")
+                            connection.commit()
+                watchdog = threading.Thread(target=heartbeat, daemon=True)
+                watchdog.start()
                 with storage.cursor() as cur:
                     # Queue both jobs first so the real worker must exercise
                     # the multi-archive batch, independently of timing.
@@ -117,11 +142,122 @@ class LoaderEndToEnd(unittest.TestCase):
                         self.fail("local ingest failed: " + log.read()[-3000:])
                     time.sleep(0.2)
                 self.assertEqual(states.get("complete"), 2)
-                self.assertEqual(states.get("missing"), 7)
+                self.assertEqual(states.get("missing"), 1)
+                # Whole resources go through the same actual worker and queue.
+                whole_key = "e2e/image/" + token
+                whole_source = file_source / "picture.webp"
+                whole_bytes = b"test-image-" + token.encode()
+                whole_source.write_bytes(whole_bytes)
+                whole_id = str(uuid.uuid4())
+                req = {"object_key": whole_key, "source": "picture.webp", "request_id": whole_id,
+                       "attributes": {"content_type": "image/webp"}}
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/files/put", req)["id"], whole_id)
+                deadline = time.monotonic() + (120 if remote else 30)
+                while time.monotonic() < deadline:
+                    whole_job = migration.loader_request(sock, "GET", "/jobs/" + whole_id)
+                    if whole_job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(whole_job["status"], "complete", whole_job.get("error"))
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT v.s3_key,v.sha256,v.size_bytes FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE f.object_key=%s", (whole_key.encode(),))
+                    whole_s3_key, whole_sha, whole_size = cur.fetchone()
+                    self.assertEqual(whole_sha, hashlib.sha256(whole_bytes).digest())
+                    self.assertEqual(whole_size, len(whole_bytes))
                 s3 = boto3.client("s3", endpoint_url=os.environ["AWS_ENDPOINT_URL"],
                     aws_access_key_id=os.environ["GARAGE_DEFAULT_ACCESS_KEY"],
                     aws_secret_access_key=os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     region_name=os.environ.get("AWS_DEFAULT_REGION", "garage"))
+                s3_key = (prefix + "/" if prefix else "") + whole_s3_key.decode()
+                self.assertEqual(s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=s3_key)["Body"].read(), whole_bytes)
+                # Exercise the separate resource migrator against the real
+                # Loader and its distinct whole-file source root.
+                (file_source / 'avatar').mkdir()
+                resource_dir = file_source / 'resource' / 'mods' / token
+                resource_dir.mkdir(parents=True)
+                resource_bytes = b'resource-migration-' + token.encode()
+                (resource_dir / 'main.webp').write_bytes(resource_bytes)
+                resource_key = f'resource/mods/{token}/main.webp'
+                file_migration.schema(mig)
+                file_schema_created = True
+                file_migration.init_run(mig, file_run, str(file_source))
+                while file_migration.scan_directory(mig, file_run, str(file_source)):
+                    pass
+                self.assertEqual(file_migration.submit(mig, file_run, str(file_source), sock, 100, 100), 1)
+                deadline = time.monotonic() + (120 if remote else 30)
+                while time.monotonic() < deadline:
+                    file_migration.reconcile(mig, file_run, sock, 100)
+                    file_states = {x['status']: x['count'] for x in file_migration.report(mig, file_run)['files']}
+                    if file_states.get('complete') == 1 or file_states.get('failed'):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(file_states.get('complete'), 1, file_states)
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT v.s3_key FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE f.object_key=%s", (resource_key.encode(),))
+                    resource_s3_key = cur.fetchone()[0].decode()
+                self.assertEqual(s3.get_object(Bucket=os.environ['GARAGE_DEFAULT_BUCKET'],
+                    Key=(prefix + '/' if prefix else '') + resource_s3_key)['Body'].read(), resource_bytes)
+                # A queued resource must not be published under stale scan
+                # metadata if it changes after the migration submitted it.
+                changing = resource_dir / 'changing.webp'
+                changing.write_bytes(b'old')
+                initial = changing.stat()
+                changed_id = str(uuid.uuid4())
+                changed_key = f'resource/mods/{token}/changing.webp'
+                with storage.cursor() as cur:
+                    cur.execute("UPDATE ow_dedup_control SET disk_paused=TRUE,updated_at=CURRENT_TIMESTAMP() WHERE id=1")
+                storage.commit()
+                migration.loader_request(sock, 'POST', '/jobs/files/put', {
+                    'request_id': changed_id, 'object_key': changed_key, 'source': changed_key,
+                    'attributes': {'source_size_bytes': initial.st_size, 'source_mtime_ns': initial.st_mtime_ns}})
+                changing.write_bytes(b'new content')
+                with storage.cursor() as cur:
+                    cur.execute("UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1")
+                storage.commit()
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    changed_job = migration.loader_request(sock, 'GET', '/jobs/' + changed_id)
+                    if changed_job['status'] in ('complete', 'failed'):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(changed_job['status'], 'failed')
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute('SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=%s', (changed_key.encode(),))
+                    self.assertEqual(cur.fetchone()[0], 0)
+                replacement_bytes = os.urandom(8 * 1024 * 1024 + 17)
+                whole_source.write_bytes(replacement_bytes)
+                replace_id = str(uuid.uuid4())
+                req["request_id"] = replace_id
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/files/replace", req)["id"], replace_id)
+                deadline = time.monotonic() + (240 if remote else 60)
+                while time.monotonic() < deadline:
+                    whole_job = migration.loader_request(sock, "GET", "/jobs/" + replace_id)
+                    if whole_job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(whole_job["status"], "complete", whole_job.get("error"))
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT v.s3_key,v.sha256,v.size_bytes,m.part_count FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id JOIN ow_dedup_file_metrics m ON m.version_id=v.id WHERE f.object_key=%s", (whole_key.encode(),))
+                    new_key, new_sha, new_size, parts = cur.fetchone()
+                    self.assertEqual(new_sha, hashlib.sha256(replacement_bytes).digest())
+                    self.assertEqual(new_size, len(replacement_bytes))
+                    self.assertEqual(parts, 2)
+                new_s3_key = (prefix + "/" if prefix else "") + new_key.decode()
+                self.assertEqual(s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=new_s3_key)["Body"].read(), replacement_bytes)
+                self.assertEqual(s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=s3_key)["Body"].read(), whole_bytes)
+                whole_delete = str(uuid.uuid4())
+                migration.loader_request(sock, "POST", "/jobs/files/delete", {"object_key": whole_key, "request_id": whole_delete})
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    whole_job = migration.loader_request(sock, "GET", "/jobs/" + whole_delete)
+                    if whole_job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(whole_job["status"], "complete", whole_job.get("error"))
                 lookup_hits, batch_hits, batch_ids = [], [], []
                 shared_chunk = None
                 for index, mod_id in enumerate(ids):
@@ -257,6 +393,9 @@ class LoaderEndToEnd(unittest.TestCase):
                     self.assertEqual(cur.fetchone()[0], 1)
                 log.close()
         finally:
+            watchdog_stop.set()
+            if watchdog is not None:
+                watchdog.join(timeout=15)
             if process is not None:
                 process.terminate()
                 try:
@@ -275,11 +414,14 @@ class LoaderEndToEnd(unittest.TestCase):
                         self.assertTrue(obj["Key"].startswith(prefix + "/"))
                         s3.delete_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=obj["Key"])
             with mig.cursor() as cur:
+                if file_schema_created:
+                    for table in ('ow_file_migration_issues', 'ow_file_migration_items', 'ow_file_migration_dirs', 'ow_file_migration_runs'):
+                        cur.execute(f'DELETE FROM {table} WHERE run_id=%s', (file_run,))
                 cur.execute("DELETE FROM ow_migration_items_v2 WHERE run_id=%s", (run,))
                 cur.execute("DELETE FROM ow_migration_runs_v2 WHERE run_id=%s", (run,))
             mig.commit()
             with catalog_db.cursor() as cur:
-                cur.execute("DELETE FROM mods WHERE id IN (%s,%s)", ids)
+                cur.execute("DELETE FROM mods WHERE id IN (%s,%s,%s)", (*ids, first_id + 2))
             catalog_db.commit()
             mig.close()
             catalog_db.close()

@@ -57,6 +57,54 @@ archive and completing its job use the same MySQL transaction.
 Do not roll back to a Loader that does not understand replacement jobs while
 any such jobs remain queued or running; it cannot safely execute them.
 
+Whole resources such as images use the same persistent single-writer queue,
+but are stored as individual immutable S3 objects instead of chunked archive
+packs. The logical key and attributes are in `ow_dedup_files`, while the
+physical object key, size, SHA-256, content type and publication state are in
+`ow_dedup_file_versions`. A future reader can obtain the current S3 object
+from this mapping; the logical key is not a filesystem path. The private
+Unix-socket API accepts `POST /jobs/files/put` and `/jobs/files/replace` with
+`object_key`, a relative `source`, `attributes`, and optional UUID
+`request_id`; `POST /jobs/files/delete` accepts `object_key` and `request_id`.
+Whole-file sources are resolved below `OW_DEDUP_FILE_SOURCE_ROOT`; when it is
+unset, `OW_DEDUP_SOURCE_ROOT` is used. Both source roots must be separate from
+the private staging directory. This permits resource migration without
+changing the root used by archive jobs that are already in the queue.
+Put requires the key not to exist; replace requires it to exist. An accepted
+job is not yet a published object: inspect its job status for completion.
+
+Writes hash the source, upload it using bounded memory, read the object back
+and compare its size and SHA-256 before atomically publishing the new mapping.
+Large files use multipart uploads; persisted upload IDs are aborted on worker
+recovery before retrying. Completed but unpublished versions are not exposed.
+Replacing or deleting a key retains the previous physical object for future
+reader-safe reclamation; retired bytes are therefore not reclaimed immediately.
+`ow_dedup_file_metrics` records source bytes, source hash time, upload time,
+verification time and multipart part count per version. `/stats` reports live,
+pending and retired versions, retired bytes and outstanding multipart uploads.
+The source must remain unchanged until the job finishes. These operations are
+for the private Loader interface; the catalog migration migrates archive ZIPs.
+
+`migrate_files.py watch --run-id NAME` is the separate client for existing
+`avatar/` and `resource/` trees under `OW_DEDUP_FILE_SOURCE_ROOT`. It records
+the directory queue and discovered files in MySQL, submits whole-file jobs
+with stable request IDs, and leaves original files untouched. An interrupted
+directory scan can be replayed; a lost Loader response is retried using the
+same payload. The Loader checks the recorded source size and modification
+time before hashing, so a change while waiting in the queue is a failed job
+rather than an object silently published with stale migration metadata. A
+changed or missing file, unreadable directory, symlink, invalid UTF-8 path or
+path exceeding the key limit is recorded for review. Reports use
+`migrate_files.py report --run-id NAME`. After stopping the watcher, retry
+terminal file failures with `retry --run-id NAME --retry-status failed`
+(repeat the flag for `changed`, `missing` or `stat_error`); existing regular
+files get fresh snapshots and request IDs. `--retry-directories` reopens
+failed directory scans. Files still missing or inaccessible remain recorded
+as failures. The adapter uses the same queue limit
+as archive migration; when the archive queue is full, it waits rather than
+displacing its jobs. Run it only with the Loader's matching file-source root
+and a stable source tree.
+
 The `deploy/` templates describe the isolated Bucket.ru service and the MySQL
 disk watchdog used for this deployment. Credentials are supplied through
 root-only systemd environment files and are never stored in this repository.

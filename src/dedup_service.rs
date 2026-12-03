@@ -30,12 +30,15 @@ use crate::{
     dedup_experimental::{ArchiveManifest, ChunkParams},
     dedup_queue::{Job, Queue, StoragePaused, Worker},
     dedup_staging::{BufferedStaging, Staging},
+    dedup_whole::{delete_file, publish_version, register_version},
+    dedup_whole_transfer::{cleanup_abandoned_files, recover_multiparts, upload_verified},
 };
 
 #[derive(Clone)]
 pub struct Settings {
     pub socket: PathBuf,
     pub source_root: PathBuf,
+    pub file_source_root: PathBuf,
     pub staging_root: PathBuf,
     pub database_url: String,
     pub database_name: String,
@@ -71,6 +74,10 @@ impl Settings {
                 .unwrap_or(default))
         }
         let source_root = std::fs::canonicalize(required("OW_DEDUP_SOURCE_ROOT")?)?;
+        let file_source_root = std::fs::canonicalize(
+            std::env::var("OW_DEDUP_FILE_SOURCE_ROOT")
+                .unwrap_or_else(|_| source_root.to_string_lossy().into_owned()),
+        )?;
         let staging_root = std::fs::canonicalize(required("OW_DEDUP_STAGING_ROOT")?)?;
         if std::fs::metadata(&staging_root)?.permissions().mode() & 0o077 != 0 {
             anyhow::bail!("staging directory must be private");
@@ -78,12 +85,16 @@ impl Settings {
         if source_root == staging_root
             || staging_root.starts_with(&source_root)
             || source_root.starts_with(&staging_root)
+            || file_source_root == staging_root
+            || staging_root.starts_with(&file_source_root)
+            || file_source_root.starts_with(&staging_root)
         {
-            anyhow::bail!("source and staging roots must be separate");
+            anyhow::bail!("both source roots and staging root must be separate");
         }
         let settings = Self {
             socket: required("OW_DEDUP_SOCKET")?.into(),
             source_root,
+            file_source_root,
             staging_root,
             database_url: required("OW_DEDUP_DATABASE_URL")?,
             database_name: required("OW_DEDUP_DATABASE_NAME")?,
@@ -255,6 +266,69 @@ async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> imp
                 Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
             )
                 .into_response()
+        }
+    }
+}
+
+async fn enqueue_file_job(
+    State(api): State<Api>,
+    AxumPath(operation): AxumPath<String>,
+    Json(req): Json<Submit>,
+) -> impl IntoResponse {
+    let kind = match operation.as_str() {
+        "put" => "put_file",
+        "replace" => "replace_file",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if !safe_relative(&req.source) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match api
+        .queue
+        .enqueue_file(
+            kind,
+            &req.object_key,
+            &req.source,
+            &req.attributes,
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
+    {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!(Accepted { id })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "file enqueue failed");
+            StatusCode::BAD_REQUEST.into_response()
+        }
+    }
+}
+
+async fn enqueue_file_delete(
+    State(api): State<Api>,
+    Json(req): Json<DeleteRequest>,
+) -> impl IntoResponse {
+    match api
+        .queue
+        .enqueue_file(
+            "delete_file",
+            &req.object_key,
+            "",
+            &serde_json::json!({}),
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
+    {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!(Accepted { id })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "file delete enqueue failed");
+            StatusCode::BAD_REQUEST.into_response()
         }
     }
 }
@@ -581,17 +655,87 @@ fn prepare(
         },
     })
 }
+
+fn prepare_whole(
+    settings: &Settings,
+    job: &Job,
+) -> anyhow::Result<(File, u64, [u8; 32], u64, String)> {
+    if !safe_relative(&job.source) {
+        anyhow::bail!("invalid whole-file source path");
+    }
+    let path = std::fs::canonicalize(settings.file_source_root.join(&job.source))?;
+    if !path.starts_with(&settings.file_source_root) {
+        anyhow::bail!("whole-file source outside configured root");
+    }
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > settings.max_source {
+        anyhow::bail!("invalid whole-file source or size limit");
+    }
+    if let Some(expected) = job.attributes.get("source_size_bytes") {
+        if expected.as_u64() != Some(metadata.len()) {
+            anyhow::bail!("whole-file source size changed since planning");
+        }
+    }
+    if let Some(expected) = job.attributes.get("source_mtime_ns") {
+        let actual = i128::from(metadata.mtime()) * 1_000_000_000
+            + i128::from(metadata.mtime_nsec());
+        if expected.as_u64().map(i128::from) != Some(actual) {
+            anyhow::bail!("whole-file source timestamp changed since planning");
+        }
+    }
+    let mut reader = RateLimitedReader {
+        inner: file,
+        limit: settings.read_bytes_per_second,
+        window_start: Instant::now(),
+        bytes: 0,
+        total_bytes: 0,
+        read_calls: 0,
+        seek_calls: 0,
+    };
+    let started = Instant::now();
+    let hash = file_hash(&mut reader)?;
+    if !same_source(&metadata, &reader.inner.metadata()?) {
+        anyhow::bail!("whole-file source changed during hashing");
+    }
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let content_type = match job.attributes.get("content_type") {
+        None => "application/octet-stream",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("content_type must be a string"))?,
+    }
+    .to_owned();
+    Ok((reader.inner, metadata.len(), hash, elapsed, content_type))
+}
 async fn worker_loop(
     mut worker: Worker,
     lookup_pool: sqlx::MySqlPool,
     settings: Settings,
     store: Arc<dyn ObjectStore>,
+    bucket: Box<s3::Bucket>,
 ) -> anyhow::Result<()> {
     let mut next_cleanup = Instant::now() + Duration::from_secs(600);
+    let mut next_recovery = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
     let mut pending_bytes = 0u64;
     let mut pending_manifest_memory = 0usize;
     loop {
+        // Recovery precedes claiming work so a retried job never hides its
+        // previous multipart upload by becoming running again.
+        if Instant::now() >= next_recovery {
+            match recover_multiparts(&mut worker, &bucket, &settings.s3_prefix, 10).await {
+                Ok(_) => {}
+                Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {}
+                Err(error) if is_backend_failure(&error) => {
+                    tracing::warn!(%error, "multipart recovery deferred");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            next_recovery = Instant::now() + Duration::from_secs(60);
+        }
         if Instant::now() >= next_cleanup {
             // Cleanup is part of recovering interrupted uploads, not pack
             // optimization. Leave the DB record intact on a timed-out delete.
@@ -607,6 +751,11 @@ async fn worker_loop(
                 Err(_) => tracing::warn!("abandoned pack cleanup timed out"),
             }
             next_cleanup = Instant::now() + Duration::from_secs(600);
+            if let Err(error) =
+                cleanup_abandoned_files(&mut worker, store.as_ref(), 86_400, 10).await
+            {
+                tracing::warn!(%error, "abandoned whole-file cleanup deferred");
+            }
         }
         let Some(job) = worker.next().await? else {
             if flush_staged(
@@ -625,6 +774,81 @@ async fn worker_loop(
             continue;
         };
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
+        if matches!(
+            job.operation.as_str(),
+            "put_file" | "replace_file" | "delete_file"
+        ) {
+            let deferred = flush_staged(
+                &mut worker,
+                store.as_ref(),
+                settings.pack_limit,
+                &mut pending,
+            )
+            .await?;
+            pending_bytes = 0;
+            pending_manifest_memory = 0;
+            if deferred {
+                worker
+                    .defer(&job.id, "backend unavailable before whole-file operation")
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            let result = if job.operation == "delete_file" {
+                delete_file(&mut worker, &job).await.map(|_| ())
+            } else {
+                let prep_settings = settings.clone();
+                let prep_job = job.clone();
+                let prepared =
+                    tokio::task::spawn_blocking(move || prepare_whole(&prep_settings, &prep_job))
+                        .await?;
+                match prepared {
+                    Err(error) => Err(error),
+                    Ok((file, size, hash, hash_ms, content_type)) => {
+                        let version = uuid::Uuid::new_v4();
+                        match register_version(
+                            &mut worker,
+                            &job,
+                            version,
+                            size,
+                            hash,
+                            Some(&content_type),
+                        )
+                        .await
+                        {
+                            Err(error) => Err(error),
+                            Ok(()) => match upload_verified(
+                                &mut worker,
+                                &job,
+                                version,
+                                file,
+                                size,
+                                hash,
+                                Some(hash_ms),
+                                &content_type,
+                                &bucket,
+                                store.as_ref(),
+                                &settings.s3_prefix,
+                            )
+                            .await
+                            {
+                                Err(error) => Err(error),
+                                Ok(_) => publish_version(&mut worker, &job, version).await,
+                            },
+                        }
+                    }
+                }
+            };
+            match result {
+                Ok(()) => tracing::info!(job_id=%job.id, "whole-file operation complete"),
+                Err(error) if is_backend_failure(&error) => {
+                    worker.defer(&job.id, &format!("{error:#}")).await?;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                Err(error) => worker.finish(&job.id, Some(&format!("{error:#}"))).await?,
+            }
+            continue;
+        }
         if job.operation == "delete" {
             // Preserve queue order: no earlier prepared write may commit after
             // this delete. On backend trouble retry the delete as well.
@@ -758,6 +982,7 @@ async fn worker_loop(
 pub(crate) fn is_backend_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<object_store::Error>()
+            || cause.is::<s3::error::S3Error>()
             || cause.is::<sqlx::Error>()
             || cause.is::<StoragePaused>()
             // std::io::Error does not necessarily expose the wrapped SQL
@@ -838,6 +1063,23 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     } else {
         Arc::new(PrefixStore::new(store, settings.s3_prefix.as_str()))
     };
+    let credentials = s3::creds::Credentials::new(
+        Some(&settings.s3_access_key),
+        Some(&settings.s3_secret_key),
+        None,
+        None,
+        None,
+    )?;
+    let bucket = s3::Bucket::new(
+        &settings.s3_bucket,
+        s3::Region::Custom {
+            region: settings.s3_region.clone(),
+            endpoint: settings.s3_endpoint.clone(),
+        },
+        credentials,
+    )?
+    .with_path_style()
+    .with_request_timeout(Duration::from_secs(settings.s3_timeout_seconds))?;
     let listener = UnixListener::bind(&settings.socket)?;
     std::fs::set_permissions(&settings.socket, std::fs::Permissions::from_mode(0o600))?;
     let lookup_pool = queue.read_pool();
@@ -850,9 +1092,11 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         .route("/queue", get(get_queue_depth))
         .route("/jobs/delete", post(enqueue_delete))
         .route("/jobs/replace", post(enqueue_replace))
+        .route("/jobs/files/{operation}", post(enqueue_file_job))
+        .route("/jobs/files/delete", post(enqueue_file_delete))
         .route("/stats/games", get(get_game_stats))
         .with_state(Api { queue });
-    let worker = worker_loop(worker, lookup_pool, settings, store);
+    let worker = worker_loop(worker, lookup_pool, settings, store, bucket);
     tokio::select! {
         result = worker => result,
         result = axum::serve(listener, router) => { result?; Ok(()) }

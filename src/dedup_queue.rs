@@ -44,6 +44,12 @@ pub struct StorageStats {
     pub unreferenced_chunks: u64,
     pub unreferenced_plain_bytes: u64,
     pub unreferenced_stored_bytes: u64,
+    pub whole_files: u64,
+    pub whole_live_bytes: u64,
+    pub whole_pending_versions: u64,
+    pub whole_retired_versions: u64,
+    pub whole_retired_bytes: u64,
+    pub whole_multipart_uploads: u64,
     pub committed_packs: u64,
     pub committed_pack_bytes: u64,
     pub pending_packs: u64,
@@ -137,7 +143,7 @@ impl Queue {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
             job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
-            kind ENUM('delete','replace') NOT NULL,\
+            kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL,\
             FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
@@ -146,13 +152,16 @@ impl Queue {
         // Upgrade the delete-only operation table without rewriting the queue.
         let kind_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_job_operations' AND column_name='kind'")
             .fetch_one(&pool).await?;
-        if kind_type == "enum('delete')" {
+        if matches!(
+            kind_type.as_str(),
+            "enum('delete')" | "enum('delete','replace')"
+        ) {
             sqlx::query(
-                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace') NOT NULL",
+                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL",
             )
             .execute(&pool)
             .await?;
-        } else if kind_type != "enum('delete','replace')" {
+        } else if kind_type != "enum('delete','replace','put_file','replace_file','delete_file')" {
             anyhow::bail!("unsupported dedup job operation schema");
         }
         sqlx::query(
@@ -184,6 +193,51 @@ impl Queue {
             new_chunks BIGINT UNSIGNED NOT NULL, new_plain_bytes BIGINT UNSIGNED NOT NULL,\
             new_stored_bytes BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
             ) ENGINE=InnoDB").execute(&pool).await?;
+        // Whole resources use immutable S3 objects; metadata and the current
+        // logical-key mapping remain in MySQL. Retired versions are retained
+        // until a separate reader-safe reclamation protocol exists.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_versions (\
+            id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            state ENUM('pending','live','retired') NOT NULL,\
+            size_bytes BIGINT UNSIGNED NOT NULL, sha256 BINARY(32) NOT NULL,\
+            content_type VARBINARY(255) NULL, verified_at TIMESTAMP(6) NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            retired_at TIMESTAMP(6) NULL, KEY pending_age(state,created_at),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_metrics (\
+            version_id BINARY(16) PRIMARY KEY, upload_ms BIGINT UNSIGNED NOT NULL,\
+            verify_ms BIGINT UNSIGNED NOT NULL, part_count INT UNSIGNED NOT NULL,\
+            source_bytes BIGINT UNSIGNED NOT NULL, source_hash_ms BIGINT UNSIGNED NULL,\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_files (\
+            object_key VARBINARY(512) PRIMARY KEY, version_id BINARY(16) NOT NULL UNIQUE,\
+            attributes JSON NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        // The multipart ID is persisted before uploading any parts so a
+        // later worker can abort an interrupted transfer without listing or
+        // touching unrelated S3 uploads.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_uploads (\
+            version_id BINARY(16) PRIMARY KEY, upload_id VARBINARY(2048) NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // Per-ingest counters are small and remain separate from the compact
         // content manifest. Older archives legitimately have no metrics row.
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_ingest_metrics (\
@@ -386,6 +440,65 @@ impl Queue {
         Ok(id)
     }
 
+    /// Submit a whole-resource operation. The operation row and job are
+    /// committed together so the worker can never mistake one for an ingest.
+    pub async fn enqueue_file(
+        &self,
+        operation: &str,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if !matches!(operation, "put_file" | "replace_file" | "delete_file")
+            || object_key.is_empty()
+            || object_key.len() > 512
+            || object_key.contains('\0')
+            || source.len() > 2048
+            || source.contains('\0')
+            || (operation == "delete_file") != source.is_empty()
+            || !attributes.is_object()
+            || attributes.to_string().len() > 16 * 1024
+        {
+            anyhow::bail!("invalid whole-resource operation");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let stored_source: Vec<u8> = row.try_get("source")?;
+            let attrs: String = row.try_get("attributes")?;
+            let stored_kind: Option<String> = row.try_get("operation")?;
+            if key != object_key.as_bytes()
+                || stored_source != source.as_bytes()
+                || serde_json::from_str::<serde_json::Value>(&attrs)? != *attributes
+                || stored_kind.as_deref() != Some(operation)
+            {
+                tx.rollback().await?;
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(source.as_bytes())
+            .bind(attributes.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,?)")
+                .bind(&id)
+                .bind(operation)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// An explicit operator retry preserves the stable job ID and attempt
     /// history; it cannot change or republish a completed job.
     pub async fn retry_failed(&self, id: &str) -> anyhow::Result<Option<Job>> {
@@ -399,6 +512,10 @@ impl Queue {
         let archives = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical, CAST(COALESCE(SUM(chunk_occurrences),0) AS UNSIGNED) AS occurrences FROM ow_dedup_archives").fetch_one(&self.pool).await?;
         let chunks = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(plain_bytes),0) AS UNSIGNED) AS plain_total, CAST(COALESCE(SUM(stored_bytes),0) AS UNSIGNED) AS stored_total, CAST(COALESCE(SUM(reference_count=0),0) AS UNSIGNED) AS unreferenced, CAST(COALESCE(SUM(IF(reference_count=0,plain_bytes,0)),0) AS UNSIGNED) AS unreferenced_plain, CAST(COALESCE(SUM(IF(reference_count=0,stored_bytes,0)),0) AS UNSIGNED) AS unreferenced_stored FROM ow_dedup_chunks").fetch_one(&self.pool).await?;
         let packs = sqlx::query("SELECT CAST(COALESCE(SUM(state='committed'),0) AS UNSIGNED) AS committed, CAST(COALESCE(SUM(IF(state='committed',stored_bytes,0)),0) AS UNSIGNED) AS committed_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(IF(state='pending',stored_bytes,0)),0) AS UNSIGNED) AS pending_bytes FROM ow_dedup_packs").fetch_one(&self.pool).await?;
+        let files = sqlx::query("SELECT CAST(COALESCE(SUM(state='live'),0) AS UNSIGNED) AS live, CAST(COALESCE(SUM(IF(state='live',size_bytes,0)),0) AS UNSIGNED) AS live_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(state='retired'),0) AS UNSIGNED) AS retired, CAST(COALESCE(SUM(IF(state='retired',size_bytes,0)),0) AS UNSIGNED) AS retired_bytes FROM ow_dedup_file_versions").fetch_one(&self.pool).await?;
+        let multipart: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_file_uploads")
+            .fetch_one(&self.pool)
+            .await?;
         let jobs = sqlx::query("SELECT CAST(COALESCE(SUM(status='queued'),0) AS UNSIGNED) AS queued, CAST(COALESCE(SUM(status='running'),0) AS UNSIGNED) AS running, CAST(COALESCE(SUM(status='failed'),0) AS UNSIGNED) AS failed FROM ow_dedup_jobs").fetch_one(&self.pool).await?;
         Ok(StorageStats {
             archives: archives.try_get::<i64, _>("n")? as u64,
@@ -411,6 +528,12 @@ impl Queue {
             unreferenced_chunks: chunks.try_get("unreferenced")?,
             unreferenced_plain_bytes: chunks.try_get("unreferenced_plain")?,
             unreferenced_stored_bytes: chunks.try_get("unreferenced_stored")?,
+            whole_files: files.try_get("live")?,
+            whole_live_bytes: files.try_get("live_bytes")?,
+            whole_pending_versions: files.try_get("pending")?,
+            whole_retired_versions: files.try_get("retired")?,
+            whole_retired_bytes: files.try_get("retired_bytes")?,
+            whole_multipart_uploads: multipart as u64,
             committed_packs: packs.try_get("committed")?,
             committed_pack_bytes: packs.try_get("committed_bytes")?,
             pending_packs: packs.try_get("pending")?,

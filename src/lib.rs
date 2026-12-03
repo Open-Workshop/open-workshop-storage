@@ -34,5 +34,11 @@ pub mod dedup_staging;
 #[cfg(feature = "dedup-storage")]
 pub mod dedup_commit;
 
+#[cfg(feature = "dedup-storage")]
+pub mod dedup_whole;
+
+#[cfg(feature = "dedup-storage")]
+pub mod dedup_whole_transfer;
+
 #[cfg(all(feature = "dedup-storage", unix))]
 pub mod dedup_service;
