@@ -6,7 +6,9 @@ import hashlib
 import json
 import mimetypes
 import os
+import queue
 import stat
+import threading
 import time
 import uuid
 
@@ -192,6 +194,7 @@ def submit(db, run_id, root, socket_path, max_queued, limit, max_inflight=50):
             cur.execute("UPDATE ow_file_migration_items SET status='submitted' WHERE run_id=%s AND path=%s AND status='submitting'", (run_id, raw))
             db.commit()
             sent += 1
+        db.commit()  # End read-only snapshots too, so another scanner is visible.
     return sent
 
 
@@ -267,9 +270,13 @@ def main():
     args = parser.parse_args()
     if not args.run_id or len(args.run_id.encode()) > 80 or args.max_queued < 1 or args.max_inflight < 1 or args.batch_size < 1:
         parser.error('invalid run or limits')
-    db = pymysql.connect(host=os.getenv('OW_MIGRATION_DB_HOST', '127.0.0.1'),
+    db_options = dict(host=os.getenv('OW_MIGRATION_DB_HOST', '127.0.0.1'),
         port=int(os.getenv('OW_MIGRATION_DB_PORT', '3306')), user=os.environ['OW_MIGRATION_DB_USER'],
-        password=os.environ['OW_MIGRATION_DB_PASSWORD'], database=os.environ['OW_MIGRATION_DB_NAME'], autocommit=False)
+        password=os.environ['OW_MIGRATION_DB_PASSWORD'], database=os.environ['OW_MIGRATION_DB_NAME'],
+        autocommit=False, connect_timeout=10, read_timeout=60, write_timeout=60)
+    db = pymysql.connect(**db_options)
+    scanner_stop = threading.Event()
+    scanner = None
     try:
         schema(db)
         if args.command == 'report':
@@ -288,21 +295,43 @@ def main():
         if args.command == 'retry':
             print(json.dumps({'retried': retry(db, args.run_id, root, set(args.retry_status), args.retry_directories, args.batch_size)}))
             return
+        # A single directory can contain tens of thousands of entries on a
+        # slow HDD. Scan on a separate DB connection so already discovered
+        # files can enter the queue without waiting for that directory to end.
+        failures = queue.Queue()
+
+        def scan_worker():
+            connection = None
+            try:
+                connection = pymysql.connect(**db_options)
+                while not scanner_stop.is_set() and scan_directory(connection, args.run_id, root):
+                    pass
+            except Exception as exc:
+                failures.put(exc)
+            finally:
+                if connection is not None:
+                    connection.close()
+
+        scanner = threading.Thread(target=scan_worker, name='resource-scanner', daemon=True)
+        scanner.start()
         while True:
-            scanned = False
-            for _ in range(16):
-                if not scan_directory(db, args.run_id, root):
-                    break
-                scanned = True
+            if not failures.empty():
+                raise RuntimeError('resource scanner failed') from failures.get()
             reconcile(db, args.run_id, args.socket, args.batch_size)
             submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight)
             current = report(db, args.run_id)
-            if not scanned and not current['directories'].get('pending', 0) and not any(x['status'] in ('pending', 'submitting', 'submitted') for x in current['files']):
-                print(json.dumps(current, ensure_ascii=False), flush=True)
-                break
-            if not scanned:
-                time.sleep(2)
+            db.commit()
+            if not scanner.is_alive():
+                if not failures.empty():
+                    raise RuntimeError('resource scanner failed') from failures.get()
+                if not current['directories'].get('pending', 0) and not any(x['status'] in ('pending', 'submitting', 'submitted') for x in current['files']):
+                    print(json.dumps(current, ensure_ascii=False), flush=True)
+                    break
+            time.sleep(2)
     finally:
+        scanner_stop.set()
+        if scanner is not None:
+            scanner.join(timeout=5)
         db.close()
 
 

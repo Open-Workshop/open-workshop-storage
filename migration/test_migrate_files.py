@@ -51,11 +51,59 @@ class Handler(BaseHTTPRequestHandler):
             self.server.drop_once = False
             self.close_connection = True
             return
+        if getattr(self.server, 'complete_immediately', False):
+            previous['status'] = 'complete'
         self.reply({'id': job_id}, 202)
 
 
 @unittest.skipUnless(os.getenv('OW_MIGRATION_TEST') == '1', 'requires dedicated local test DB')
 class FileMigrationTest(unittest.TestCase):
+    def test_watch_scans_and_schedules_until_complete(self):
+        database = os.environ['OW_MIGRATION_TEST_DATABASE']
+        self.assertTrue(database.endswith('_test'))
+        self.assertIn(os.environ.get('OW_MIGRATION_DB_HOST', '127.0.0.1'), ('localhost', '127.0.0.1'))
+        db = pymysql.connect(host=os.environ.get('OW_MIGRATION_DB_HOST', '127.0.0.1'),
+            user=os.environ['OW_MIGRATION_DB_USER'], password=os.environ['OW_MIGRATION_DB_PASSWORD'],
+            database=database, autocommit=False)
+        run = 'watch-test-' + uuid.uuid4().hex
+        server = None
+        try:
+            migration.schema(db)
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / 'root'
+                (root / 'avatar').mkdir(parents=True)
+                (root / 'resource').mkdir()
+                (root / 'avatar' / 'a.webp').write_bytes(b'a')
+                (root / 'resource' / 'b.webp').write_bytes(b'b')
+                sock = str(Path(temp) / 'loader.sock')
+                server = socketserver.UnixStreamServer(sock, Handler)
+                server.jobs, server.calls, server.drop_once, server.queued_jobs = {}, {}, False, 0
+                server.complete_immediately = True
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                env = os.environ.copy()
+                env['OW_MIGRATION_DB_NAME'] = database
+                result = subprocess.run([sys.executable, migration.__file__, 'watch', '--run-id', run,
+                    '--source-root', str(root), '--socket', sock, '--max-inflight', '2'],
+                    env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                states = {x['status']: x['count'] for x in json.loads(result.stdout)['files']}
+                self.assertEqual(states, {'complete': 2})
+                self.assertEqual(len(server.jobs), 2)
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                server = None
+        finally:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            with db.cursor() as cur:
+                for table in ('ow_file_migration_issues', 'ow_file_migration_items', 'ow_file_migration_dirs', 'ow_file_migration_runs'):
+                    cur.execute(f'DELETE FROM {table} WHERE run_id=%s', (run,))
+            db.commit()
+            db.close()
+
     def test_large_directory_scan_is_batched_and_replayable(self):
         database = os.environ['OW_MIGRATION_TEST_DATABASE']
         self.assertTrue(database.endswith('_test'))
