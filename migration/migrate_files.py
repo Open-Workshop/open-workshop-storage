@@ -142,14 +142,20 @@ def scan_directory(db, run_id, root):
     return True
 
 
-def submit(db, run_id, root, socket_path, max_queued, limit):
+def submit(db, run_id, root, socket_path, max_queued, limit, max_inflight=50):
     depth = common.loader_request(socket_path, "GET", "/queue")
     capacity = min(limit, max(0, max_queued - int(depth['queued_jobs']) - int(depth['running_jobs'])))
-    if not capacity:
-        return 0
     with db.cursor() as cur:
-        cur.execute("SELECT path,request_id,size_bytes,mtime_ns,status FROM ow_file_migration_items WHERE run_id=%s AND status IN ('pending','submitting') ORDER BY path LIMIT %s", (run_id, capacity))
-        rows = cur.fetchall()
+        # A previous POST can have succeeded despite a lost response. Retry
+        # those stable IDs even when the queue has since become full.
+        cur.execute("SELECT path,request_id,size_bytes,mtime_ns,status FROM ow_file_migration_items WHERE run_id=%s AND status='submitting' ORDER BY path LIMIT %s", (run_id, limit))
+        rows = list(cur.fetchall())
+        cur.execute("SELECT COUNT(*) FROM ow_file_migration_items WHERE run_id=%s AND status IN ('submitting','submitted')", (run_id,))
+        own_inflight = int(cur.fetchone()[0])
+        new_capacity = min(capacity, max(0, max_inflight - own_inflight), max(0, limit - len(rows)))
+        if new_capacity:
+            cur.execute("SELECT path,request_id,size_bytes,mtime_ns,status FROM ow_file_migration_items WHERE run_id=%s AND status='pending' ORDER BY path LIMIT %s", (run_id, new_capacity))
+            rows.extend(cur.fetchall())
         sent = 0
         for raw, request_id, size, mtime_ns, phase in rows:
             path = raw.decode('utf-8')
@@ -254,11 +260,12 @@ def main():
     parser.add_argument('--source-root', default=os.getenv('OW_DEDUP_FILE_SOURCE_ROOT'))
     parser.add_argument('--socket', default=os.getenv('OW_DEDUP_SOCKET'))
     parser.add_argument('--max-queued', type=int, default=500)
+    parser.add_argument('--max-inflight', type=int, default=50)
     parser.add_argument('--batch-size', type=int, default=100)
     parser.add_argument('--retry-status', action='append', choices=('failed', 'missing', 'changed', 'stat_error'), default=[])
     parser.add_argument('--retry-directories', action='store_true')
     args = parser.parse_args()
-    if not args.run_id or len(args.run_id.encode()) > 80 or args.max_queued < 1 or args.batch_size < 1:
+    if not args.run_id or len(args.run_id.encode()) > 80 or args.max_queued < 1 or args.max_inflight < 1 or args.batch_size < 1:
         parser.error('invalid run or limits')
     db = pymysql.connect(host=os.getenv('OW_MIGRATION_DB_HOST', '127.0.0.1'),
         port=int(os.getenv('OW_MIGRATION_DB_PORT', '3306')), user=os.environ['OW_MIGRATION_DB_USER'],
@@ -288,7 +295,7 @@ def main():
                     break
                 scanned = True
             reconcile(db, args.run_id, args.socket, args.batch_size)
-            submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size)
+            submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight)
             current = report(db, args.run_id)
             if not scanned and not current['directories'].get('pending', 0) and not any(x['status'] in ('pending', 'submitting', 'submitted') for x in current['files']):
                 print(json.dumps(current, ensure_ascii=False), flush=True)

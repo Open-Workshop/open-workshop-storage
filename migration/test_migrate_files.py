@@ -32,7 +32,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/queue':
-            self.reply({'queued_jobs': 0, 'running_jobs': 0})
+            self.reply({'queued_jobs': self.server.queued_jobs, 'running_jobs': 0})
         else:
             self.reply(self.server.jobs[self.path.removeprefix('/jobs/')])
 
@@ -131,7 +131,7 @@ class FileMigrationTest(unittest.TestCase):
                 (images / 'missing.webp').unlink()
                 sock = str(Path(temp) / 'loader.sock')
                 server = socketserver.UnixStreamServer(sock, Handler)
-                server.jobs, server.calls, server.drop_once = {}, {}, True
+                server.jobs, server.calls, server.drop_once, server.queued_jobs = {}, {}, True, 0
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
@@ -141,7 +141,11 @@ class FileMigrationTest(unittest.TestCase):
                     # response was lost. Keep tracking the same request even
                     # if its source changes before the retry.
                     (root / 'avatar' / 'user.webp').write_bytes(b'changed after send')
-                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 2)
+                    server.queued_jobs = 100
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 1)
+                    server.queued_jobs = 0
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=1), 0)
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 1)
                     self.assertIn(2, server.calls.values())
                     self.assertEqual({job['payload']['object_key'] for job in server.jobs.values()},
                                      {'avatar/user.webp', 'resource/mods/42/main.webp'})
