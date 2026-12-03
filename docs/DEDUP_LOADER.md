@@ -1,9 +1,10 @@
 # Isolated deduplicating Loader
 
-This mode is under development. It is not ready to replace the legacy Loader;
-do not enable it on production until the deployment and recovery tests pass.
-It has its own database and bucket. The legacy Loader and Distributor remain
-independent. The migration adapter is a separate client, not part of Loader.
+This isolated mode is used for the S3 migration. It has its own database and
+bucket prefix; it is not a public replacement for the legacy upload service.
+The legacy Distributor continues reading the original storage. The migration
+adapters are separate clients, not part of Loader. The original files remain
+in place while migration and verification run.
 
 Build with `cargo build --release --locked --features dedup-storage --bin loader`
 and run `loader --dedup`. This option requires the feature and Unix; it cannot
@@ -43,8 +44,12 @@ ingestion. Chunks are individually compressed; metadata is in MySQL,
 frame packs are in S3. Uploads are registered as pending, read back and hashed;
 chunk references, manifest, pack state and job completion are committed in one
 database transaction. A crash may leave pending S3 objects or spool files.
-Automatic orphan-pack cleanup, safe replacement/deletion, production monitoring,
-backup and restoration still need implementation and testing.
+Old unreferenced pending packs are cleaned after a grace period; archive
+replacement and deletion update references transactionally and retain retired
+data for a future reader-safe compactor. See `migration/README.md` for the
+separate whole-file format and migration clients. S3 durability is not a
+substitute for a tested independent backup of object data and the MySQL index;
+before removing originals, establish and test recovery of both together.
 
 ZIP symbolic links are stored as raw link-target bytes and metadata, without
 following them. Such archives use manifest version 2; a future reader must
@@ -52,7 +57,7 @@ explicitly support version 2 and preserve the link rather than treating it as
 an ordinary file. The experimental version-1 exporter refuses version 2.
 
 The dedup service must not run under the legacy Loader unit. Use a dedicated
-systemd unit, private runtime directory, a read-only bind for source archives,
-and separate writable staging. Keep the legacy Loader's hold in place. Do not
-start a bulk run until recovery, S3 failure, restoration, and server load tests
-have succeeded.
+systemd unit, private runtime directory, read-only access to the source files,
+and separate writable staging. Keep the legacy Loader's hold in place during
+the migration. Recovery and S3 error tests do not establish that the current
+setup provides an independent backup or a production-ready Distributor.

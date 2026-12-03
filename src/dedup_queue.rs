@@ -677,7 +677,7 @@ impl Worker {
             }
             return Ok(());
         }
-        let nonempty: i8 = sqlx::query_scalar("SELECT (EXISTS(SELECT 1 FROM ow_dedup_archives LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_chunks LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_packs LIMIT 1))")
+        let nonempty: i8 = sqlx::query_scalar("SELECT (EXISTS(SELECT 1 FROM ow_dedup_archives LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_chunks LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_packs LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_files LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_file_versions LIMIT 1) OR EXISTS(SELECT 1 FROM ow_dedup_file_uploads LIMIT 1))")
             .fetch_one(&mut *self.connection).await?;
         if nonempty != 0 {
             anyhow::bail!("dedup database contains data but has no S3 identity; verify and bind it explicitly before use");
