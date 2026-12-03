@@ -1,12 +1,11 @@
-//! Publish a prepared archive to isolated S3 and MySQL storage.
-//! This module is not yet connected to the production loader.
+//! Publish prepared archives to the deduplicating Loader's S3 and MySQL storage.
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use bytes::Bytes;
 use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use sha2::{Digest, Sha256};
-use sqlx::{Acquire, MySql, QueryBuilder, Row};
+use sqlx::{Acquire, MySql, QueryBuilder, Row, Transaction};
 
 use crate::dedup_experimental::{
     decode_archive_manifest, encode_archive_manifest, ArchiveManifest, ChunkId,
@@ -16,6 +15,35 @@ use crate::dedup_staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+
+async fn decrement_manifest_refs(
+    tx: &mut Transaction<'_, MySql>,
+    blob: &[u8],
+) -> anyhow::Result<()> {
+    let manifest = decode_archive_manifest(blob, MAX_MANIFEST_BYTES)?;
+    let mut ids: Vec<_> = manifest
+        .files
+        .iter()
+        .flat_map(|file| file.content.chunks.iter().map(|chunk| chunk.id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    ids.sort_unstable_by_key(|id| id.0);
+    for batch in ids.chunks(LOOKUP_BATCH) {
+        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+            "UPDATE ow_dedup_chunks SET reference_count=reference_count-1 WHERE reference_count>0 AND digest IN ("
+        );
+        let mut separated = query.separated(",");
+        for id in batch {
+            separated.push_bind(id.0.to_vec());
+        }
+        separated.push_unseparated(")");
+        if query.build().execute(&mut **tx).await?.rows_affected() != batch.len() as u64 {
+            anyhow::bail!("archive references missing or unreferenced chunks");
+        }
+    }
+    Ok(())
+}
 
 /// Remove a logical archive and decrement each referenced chunk once, even
 /// when that chunk occurs repeatedly in the manifest. This is a metadata-only
@@ -58,29 +86,7 @@ async fn delete_archive_transaction(
             .fetch_optional(&mut *tx)
             .await?;
     let removed = if let Some(blob) = blob {
-    let manifest = decode_archive_manifest(&blob, MAX_MANIFEST_BYTES)?;
-    let mut ids: Vec<_> = manifest
-        .files
-        .iter()
-        .flat_map(|file| file.content.chunks.iter().map(|chunk| chunk.id))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    ids.sort_unstable_by_key(|id| id.0);
-    for batch in ids.chunks(LOOKUP_BATCH) {
-        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
-            "UPDATE ow_dedup_chunks SET reference_count=reference_count-1 WHERE reference_count>0 AND digest IN ("
-        );
-        let mut separated = query.separated(",");
-        for id in batch {
-            separated.push_bind(id.0.to_vec());
-        }
-        separated.push_unseparated(")");
-        let changed = query.build().execute(&mut *tx).await?.rows_affected();
-        if changed != batch.len() as u64 {
-            anyhow::bail!("archive references missing or unreferenced chunks");
-        }
-    }
+    decrement_manifest_refs(&mut tx, &blob).await?;
     let deleted = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
         .bind(object_key.as_bytes())
         .execute(&mut *tx)
@@ -234,19 +240,23 @@ pub async fn commit_archive(
     if pack_limit < 1024 * 1024 || pack_limit > 128 * 1024 * 1024 {
         anyhow::bail!("pack size limit must be between 1 and 128 MiB");
     }
-    if job.status != "running" {
-        anyhow::bail!("job is not running");
+    if job.status != "running" || !matches!(job.operation.as_str(), "ingest" | "replace") {
+        anyhow::bail!("expected a running ingest or replacement job");
     }
     worker.assert_lock().await?;
     let blob = encode_archive_manifest(manifest, MAX_MANIFEST_BYTES)?;
     let manifest_bytes = blob.len() as u64;
-    let old: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT source_sha256 FROM ow_dedup_archives WHERE object_key=?")
+    let old: Option<(Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT source_sha256,manifest FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.object_key.as_bytes())
             .fetch_optional(&mut *worker.connection)
             .await?;
-    if let Some(old) = old {
-        if old != source_sha256 {
+    if job.operation == "replace" {
+        if old.is_none() {
+            anyhow::bail!("cannot replace an absent archive");
+        }
+    } else if let Some((old_sha, _)) = &old {
+        if old_sha.as_slice() != source_sha256 {
             anyhow::bail!("object key already exists with a different source");
         }
         worker.finish(&job.id, None).await?;
@@ -353,6 +363,27 @@ pub async fn commit_archive(
 
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
+    if job.operation == "replace" {
+        let current: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT manifest FROM ow_dedup_archives WHERE object_key=? FOR UPDATE",
+        )
+        .bind(job.object_key.as_bytes())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let previous = &old.as_ref().expect("replacement precondition checked").1;
+        if current.as_deref() != Some(previous.as_slice()) {
+            anyhow::bail!("archive changed before replacement commit");
+        }
+        decrement_manifest_refs(&mut tx, previous).await?;
+        let removed = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
+            .bind(job.object_key.as_bytes())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed != 1 {
+            anyhow::bail!("archive changed during replacement");
+        }
+    }
     let existing_ids: Vec<ChunkId> = existing.keys().copied().collect();
     for batch in existing_ids.chunks(LOOKUP_BATCH) {
         let mut query: QueryBuilder<MySql> = QueryBuilder::new(
@@ -436,8 +467,11 @@ pub async fn commit_batch(
     worker.assert_lock().await?;
     let mut keys = HashSet::new();
     for item in items.iter() {
-        if item.job.status != "running" || !keys.insert(item.job.object_key.as_bytes()) {
-            anyhow::bail!("batch contains duplicate keys or non-running jobs");
+        if item.job.status != "running"
+            || item.job.operation != "ingest"
+            || !keys.insert(item.job.object_key.as_bytes())
+        {
+            anyhow::bail!("batch contains duplicate keys or jobs other than running ingests");
         }
     }
     let mut key_query: QueryBuilder<MySql> =

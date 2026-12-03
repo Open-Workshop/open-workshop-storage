@@ -1,7 +1,6 @@
-//! Experimental per-file chunk preparation for the storage loader.
-//!
-//! This module is not wired into production storage. Chunk boundaries and the
-//! on-disk/database representation remain subject to corpus measurements.
+//! Versioned per-file chunk preparation and archive metadata for the Loader.
+//! Existing manifests and independent compressed frames remain readable when
+//! the chunker parameters are tuned for new writes.
 
 use std::io::{self, Read};
 
@@ -238,8 +237,8 @@ pub enum RangeError {
     Overflow,
 }
 
-/// Experimental archive metadata. All fields belong in the database, not in
-/// the object store. Version 1 is not a committed production format.
+/// Versioned archive metadata stored in the database. Readers must retain
+/// compatibility with earlier manifest versions already present in storage.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveManifest {
     pub version: u32,

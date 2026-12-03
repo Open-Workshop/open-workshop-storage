@@ -224,6 +224,40 @@ async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoRe
         }
     }
 }
+
+async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
+    if !safe_relative(&req.source) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"source must be a relative path"})),
+        )
+            .into_response();
+    }
+    match api
+        .queue
+        .enqueue_replace(
+            &req.object_key,
+            &req.source,
+            &req.attributes,
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
+    {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!(Accepted { id })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup replacement enqueue failed");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
+            )
+                .into_response()
+        }
+    }
+}
 async fn get_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
     match api.queue.get(&id).await {
         Ok(Some(job)) => (StatusCode::OK, Json(serde_json::json!(job))).into_response(),
@@ -620,7 +654,26 @@ async fn worker_loop(
             }
             continue;
         }
-        if job.operation != "ingest" {
+        let is_replace = job.operation == "replace";
+        if is_replace {
+            let deferred = flush_staged(
+                &mut worker,
+                store.as_ref(),
+                settings.pack_limit,
+                &mut pending,
+            )
+            .await?;
+            pending_bytes = 0;
+            pending_manifest_memory = 0;
+            if deferred {
+                worker
+                    .defer(&job.id, "backend unavailable before replacement")
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+        }
+        if job.operation != "ingest" && !is_replace {
             anyhow::bail!("unknown job operation");
         }
         let prep_settings = settings.clone();
@@ -661,7 +714,8 @@ async fn worker_loop(
                 pending_bytes = pending_bytes.saturating_add(staged_bytes);
                 pending_manifest_memory = pending_manifest_memory.saturating_add(manifest_memory);
                 pending.push(StagedJob { job, prepared });
-                if pending.len() >= 64
+                if is_replace
+                    || pending.len() >= 64
                     || pending_bytes >= settings.pack_limit as u64
                     || pending_manifest_memory >= 16 * 1024 * 1024
                 {
@@ -795,6 +849,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))
         .route("/jobs/delete", post(enqueue_delete))
+        .route("/jobs/replace", post(enqueue_replace))
         .route("/stats/games", get(get_game_stats))
         .with_state(Api { queue });
     let worker = worker_loop(worker, lookup_pool, settings, store);

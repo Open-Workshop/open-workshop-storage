@@ -1,6 +1,6 @@
 #![cfg(feature = "dedup-storage")]
 
-use object_store::memory::InMemory;
+use object_store::{aws::AmazonS3Builder, memory::InMemory, ClientOptions, RetryConfig};
 use open_workshop_storage::dedup_commit::{commit_archive, delete_archive_metadata, IngestMetrics};
 use open_workshop_storage::dedup_experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
@@ -136,6 +136,185 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         .await?
         .iter()
         .any(|v| v.game.as_deref() == Some("2")));
+    let update_id = queue
+        .enqueue_replace(
+            &keys[0],
+            "updated.zip",
+            &serde_json::json!({"game": 3}),
+            uuid::Uuid::new_v4(),
+        )
+        .await?;
+    let update_job = worker.next().await?.expect("replacement job");
+    assert_eq!(update_job.id, update_id);
+    let mut spool = Staging::create(&root, 1024 * 1024)?;
+    let shared_file = prepare_file(
+        "data.txt".into(),
+        contents.as_bytes(),
+        params,
+        1,
+        &mut spool,
+    )?;
+    let new_contents = format!("new data for updated archive {}", uuid::Uuid::new_v4());
+    let added_file = prepare_file(
+        "added.txt".into(),
+        new_contents.as_bytes(),
+        params,
+        1,
+        &mut spool,
+    )?;
+    let added_id = added_file.chunks[0].id;
+    let updated = ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(1),
+        files: vec![shared_file, added_file]
+            .into_iter()
+            .map(|content| ArchiveFile {
+                content,
+                unix_mode: 0o100644,
+                zip_datetime: [2026, 11, 29, 0, 0, 0],
+                source_metrics: None,
+            })
+            .collect(),
+        directories: vec![],
+        directory_metadata: vec![],
+        symlinks: vec![],
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let offline = AmazonS3Builder::new()
+        .with_endpoint(format!("http://127.0.0.1:{port}"))
+        .with_bucket_name("test")
+        .with_region("test")
+        .with_access_key_id("test")
+        .with_secret_access_key("test")
+        .with_allow_http(true)
+        .with_virtual_hosted_style_request(false)
+        .with_client_options(ClientOptions::new().with_timeout(std::time::Duration::from_secs(2)))
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()?;
+    let before: std::collections::HashSet<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM ow_dedup_packs WHERE state='pending'")
+            .fetch_all(&db)
+            .await?
+            .into_iter()
+            .collect();
+    assert!(commit_archive(
+        &mut worker,
+        &offline,
+        &update_job,
+        &updated,
+        [9; 32],
+        456,
+        &mut spool,
+        1024 * 1024,
+        &IngestMetrics::default()
+    )
+    .await
+    .is_err());
+    let still_original: u64 =
+        sqlx::query_scalar("SELECT source_bytes FROM ow_dedup_archives WHERE object_key=?")
+            .bind(keys[0].as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        still_original, 123,
+        "failed S3 write leaves old archive visible"
+    );
+    worker.defer(&update_id, "temporary S3 failure").await?;
+    let update_job = worker.next().await?.expect("deferred replacement retried");
+    assert_eq!(update_job.id, update_id);
+    sqlx::query("UPDATE ow_dedup_chunks SET reference_count=0 WHERE digest=?")
+        .bind(first_chunk.unwrap().0.to_vec())
+        .execute(&db)
+        .await?;
+    assert!(commit_archive(
+        &mut worker,
+        &store,
+        &update_job,
+        &updated,
+        [9; 32],
+        456,
+        &mut spool,
+        1024 * 1024,
+        &IngestMetrics::default()
+    )
+    .await
+    .is_err());
+    worker
+        .defer(&update_id, "test inconsistent references")
+        .await?;
+    let still_original: u64 =
+        sqlx::query_scalar("SELECT source_bytes FROM ow_dedup_archives WHERE object_key=?")
+            .bind(keys[0].as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        still_original, 123,
+        "transaction failure keeps the old archive"
+    );
+    sqlx::query("UPDATE ow_dedup_chunks SET reference_count=2 WHERE digest=?")
+        .bind(first_chunk.unwrap().0.to_vec())
+        .execute(&db)
+        .await?;
+    let update_job = worker
+        .next()
+        .await?
+        .expect("replacement retried after rollback");
+    assert_eq!(update_job.id, update_id);
+    commit_archive(
+        &mut worker,
+        &store,
+        &update_job,
+        &updated,
+        [9; 32],
+        456,
+        &mut spool,
+        1024 * 1024,
+        &IngestMetrics::default(),
+    )
+    .await?;
+    drop(spool);
+    let after: std::collections::HashSet<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM ow_dedup_packs WHERE state='pending'")
+            .fetch_all(&db)
+            .await?
+            .into_iter()
+            .collect();
+    for id in after.difference(&before) {
+        sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending'")
+            .bind(id)
+            .execute(&db)
+            .await?;
+    }
+    assert_eq!(queue.get(&update_id).await?.unwrap().status, "complete");
+    let refs: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+            .bind(first_chunk.unwrap().0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        refs, 2,
+        "replacement preserves a chunk used by both archives"
+    );
+    let refs: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
+            .bind(added_id.0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(refs, 1, "replacement adds new chunks once");
+    let source_bytes: u64 =
+        sqlx::query_scalar("SELECT source_bytes FROM ow_dedup_archives WHERE object_key=?")
+            .bind(keys[0].as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(source_bytes, 456);
     assert!(delete_archive_metadata(&mut worker, &keys[0]).await?);
     assert!(!delete_archive_metadata(&mut worker, &keys[0]).await?);
     let refs: u64 =

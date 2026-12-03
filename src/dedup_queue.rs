@@ -137,12 +137,24 @@ impl Queue {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
             job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
-            kind ENUM('delete') NOT NULL,\
+            kind ENUM('delete','replace') NOT NULL,\
             FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
         .await?;
+        // Upgrade the delete-only operation table without rewriting the queue.
+        let kind_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_job_operations' AND column_name='kind'")
+            .fetch_one(&pool).await?;
+        if kind_type == "enum('delete')" {
+            sqlx::query(
+                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace') NOT NULL",
+            )
+            .execute(&pool)
+            .await?;
+        } else if kind_type != "enum('delete','replace')" {
+            anyhow::bail!("unsupported dedup job operation schema");
+        }
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_packs (\
             id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
@@ -313,6 +325,63 @@ impl Queue {
         }
         sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete') ON DUPLICATE KEY UPDATE job_id=job_id")
             .bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Atomically submit replacement as a distinct operation, so the worker
+    /// cannot claim it as an ordinary create before its type is recorded.
+    pub async fn enqueue_replace(
+        &self,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty()
+            || object_key.len() > 512
+            || object_key.contains('\0')
+            || source.is_empty()
+            || source.len() > 2048
+            || source.contains('\0')
+        {
+            anyhow::bail!("invalid object key or source");
+        }
+        if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
+            anyhow::bail!("attributes must be a JSON object up to 16 KiB");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let stored_source: Vec<u8> = row.try_get("source")?;
+            let attrs: String = row.try_get("attributes")?;
+            let operation: Option<String> = row.try_get("operation")?;
+            if key != object_key.as_bytes()
+                || stored_source != source.as_bytes()
+                || serde_json::from_str::<serde_json::Value>(&attrs)? != *attributes
+                || operation.as_deref() != Some("replace")
+            {
+                tx.rollback().await?;
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(source.as_bytes())
+            .bind(attributes.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'replace')")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(id)
     }

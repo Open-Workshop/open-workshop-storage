@@ -33,6 +33,15 @@ are not physically removed: zero-reference chunks remain available for reuse
 and protect readers until a future reader-safe compactor is implemented.
 `/stats` includes their count and size; they are not yet reclaimed space.
 
+`POST /jobs/replace` accepts the same payload as an ingest and requires the
+logical archive to exist. The worker first commits older queued work, uploads
+and verifies any new packs, then atomically switches the manifest and adjusts
+both old and new references. If preparation or upload fails, the old manifest
+remains in place. Old packs are retained for in-flight readers. Replacing an
+archive and completing its job use the same MySQL transaction.
+Do not roll back to a Loader that does not understand replacement jobs while
+any such jobs remain queued or running; it cannot safely execute them.
+
 The `deploy/` templates describe the isolated Bucket.ru service and the MySQL
 disk watchdog used for this deployment. Credentials are supplied through
 root-only systemd environment files and are never stored in this repository.

@@ -187,10 +187,48 @@ class LoaderEndToEnd(unittest.TestCase):
                 with storage.cursor() as cur:
                     cur.execute("SELECT archives,packs FROM ow_dedup_batches WHERE id=%s", (batch_ids[0],))
                     self.assertEqual(cur.fetchone(), (2, 1))
+                # Replace an existing archive through the real queue while
+                # keeping a shared chunk referenced by the second archive.
+                first_key = f"archive/mods/{ids[0]}/main.zip"
+                bad_id = str(uuid.uuid4())
+                bad_request = {"object_key": first_key, "source": "missing/main.zip", "request_id": bad_id}
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/replace", bad_request)["id"], bad_id)
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    job = migration.loader_request(sock, "GET", "/jobs/" + bad_id)
+                    if job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(job["status"], "failed")
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=%s", (first_key.encode(),))
+                    self.assertEqual(cur.fetchone()[0], 1, "failed replacement leaves the old archive available")
+                with zipfile.ZipFile(source / str(ids[0]) / "main.zip", "w", zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("data/shared.bin", shared)
+                    z.writestr("data/new.txt", "replacement " + token)
+                replacement_id = str(uuid.uuid4())
+                replacement = {"object_key": first_key, "source": f"{ids[0]}/main.zip", "request_id": replacement_id, "attributes": {"revision": 2}}
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/replace", replacement)["id"], replacement_id)
+                self.assertEqual(migration.loader_request(sock, "POST", "/jobs/replace", replacement)["id"], replacement_id)
+                deadline = time.monotonic() + (120 if remote else 30)
+                while time.monotonic() < deadline:
+                    job = migration.loader_request(sock, "GET", "/jobs/" + replacement_id)
+                    if job["status"] in ("complete", "failed"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(job["status"], "complete", job.get("error"))
+                storage.commit()
+                with storage.cursor() as cur:
+                    cur.execute("SELECT manifest FROM ow_dedup_archives WHERE object_key=%s", (first_key.encode(),))
+                    updated_blob = cur.fetchone()[0]
+                    updated_manifest = msgpack.unpackb(zstandard.ZstdDecompressor().decompress(updated_blob[4:]), raw=False)
+                    self.assertEqual({f["path"] for f in updated_manifest["files"]}, {"data/shared.bin", "data/new.txt"})
+                    cur.execute("SELECT reference_count FROM ow_dedup_chunks WHERE digest=%s", (shared_chunk,))
+                    self.assertEqual(cur.fetchone()[0], 2)
                 # Exercise the actual service's sequential delete API. The
                 # second archive and its shared chunks must survive.
                 delete_id = str(uuid.uuid4())
-                first_key = f"archive/mods/{ids[0]}/main.zip"
                 request = {"object_key": first_key, "request_id": delete_id}
                 self.assertEqual(migration.loader_request(sock, "POST", "/jobs/delete", request)["id"], delete_id)
                 self.assertEqual(migration.loader_request(sock, "POST", "/jobs/delete", request)["id"], delete_id)
