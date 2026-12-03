@@ -45,6 +45,7 @@ class LoaderEndToEnd(unittest.TestCase):
         run = "e2e-" + token
         file_run = "files-e2e-" + token
         file_schema_created = False
+        migration_schema_created = False
         process = None
         watchdog_stop = threading.Event()
         watchdog = None
@@ -126,6 +127,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     cur.execute("UPDATE ow_dedup_control SET disk_paused=TRUE,updated_at=CURRENT_TIMESTAMP() WHERE id=1")
                 storage.commit()
                 migration.schema(mig)
+                migration_schema_created = True
                 migration.plan(mig, run, catalog, set(), 3)
                 self.assertEqual(migration.submit(mig, run, sock, str(source), 20 * 1024**3, 100, 100), 2)
                 with storage.cursor() as cur:
@@ -417,8 +419,9 @@ class LoaderEndToEnd(unittest.TestCase):
                 if file_schema_created:
                     for table in ('ow_file_migration_issues', 'ow_file_migration_items', 'ow_file_migration_dirs', 'ow_file_migration_runs'):
                         cur.execute(f'DELETE FROM {table} WHERE run_id=%s', (file_run,))
-                cur.execute("DELETE FROM ow_migration_items_v2 WHERE run_id=%s", (run,))
-                cur.execute("DELETE FROM ow_migration_runs_v2 WHERE run_id=%s", (run,))
+                if migration_schema_created:
+                    cur.execute("DELETE FROM ow_migration_items_v2 WHERE run_id=%s", (run,))
+                    cur.execute("DELETE FROM ow_migration_runs_v2 WHERE run_id=%s", (run,))
             mig.commit()
             with catalog_db.cursor() as cur:
                 cur.execute("DELETE FROM mods WHERE id IN (%s,%s,%s)", (*ids, first_id + 2))
