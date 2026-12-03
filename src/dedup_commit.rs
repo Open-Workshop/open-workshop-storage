@@ -8,13 +8,42 @@ use sha2::{Digest, Sha256};
 use sqlx::{Acquire, MySql, QueryBuilder, Row, Transaction};
 
 use crate::dedup_experimental::{
-    decode_archive_manifest, encode_archive_manifest, ArchiveManifest, ChunkId,
+    decode_archive_manifest, encode_archive_manifest, ArchiveManifest, ChunkId, ManifestCodecError,
 };
 use crate::dedup_queue::{Job, Worker};
 use crate::dedup_staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+
+fn encode_manifest_bounded(manifest: &ArchiveManifest, limit: usize) -> anyhow::Result<Vec<u8>> {
+    match encode_archive_manifest(manifest, limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(ManifestCodecError::TooLarge) => {
+            // An optional analytical sketch must not make an otherwise valid
+            // archive impossible to ingest. Its absence is visible per file.
+            let mut reduced = manifest.clone();
+            let removed = reduced
+                .files
+                .iter_mut()
+                .filter_map(|file| {
+                    file.source_metrics
+                        .as_mut()
+                        .and_then(|v| v.text_sketch.take())
+                })
+                .count();
+            if removed == 0 {
+                anyhow::bail!("archive manifest exceeds size limit");
+            }
+            tracing::warn!(
+                sketches_omitted = removed,
+                "archive manifest exceeded size limit; analytical sketches omitted"
+            );
+            Ok(encode_archive_manifest(&reduced, limit)?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
 
 async fn decrement_manifest_refs(
     tx: &mut Transaction<'_, MySql>,
@@ -244,7 +273,7 @@ pub async fn commit_archive(
         anyhow::bail!("expected a running ingest or replacement job");
     }
     worker.assert_lock().await?;
-    let blob = encode_archive_manifest(manifest, MAX_MANIFEST_BYTES)?;
+    let blob = encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?;
     let manifest_bytes = blob.len() as u64;
     let old: Option<(Vec<u8>, Vec<u8>)> =
         sqlx::query_as("SELECT source_sha256,manifest FROM ow_dedup_archives WHERE object_key=?")
@@ -494,7 +523,7 @@ pub async fn commit_batch(
     let mut chunks: HashMap<ChunkId, BatchChunk> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         let mut stats = BatchArchiveStats {
-            blob: encode_archive_manifest(item.manifest, MAX_MANIFEST_BYTES)?,
+            blob: encode_manifest_bounded(item.manifest, MAX_MANIFEST_BYTES)?,
             ..BatchArchiveStats::default()
         };
         let mut seen = HashSet::new();
@@ -766,4 +795,60 @@ async fn upload_pack(
         anyhow::bail!("S3 pack verification failed");
     }
     Ok(NewPack { id, chunks })
+}
+
+#[cfg(test)]
+mod manifest_limit_tests {
+    use super::*;
+    use crate::dedup_experimental::{
+        ArchiveFile, ChunkRef, FileManifest, SourceFileMetrics, TextSketch,
+    };
+
+    #[test]
+    fn optional_sketch_cannot_reject_an_otherwise_valid_manifest() {
+        let manifest = ArchiveManifest {
+            version: 3,
+            chunker: "fastcdc-2020".into(),
+            parameters: [32768, 131072, 524288],
+            compression: "zstd-independent-frames".into(),
+            new_chunks_compression_level: Some(1),
+            files: vec![ArchiveFile {
+                content: FileManifest {
+                    path: "test.xml".into(),
+                    plain_size: 32,
+                    chunks: vec![ChunkRef {
+                        id: ChunkId([7; 32]),
+                        plain_size: 32,
+                    }],
+                },
+                unix_mode: 0o100644,
+                zip_datetime: [2026, 12, 3, 0, 0, 0],
+                source_metrics: Some(SourceFileMetrics {
+                    sha256: [9; 32],
+                    zip_compressed_bytes: 20,
+                    zip_crc32: 1,
+                    zip_method: 8,
+                    text_sketch: Some(TextSketch {
+                        version: 1,
+                        windows: 1,
+                        hashes: 123u64.to_le_bytes().to_vec(),
+                    }),
+                }),
+            }],
+            directories: vec![],
+            directory_metadata: vec![],
+            symlinks: vec![],
+        };
+        let mut reduced = manifest.clone();
+        reduced.files[0]
+            .source_metrics
+            .as_mut()
+            .unwrap()
+            .text_sketch = None;
+        let limit = rmp_serde::to_vec_named(&reduced).unwrap().len();
+        assert!(rmp_serde::to_vec_named(&manifest).unwrap().len() > limit);
+        let encoded = encode_manifest_bounded(&manifest, limit).unwrap();
+        assert_eq!(decode_archive_manifest(&encoded, limit).unwrap(), reduced);
+        assert!(encode_manifest_bounded(&manifest, limit - 1).is_err());
+    }
 }

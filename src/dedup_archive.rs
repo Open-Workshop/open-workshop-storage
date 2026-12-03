@@ -4,22 +4,119 @@
 //! must be handled separately and atomically by the storage adapter.
 
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
+use std::{
+    collections::BinaryHeap,
+    io::{Read, Seek, SeekFrom},
+};
 
 use crate::dedup_experimental::{
     prepare_file, ArchiveDirectoryMetadata, ArchiveFile, ArchiveManifest, ArchiveSymlink,
-    ChunkParams, ChunkSink, ManifestCodecError, PrepareError, SourceFileMetrics,
+    ChunkParams, ChunkSink, ManifestCodecError, PrepareError, SourceFileMetrics, TextSketch,
 };
+
+const SKETCH_WINDOW: usize = 32;
+const SKETCH_SIZE: usize = 16;
+const MAX_SKETCHES_PER_ARCHIVE: usize = 8192;
+
+/// A bounded bottom-k sketch over rolling text windows. It stores hashes, not
+/// text, and does not influence chunk boundaries, identity or reconstruction.
+struct Sketcher {
+    window: [u8; SKETCH_WINDOW],
+    position: usize,
+    filled: usize,
+    rolling: u64,
+    factor: u64,
+    windows: u64,
+    bottom: BinaryHeap<u64>,
+}
+
+impl Sketcher {
+    fn new() -> Self {
+        Self {
+            window: [0; SKETCH_WINDOW],
+            position: 0,
+            filled: 0,
+            rolling: 0,
+            factor: (0..SKETCH_WINDOW).fold(1u64, |v, _| v.wrapping_mul(257)),
+            windows: 0,
+            bottom: BinaryHeap::with_capacity(SKETCH_SIZE),
+        }
+    }
+    fn observe(&mut self, data: &[u8]) {
+        for &byte in data {
+            let value = u64::from(byte) + 1;
+            if self.filled < SKETCH_WINDOW {
+                self.window[self.position] = byte;
+                self.position = (self.position + 1) % SKETCH_WINDOW;
+                self.filled += 1;
+                self.rolling = self.rolling.wrapping_mul(257).wrapping_add(value);
+                if self.filled < SKETCH_WINDOW {
+                    continue;
+                }
+            } else {
+                let old = u64::from(self.window[self.position]) + 1;
+                self.window[self.position] = byte;
+                self.position = (self.position + 1) % SKETCH_WINDOW;
+                self.rolling = self
+                    .rolling
+                    .wrapping_mul(257)
+                    .wrapping_add(value)
+                    .wrapping_sub(old.wrapping_mul(self.factor));
+            }
+            self.windows = self.windows.saturating_add(1);
+            // Mix the rolling polynomial before comparing ranks.
+            let mut h = self.rolling;
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+            h ^= h >> 27;
+            h = h.wrapping_mul(0x94d049bb133111eb);
+            h ^= h >> 31;
+            if (self.bottom.len() < SKETCH_SIZE || self.bottom.peek().is_some_and(|max| h < *max))
+                && !self.bottom.iter().any(|existing| *existing == h)
+            {
+                if self.bottom.len() == SKETCH_SIZE {
+                    self.bottom.pop();
+                }
+                self.bottom.push(h);
+            }
+        }
+    }
+    fn finish(self) -> Option<TextSketch> {
+        if self.windows == 0 {
+            return None;
+        }
+        let mut values = self.bottom.into_vec();
+        values.sort_unstable();
+        Some(TextSketch {
+            version: 1,
+            windows: self.windows,
+            hashes: values.into_iter().flat_map(u64::to_le_bytes).collect(),
+        })
+    }
+}
+
+fn is_text_candidate(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    [
+        "xml", "json", "yaml", "yml", "ini", "cfg", "lua", "cs", "txt", "md",
+    ]
+    .iter()
+    .any(|known| ext.eq_ignore_ascii_case(known))
+}
 
 struct HashingReader<R> {
     inner: R,
     sha256: Sha256,
+    sketch: Option<Sketcher>,
 }
 
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.sha256.update(&buf[..n]);
+        if let Some(sketch) = &mut self.sketch {
+            sketch.observe(&buf[..n]);
+        }
         Ok(n)
     }
 }
@@ -144,6 +241,7 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         symlinks: Vec::new(),
     };
     let mut total = 0u64;
+    let mut sketches = 0usize;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         // Refuse legacy or malformed names rather than silently changing a path.
@@ -216,9 +314,16 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         let crc32 = entry.crc32();
         #[allow(deprecated)]
         let method = entry.compression().to_u16();
+        let collect_sketch = declared >= SKETCH_WINDOW as u64
+            && sketches < MAX_SKETCHES_PER_ARCHIVE
+            && is_text_candidate(&path);
+        if collect_sketch {
+            sketches += 1;
+        }
         let mut hashing = HashingReader {
             inner: (&mut entry).take(max_read),
             sha256: Sha256::new(),
+            sketch: collect_sketch.then(Sketcher::new),
         };
         let content = prepare_file(path, &mut hashing, params, compression_level, sink)?;
         if content.plain_size != declared {
@@ -233,6 +338,7 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
                 zip_compressed_bytes: compressed_bytes,
                 zip_crc32: crc32,
                 zip_method: method,
+                text_sketch: hashing.sketch.and_then(Sketcher::finish),
             }),
         });
     }

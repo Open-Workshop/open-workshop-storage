@@ -292,6 +292,19 @@ pub struct SourceFileMetrics {
     pub zip_compressed_bytes: u64,
     pub zip_crc32: u32,
     pub zip_method: u16,
+    /// Optional bottom-k sketch of hashed 32-byte text shingles. The algorithm
+    /// is versioned; this is a similarity hint, never a content identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sketch: Option<TextSketch>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TextSketch {
+    pub version: u8,
+    pub windows: u64,
+    /// Sorted little-endian 64-bit hashes, at most 16 (128 bytes).
+    #[serde(with = "serde_bytes")]
+    pub hashes: Vec<u8>,
 }
 
 impl ArchiveManifest {
@@ -325,6 +338,29 @@ impl ArchiveManifest {
             file.content.validate()?;
             if (self.version >= 3) != file.source_metrics.is_some() {
                 return Err(ManifestCodecError::InvalidManifest);
+            }
+            if let Some(sketch) = file
+                .source_metrics
+                .as_ref()
+                .and_then(|v| v.text_sketch.as_ref())
+            {
+                if sketch.version != 1
+                    || sketch.hashes.is_empty()
+                    || sketch.hashes.len() > 128
+                    || sketch.hashes.len() % 8 != 0
+                    || sketch.windows < (sketch.hashes.len() / 8) as u64
+                    || sketch.windows != file.content.plain_size.saturating_sub(31)
+                {
+                    return Err(ManifestCodecError::InvalidManifest);
+                }
+                let values: Vec<u64> = sketch
+                    .hashes
+                    .chunks_exact(8)
+                    .map(|part| u64::from_le_bytes(part.try_into().expect("eight-byte chunk")))
+                    .collect();
+                if !values.windows(2).all(|pair| pair[0] < pair[1]) {
+                    return Err(ManifestCodecError::InvalidManifest);
+                }
             }
             if !names.insert(file.content.path.as_str()) {
                 return Err(ManifestCodecError::InvalidManifest);

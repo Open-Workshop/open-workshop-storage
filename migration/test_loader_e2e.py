@@ -49,6 +49,7 @@ class LoaderEndToEnd(unittest.TestCase):
                 for directory in (source, staging, runtime):
                     directory.mkdir(mode=0o700)
                 shared = os.urandom(200_000)
+                xml_content = f"<mods token='{token}'>" + "".join(f"<entry id='{i}'>example</entry>" for i in range(50)) + "</mods>"
                 long_name = "assets/" + "long-name-" * 14 + "данные.txt"
                 long_content = "long path and unicode " + token
                 for index, mod_id in enumerate(ids):
@@ -57,6 +58,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     with zipfile.ZipFile(directory / "main.zip", "w", zipfile.ZIP_DEFLATED) as z:
                         z.writestr("data/shared.bin", shared)
                         z.writestr("data/unique.txt", f"{token}-{index}")
+                        z.writestr("data/context.xml", xml_content)
                         z.writestr(long_name, long_content)
                         link = zipfile.ZipInfo("link-to-shared")
                         link.create_system = 3
@@ -162,6 +164,11 @@ class LoaderEndToEnd(unittest.TestCase):
                             self.assertEqual(bytes(restored), shared)
                             if index == 0:
                                 shared_chunk = file["chunks"][0]["id"]
+                        if file["path"] == "data/context.xml":
+                            sketch = file["source_metrics"]["text_sketch"]
+                            self.assertEqual(sketch["version"], 1)
+                            self.assertEqual(sketch["windows"], len(xml_content.encode()) - 31)
+                            self.assertLessEqual(len(sketch["hashes"]), 128)
                         padding = (-file["plain_size"]) % 512
                         if padding:
                             tar_zstd.extend(zstd.compress(bytes(padding)))
@@ -177,6 +184,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     with tarfile.open(fileobj=io.BytesIO(tar), mode="r:") as archive:
                         self.assertEqual(archive.extractfile("data/shared.bin").read(), shared)
                         self.assertEqual(archive.extractfile("data/unique.txt").read(), f"{token}-{index}".encode())
+                        self.assertEqual(archive.extractfile("data/context.xml").read(), xml_content.encode())
                         self.assertEqual(archive.extractfile(long_name).read(), long_content.encode())
                         self.assertEqual(archive.getmember("link-to-shared").linkname, "data/shared.bin")
                 self.assertEqual(lookup_hits[0][0], 0)

@@ -95,6 +95,171 @@ fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
 }
 
 #[test]
+fn text_sketch_is_bounded_stable_and_tracks_similar_xml() {
+    let text = (0..100)
+        .map(|i| {
+            format!("<object id='{i}'><label>value {i:04}</label><flag>true</flag></object>\n")
+        })
+        .collect::<String>();
+    let mut changed = text.clone();
+    changed.insert_str(text.len() / 2, "<!-- an inserted comment -->");
+    let zip = zip_files(&[
+        ("a.xml", text.as_bytes()),
+        ("copy.XML", text.as_bytes()),
+        ("changed.xml", changed.as_bytes()),
+        ("already.webp", text.as_bytes()),
+    ]);
+    let manifest = prepare_zip(
+        Cursor::new(zip),
+        params(),
+        1,
+        ArchiveLimits {
+            max_entries: 10,
+            max_file_bytes: 100_000,
+            max_unpacked_bytes: 500_000,
+        },
+        &mut Store::default(),
+    )
+    .unwrap();
+    let sketch = |i: usize| {
+        manifest.files[i]
+            .source_metrics
+            .as_ref()
+            .unwrap()
+            .text_sketch
+            .as_ref()
+    };
+    let first = sketch(0).unwrap();
+    assert_eq!(first, sketch(1).unwrap());
+    assert_eq!(first.version, 1);
+    assert_eq!(first.windows, (text.len() - 31) as u64);
+    assert_eq!(first.hashes.len(), 16 * 8);
+    assert!(sketch(3).is_none());
+    let hashes = |bytes: &[u8]| {
+        bytes
+            .chunks_exact(8)
+            .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let a = hashes(&first.hashes);
+    let b = hashes(&sketch(2).unwrap().hashes);
+    assert!(
+        a.intersection(&b).count() >= 12,
+        "a short insertion should preserve most of the sketch"
+    );
+    let blob =
+        open_workshop_storage::dedup_experimental::encode_archive_manifest(&manifest, 1_000_000)
+            .unwrap();
+    assert_eq!(
+        open_workshop_storage::dedup_experimental::decode_archive_manifest(&blob, 1_000_000)
+            .unwrap(),
+        manifest
+    );
+    let mut invalid = manifest.clone();
+    invalid.files[0]
+        .source_metrics
+        .as_mut()
+        .unwrap()
+        .text_sketch
+        .as_mut()
+        .unwrap()
+        .hashes
+        .push(0);
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn text_sketch_budget_is_bounded_per_archive() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..8200 {
+        writer
+            .start_file(format!("{i:05}.xml"), SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(b"01234567890123456789012345678901")
+            .unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let manifest = prepare_zip(
+        Cursor::new(bytes),
+        params(),
+        1,
+        ArchiveLimits {
+            max_entries: 8300,
+            max_file_bytes: 64,
+            max_unpacked_bytes: 300_000,
+        },
+        &mut Store::default(),
+    )
+    .unwrap();
+    assert_eq!(manifest.files.len(), 8200);
+    assert_eq!(
+        manifest
+            .files
+            .iter()
+            .filter(|file| file.source_metrics.as_ref().unwrap().text_sketch.is_some())
+            .count(),
+        8192
+    );
+    assert!(manifest.files[8192]
+        .source_metrics
+        .as_ref()
+        .unwrap()
+        .text_sketch
+        .is_none());
+}
+
+/// Run explicitly on target hardware to assess CPU overhead before rollout.
+#[test]
+#[ignore]
+fn benchmark_text_sketch_overhead() {
+    let text = (0..160_000)
+        .map(|i| {
+            format!("<object id='{i}'><label>value {i:06}</label><flag>true</flag></object>\n")
+        })
+        .collect::<String>();
+    let limits = ArchiveLimits {
+        max_entries: 4,
+        max_file_bytes: 32 * 1024 * 1024,
+        max_unpacked_bytes: 32 * 1024 * 1024,
+    };
+    let binary = zip_files(&[("data.bin", text.as_bytes())]);
+    let xml = zip_files(&[("data.xml", text.as_bytes())]);
+    let start = std::time::Instant::now();
+    let base = prepare_zip(
+        Cursor::new(binary),
+        params(),
+        1,
+        limits,
+        &mut Store::default(),
+    )
+    .unwrap();
+    let base_time = start.elapsed();
+    let start = std::time::Instant::now();
+    let sketched =
+        prepare_zip(Cursor::new(xml), params(), 1, limits, &mut Store::default()).unwrap();
+    let sketch_time = start.elapsed();
+    assert!(base.files[0]
+        .source_metrics
+        .as_ref()
+        .unwrap()
+        .text_sketch
+        .is_none());
+    assert!(sketched.files[0]
+        .source_metrics
+        .as_ref()
+        .unwrap()
+        .text_sketch
+        .is_some());
+    eprintln!(
+        "bytes={} without_sketch_ms={} with_sketch_ms={}",
+        text.len(),
+        base_time.as_millis(),
+        sketch_time.as_millis()
+    );
+}
+
+#[test]
 fn unsafe_and_duplicate_paths_are_rejected() {
     let unsafe_path = zip_files(&[("../escape", b"x")]);
     assert!(prepare_zip(

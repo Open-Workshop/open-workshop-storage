@@ -26,6 +26,19 @@ reading the migrated payload again. Pending unreferenced packs are cleaned only
 after a grace period. A free-space watchdog must update `ow_dedup_control`;
 its stale heartbeat pauses processing.
 
+Newly ingested textual entries (`xml`, `json`, `yaml`, `yml`, `ini`, `cfg`,
+`lua`, `cs`, `txt`, `md`) may include `source_metrics.text_sketch`: version 1
+stores the number of 32-byte windows and up to 16 distinct minimum 64-bit
+rolling-window hashes, packed as sorted little-endian bytes. It is an
+approximate similarity hint, not proof of identical files or a replacement for
+SHA-256. A Jaccard estimate can be formed from the smallest 16 hashes in the
+union; duplicates and very small sets need separate handling. No text is
+stored in the sketch. Collection is capped at 8,192 eligible files per archive
+in archive order; optional sketches are omitted if they alone would exceed the
+manifest size limit. Old manifests have no sketch and remain readable. Thus
+absence means "not measured", not "dissimilar"; earlier migrated archives
+would require an explicit future backfill to obtain this metric.
+
 The private Loader API accepts `POST /jobs/delete` with `object_key` and an
 optional UUID `request_id`. Deletions use the same persistent single-writer
 queue as ingests, flush earlier batches first, and commit the manifest removal,
