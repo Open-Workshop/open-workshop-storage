@@ -195,9 +195,26 @@ def report(db, run_id):
     return {"run_id": run_id, "plan_state": run[0], "scan_max_id": run[1], "scan_cursor": run[2], "states": states}
 
 
+def diagnostics(db, run_id):
+    """Summarize source anomalies using recorded metadata, without rereading files."""
+    report(db, run_id)  # Reject absent runs.
+    with db.cursor() as cur:
+        cur.execute("""SELECT game_id,status,COUNT(*),
+            COALESCE(SUM(observed_bytes=0),0),COALESCE(SUM(size_mismatch),0),
+            COALESCE(SUM(catalog_bytes),0),COALESCE(SUM(observed_bytes),0)
+            FROM ow_migration_items_v2
+            WHERE run_id=%s AND (status IN ('failed','missing','oversize','stat_error') OR size_mismatch=1)
+            GROUP BY game_id,status ORDER BY game_id,status""", (run_id,))
+        rows = [{"game_id": game, "status": status, "count": int(count),
+                 "empty_sources": int(empty), "size_mismatches": int(mismatch),
+                 "catalog_bytes": int(catalog_bytes), "observed_bytes": int(observed)}
+                for game, status, count, empty, mismatch, catalog_bytes, observed in cur.fetchall()]
+    return {"run_id": run_id, "source_anomalies": rows}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("plan", "submit", "reconcile", "report", "watch", "retry"))
+    p.add_argument("command", choices=("plan", "submit", "reconcile", "report", "diagnostics", "watch", "retry"))
     p.add_argument("--run-id", required=True)
     p.add_argument("--catalog-db", default=os.getenv("OW_MIGRATION_CATALOG_DB", "catalog"))
     p.add_argument("--exclude-game", action="append", type=int, default=[])
@@ -251,6 +268,9 @@ def main():
                             raise RuntimeError("Loader acknowledged a different retry ID")
                         cur.execute("UPDATE ow_migration_items_v2 SET status='submitted',error=NULL,last_checked=NULL WHERE run_id=%s AND mod_id=%s AND status='failed'", (args.run_id, mod_id))
                         db.commit()
+        elif args.command == "diagnostics":
+            print(json.dumps(diagnostics(db, args.run_id), ensure_ascii=False), flush=True)
+            return
         elif args.command in ("submit", "reconcile", "watch"):
             if args.command == "watch" and args.auto_plan:
                 plan(db, args.run_id, args.catalog_db, set(args.exclude_game), args.batch_size)

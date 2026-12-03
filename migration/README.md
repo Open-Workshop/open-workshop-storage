@@ -12,6 +12,8 @@ catalog and exclusions cannot be changed after planning. Progress, missing
 files, errors, and differences between catalog and actual size are recorded in
 `ow_migration_runs_v2` and `ow_migration_items_v2` in the migration database.
 Run the same command with `report` instead of `watch` to display the summary.
+Use `diagnostics` to group missing, failed, empty and size-mismatched sources
+by game using recorded metadata, without reopening the original archives.
 Retry of failed or missing items is explicit via `retry --retry-status ...`.
 
 The Loader database and S3 bucket/prefix are bound together. Existing unbound

@@ -108,6 +108,10 @@ class MigrationTest(unittest.TestCase):
                     self.assertEqual(result["missing"]["count"], 1)
                     self.assertEqual(result["oversize"]["count"], 1)
                     self.assertEqual(result["complete"]["mismatches"] + result["failed"]["mismatches"], 5)
+                    diagnostics = migration.diagnostics(db, run)["source_anomalies"]
+                    self.assertEqual(sum(row["size_mismatches"] for row in diagnostics), 6)
+                    self.assertEqual(sum(row["count"] for row in diagnostics if row["status"] == "missing"), 1)
+                    self.assertEqual(sum(row["count"] for row in diagnostics if row["status"] == "oversize"), 1)
                 finally:
                     server.shutdown()
                     server.server_close()
