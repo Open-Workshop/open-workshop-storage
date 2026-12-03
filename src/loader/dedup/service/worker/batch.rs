@@ -1,0 +1,116 @@
+use super::*;
+
+pub(super) fn manifest_memory_estimate(manifest: &ArchiveManifest) -> usize {
+    let mut bytes = 0usize;
+    for file in &manifest.files {
+        bytes = bytes
+            .saturating_add(256)
+            .saturating_add(file.content.path.len())
+            .saturating_add(file.content.chunks.len().saturating_mul(64));
+    }
+    for directory in &manifest.directories {
+        bytes = bytes.saturating_add(128 + directory.len());
+    }
+    for link in &manifest.symlinks {
+        bytes = bytes.saturating_add(256 + link.path.len() + link.target.len());
+    }
+    bytes
+}
+
+pub(super) async fn flush_staged(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    pack_limit: usize,
+    pending: &mut Vec<StagedJob>,
+) -> anyhow::Result<bool> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let result = if pending.len() == 1 {
+        let item = &mut pending[0];
+        commit_archive(
+            worker,
+            store,
+            &item.job,
+            &item.prepared.manifest,
+            item.prepared.source_sha,
+            item.prepared.source_bytes,
+            &mut item.prepared.spool,
+            pack_limit,
+            &item.prepared.metrics,
+        )
+        .await
+    } else {
+        let mut items: Vec<_> = pending
+            .iter_mut()
+            .map(|item| BatchItem {
+                job: &item.job,
+                manifest: &item.prepared.manifest,
+                source_sha256: item.prepared.source_sha,
+                source_bytes: item.prepared.source_bytes,
+                spool: &mut item.prepared.spool,
+                metrics: &item.prepared.metrics,
+            })
+            .collect();
+        commit_batch(worker, store, &mut items, pack_limit).await
+    };
+    match result {
+        Ok(()) => {
+            tracing::info!(jobs = pending.len(), "dedup batch complete");
+            pending.clear();
+            Ok(false)
+        }
+        Err(err)
+            if is_backend_failure(&err) || format!("{err:#}").contains("disk reserve reached") =>
+        {
+            let detail = format!("{err:#}");
+            for item in pending.iter() {
+                worker.defer(&item.job.id, &detail).await?;
+            }
+            pending.clear();
+            Ok(true)
+        }
+        Err(err) if pending.len() > 1 => {
+            // A malformed or already existing archive must not fail the other
+            // archives. Retry individually to isolate the offending job.
+            tracing::warn!(error=%err, jobs=pending.len(), "dedup batch falling back to individual jobs");
+            let mut deferred = false;
+            for mut item in pending.drain(..) {
+                if deferred {
+                    worker
+                        .defer(&item.job.id, "backend unavailable after batch fallback")
+                        .await?;
+                    continue;
+                }
+                let result = commit_archive(
+                    worker,
+                    store,
+                    &item.job,
+                    &item.prepared.manifest,
+                    item.prepared.source_sha,
+                    item.prepared.source_bytes,
+                    &mut item.prepared.spool,
+                    pack_limit,
+                    &item.prepared.metrics,
+                )
+                .await;
+                if let Err(error) = result {
+                    let detail = format!("{error:#}");
+                    if is_backend_failure(&error) || detail.contains("disk reserve reached") {
+                        worker.defer(&item.job.id, &detail).await?;
+                        deferred = true;
+                    } else {
+                        worker.finish(&item.job.id, Some(&detail)).await?;
+                    }
+                }
+            }
+            Ok(deferred)
+        }
+        Err(err) => {
+            let detail = format!("{err:#}");
+            worker.finish(&pending[0].job.id, Some(&detail)).await?;
+            pending.clear();
+            Ok(false)
+        }
+    }
+}

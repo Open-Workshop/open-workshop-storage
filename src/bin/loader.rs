@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 
-use open_workshop_storage::config::AppConfig;
-use open_workshop_storage::runtime::AppState;
-use open_workshop_storage::telemetry;
-use open_workshop_storage::web::build_loader_router;
+use open_workshop_storage::loader::routes::build_loader_router;
+use open_workshop_storage::shared::config::AppConfig;
+use open_workshop_storage::shared::runtime::AppState;
+use open_workshop_storage::shared::telemetry;
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -19,8 +19,8 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--dedup")) {
         #[cfg(all(feature = "dedup-storage", unix))]
-        return open_workshop_storage::dedup_service::run(
-            open_workshop_storage::dedup_service::Settings::from_env()?,
+        return open_workshop_storage::loader::dedup::service::run(
+            open_workshop_storage::loader::dedup::service::Settings::from_env()?,
         )
         .await;
         #[cfg(not(all(feature = "dedup-storage", unix)))]

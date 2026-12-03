@@ -1,0 +1,224 @@
+use super::*;
+
+impl Queue {
+    pub(crate) fn read_pool(&self) -> MySqlPool {
+        self.pool.clone()
+    }
+    /// Only a separately named database may be used. This prevents a typo from
+    /// creating new tables in the old application database.
+    pub async fn open(url: &str, expected_database: &str) -> anyhow::Result<Self> {
+        if !expected_database.starts_with("ow_dedup_")
+            || expected_database.len() > 48
+            || !expected_database
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            anyhow::bail!("dedup database name must start with ow_dedup_");
+        }
+        let pool = MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await?;
+        let actual: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+            .fetch_one(&pool)
+            .await?;
+        if actual.as_deref() != Some(expected_database) {
+            anyhow::bail!("connected database does not match configured dedup database");
+        }
+        // Do not initialize any nonempty, unrelated database.
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let marker: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'ow_dedup_schema'")
+            .fetch_one(&pool).await?;
+        if tables > 0 && marker == 0 {
+            anyhow::bail!("refusing to initialize a nonempty database");
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_schema (version INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB")
+            .execute(&pool).await?;
+        let versions: Vec<u32> = sqlx::query_scalar("SELECT version FROM ow_dedup_schema")
+            .fetch_all(&pool)
+            .await?;
+        if versions.is_empty() {
+            sqlx::query("INSERT INTO ow_dedup_schema (version) VALUES (1)")
+                .execute(&pool)
+                .await?;
+        } else if versions != [1] {
+            anyhow::bail!("unsupported dedup schema version");
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_jobs (\
+            id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            object_key VARBINARY(512) NOT NULL, source VARBINARY(2048) NOT NULL,\
+            attributes JSON NOT NULL,\
+            status ENUM('queued','running','complete','failed') NOT NULL DEFAULT 'queued',\
+            attempts INT UNSIGNED NOT NULL DEFAULT 0, error TEXT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            started_at TIMESTAMP(6) NULL, finished_at TIMESTAMP(6) NULL,\
+            KEY pending (status, created_at, id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // An absent row means the original ingest operation. Keeping the
+        // extension separate avoids rewriting the live queue during upgrade.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL,\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Upgrade the delete-only operation table without rewriting the queue.
+        let kind_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_job_operations' AND column_name='kind'")
+            .fetch_one(&pool).await?;
+        if matches!(
+            kind_type.as_str(),
+            "enum('delete')" | "enum('delete','replace')"
+        ) {
+            sqlx::query(
+                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL",
+            )
+            .execute(&pool)
+            .await?;
+        } else if kind_type != "enum('delete','replace','put_file','replace_file','delete_file')" {
+            anyhow::bail!("unsupported dedup job operation schema");
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_packs (\
+            id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
+            state ENUM('pending','committed') NOT NULL, stored_bytes BIGINT UNSIGNED NOT NULL,\
+            frame_count BIGINT UNSIGNED NOT NULL, sha256 BINARY(32) NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            KEY pending_age (state,created_at)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Historical rows have NULL: they predate per-pack verification
+        // tracking and were uploaded using full readback.
+        let verify_column: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_packs' AND column_name='verification_method'")
+            .fetch_one(&pool).await?;
+        if verify_column == 0 {
+            sqlx::query("ALTER TABLE ow_dedup_packs ADD COLUMN verification_method ENUM('readback','checksum','checksum_sample','readback_recovered') NULL")
+                .execute(&pool).await?;
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_chunks (\
+            digest BINARY(32) PRIMARY KEY, plain_bytes INT UNSIGNED NOT NULL,\
+            pack_id BINARY(16) NOT NULL, pack_offset BIGINT UNSIGNED NOT NULL,\
+            stored_bytes INT UNSIGNED NOT NULL, reference_count BIGINT UNSIGNED NOT NULL,\
+            KEY by_pack (pack_id), FOREIGN KEY (pack_id) REFERENCES ow_dedup_packs(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_archives (\
+            object_key VARBINARY(512) PRIMARY KEY, source_sha256 BINARY(32) NOT NULL,\
+            manifest LONGBLOB NOT NULL, attributes JSON NOT NULL, source_bytes BIGINT UNSIGNED NOT NULL,\
+            logical_bytes BIGINT UNSIGNED NOT NULL, file_count BIGINT UNSIGNED NOT NULL,\
+            chunk_occurrences BIGINT UNSIGNED NOT NULL, distinct_chunks BIGINT UNSIGNED NOT NULL,\
+            new_chunks BIGINT UNSIGNED NOT NULL, new_plain_bytes BIGINT UNSIGNED NOT NULL,\
+            new_stored_bytes BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        // Whole resources use immutable S3 objects; metadata and the current
+        // logical-key mapping remain in MySQL. Retired versions are retained
+        // until a separate reader-safe reclamation protocol exists.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_versions (\
+            id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            state ENUM('pending','live','retired') NOT NULL,\
+            size_bytes BIGINT UNSIGNED NOT NULL, sha256 BINARY(32) NOT NULL,\
+            content_type VARBINARY(255) NULL, verified_at TIMESTAMP(6) NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            retired_at TIMESTAMP(6) NULL, KEY pending_age(state,created_at),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_metrics (\
+            version_id BINARY(16) PRIMARY KEY, upload_ms BIGINT UNSIGNED NOT NULL,\
+            verify_ms BIGINT UNSIGNED NOT NULL, part_count INT UNSIGNED NOT NULL,\
+            source_bytes BIGINT UNSIGNED NOT NULL, source_hash_ms BIGINT UNSIGNED NULL,\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_files (\
+            object_key VARBINARY(512) PRIMARY KEY, version_id BINARY(16) NOT NULL UNIQUE,\
+            attributes JSON NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        // The multipart ID is persisted before uploading any parts so a
+        // later worker can abort an interrupted transfer without listing or
+        // touching unrelated S3 uploads.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_uploads (\
+            version_id BINARY(16) PRIMARY KEY, upload_id VARBINARY(2048) NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (version_id) REFERENCES ow_dedup_file_versions(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Per-ingest counters are small and remain separate from the compact
+        // content manifest. Older archives legitimately have no metrics row.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_ingest_metrics (\
+            object_key VARBINARY(512) PRIMARY KEY, job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            hash_ms BIGINT UNSIGNED NOT NULL, prepare_ms BIGINT UNSIGNED NOT NULL,\
+            source_read_bytes BIGINT UNSIGNED NOT NULL, source_read_calls BIGINT UNSIGNED NOT NULL,\
+            source_seek_calls BIGINT UNSIGNED NOT NULL, staged_bytes BIGINT UNSIGNED NOT NULL,\
+            staged_chunks BIGINT UNSIGNED NOT NULL, manifest_bytes BIGINT UNSIGNED NOT NULL,\
+            s3_put_ms BIGINT UNSIGNED NOT NULL, s3_verify_ms BIGINT UNSIGNED NOT NULL,\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_lookup_metrics (\
+            object_key VARBINARY(512) PRIMARY KEY, batches BIGINT UNSIGNED NOT NULL,\
+            checked_chunks BIGINT UNSIGNED NOT NULL, existing_chunks BIGINT UNSIGNED NOT NULL,\
+            existing_plain_bytes BIGINT UNSIGNED NOT NULL, lookup_ms BIGINT UNSIGNED NOT NULL,\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_job_attempts (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, attempt INT UNSIGNED NOT NULL,\
+            status ENUM('running','complete','failed','deferred','interrupted') NOT NULL,\
+            started_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), finished_at TIMESTAMP(6) NULL,\
+            error TEXT NULL, PRIMARY KEY(job_id,attempt), KEY by_status(status,started_at),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_batches (\
+            id BINARY(16) PRIMARY KEY, archives INT UNSIGNED NOT NULL,\
+            packs INT UNSIGNED NOT NULL, new_chunks BIGINT UNSIGNED NOT NULL,\
+            new_stored_bytes BIGINT UNSIGNED NOT NULL, s3_put_ms BIGINT UNSIGNED NOT NULL,\
+            s3_verify_ms BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_batch_items (\
+            object_key VARBINARY(512) PRIMARY KEY, batch_id BINARY(16) NOT NULL,\
+            batch_reused_chunks BIGINT UNSIGNED NOT NULL, batch_reused_plain_bytes BIGINT UNSIGNED NOT NULL,\
+            KEY by_batch(batch_id), FOREIGN KEY (batch_id) REFERENCES ow_dedup_batches(id),\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_storage_identity (id TINYINT UNSIGNED PRIMARY KEY, endpoint VARBINARY(1024) NOT NULL, bucket VARBINARY(255) NOT NULL, region VARBINARY(255) NOT NULL) ENGINE=InnoDB")
+            .execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_control (id TINYINT UNSIGNED PRIMARY KEY, disk_paused BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("INSERT IGNORE INTO ow_dedup_control (id,disk_paused) VALUES (1,FALSE)")
+            .execute(&pool)
+            .await?;
+        Ok(Self {
+            pool,
+            lock_name: format!("ow_dedup_worker:{expected_database}"),
+        })
+    }
+}

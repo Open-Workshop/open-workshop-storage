@@ -1,0 +1,109 @@
+use super::*;
+
+pub(super) async fn decrement_manifest_refs(
+    tx: &mut Transaction<'_, MySql>,
+    blob: &[u8],
+) -> anyhow::Result<()> {
+    let manifest = decode_archive_manifest(blob, MAX_MANIFEST_BYTES)?;
+    let mut ids: Vec<_> = manifest
+        .files
+        .iter()
+        .flat_map(|file| file.content.chunks.iter().map(|chunk| chunk.id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    ids.sort_unstable_by_key(|id| id.0);
+    for batch in ids.chunks(LOOKUP_BATCH) {
+        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+            "UPDATE ow_dedup_chunks SET reference_count=reference_count-1 WHERE reference_count>0 AND digest IN ("
+        );
+        let mut separated = query.separated(",");
+        for id in batch {
+            separated.push_bind(id.0.to_vec());
+        }
+        separated.push_unseparated(")");
+        if query.build().execute(&mut **tx).await?.rows_affected() != batch.len() as u64 {
+            anyhow::bail!("archive references missing or unreferenced chunks");
+        }
+    }
+    Ok(())
+}
+
+/// Remove a logical archive and decrement each referenced chunk once, even
+/// when that chunk occurs repeatedly in the manifest. This is a metadata-only
+/// operation: committed packs and zero-reference chunks remain available to
+/// in-flight readers and may be reused by subsequent writes. Physical cleanup
+/// needs a separate reader-safety protocol and is intentionally not done here.
+///
+/// Call only from the single writer after claiming a durable delete job.
+/// `false` means that the object was already absent. A crash rolls back both
+/// the manifest removal and all decrements together.
+pub async fn delete_archive_metadata(
+    worker: &mut Worker,
+    object_key: &str,
+) -> anyhow::Result<bool> {
+    delete_archive_transaction(worker, object_key, None).await
+}
+
+/// Delete and complete the claimed durable job in the same transaction.
+pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<bool> {
+    if job.operation != "delete" || job.status != "running" {
+        anyhow::bail!("expected a running delete job");
+    }
+    delete_archive_transaction(worker, &job.object_key, Some(&job.id)).await
+}
+
+async fn delete_archive_transaction(
+    worker: &mut Worker,
+    object_key: &str,
+    job_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
+        anyhow::bail!("invalid object key");
+    }
+    worker.assert_lock().await?;
+    let mut tx = worker.connection.begin().await?;
+    let result: anyhow::Result<bool> = async {
+    let blob: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=? FOR UPDATE")
+            .bind(object_key.as_bytes())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let removed = if let Some(blob) = blob {
+    decrement_manifest_refs(&mut tx, &blob).await?;
+    let deleted = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
+        .bind(object_key.as_bytes())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if deleted != 1 {
+        anyhow::bail!("archive changed during deletion");
+    }
+    true
+    } else {
+        let whole: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
+            .bind(object_key.as_bytes()).fetch_one(&mut *tx).await?;
+        if whole != 0 { anyhow::bail!("logical key belongs to a whole file"); }
+        false
+    };
+    if let Some(id) = job_id {
+        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
+            .bind(id).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 { anyhow::bail!("delete job is not running"); }
+        let changed = sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
+            .bind(id).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 { anyhow::bail!("delete job attempt is not running"); }
+    }
+    Ok(removed)
+    }.await;
+    match result {
+        Ok(deleted) => {
+            tx.commit().await?;
+            Ok(deleted)
+        }
+        Err(error) => {
+            tx.rollback().await?;
+            Err(error)
+        }
+    }
+}

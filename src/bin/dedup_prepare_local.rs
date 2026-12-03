@@ -5,7 +5,9 @@ use std::{
     path::PathBuf,
 };
 
-use open_workshop_storage::dedup_experimental::{prepare_file, ChunkId, ChunkParams, ChunkSink};
+use open_workshop_storage::loader::dedup::experimental::{
+    prepare_file, ChunkId, ChunkParams, ChunkSink,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -16,7 +18,7 @@ struct Request {
 
 #[derive(Serialize)]
 struct Response {
-    manifest: Option<open_workshop_storage::dedup_experimental::FileManifest>,
+    manifest: Option<open_workshop_storage::loader::dedup::experimental::FileManifest>,
     error: Option<String>,
 }
 

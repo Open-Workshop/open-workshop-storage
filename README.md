@@ -7,6 +7,10 @@ Rust rewrite of the Open Workshop storage services, with the original split pres
 
 Both binaries share the same environment-variable configuration and the same storage layout on disk.
 
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture and checks and [AGENTS.md](AGENTS.md) for project rules.
+
 ## Requirements
 
 - Rust toolchain with `cargo`
@@ -60,7 +64,7 @@ OPEN_WORKSHOP_PORT=8001 cargo run --bin loader
 
 The services also respect `OPEN_WORKSHOP_HOST`, which defaults to `0.0.0.0`.
 
-For systemd deployment, see [docs/DEPLOYMENT.md](/home/admin1/Documents/GitHub/open-workshop-storage/docs/DEPLOYMENT.md).
+For systemd deployment, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Convenience Commands
 

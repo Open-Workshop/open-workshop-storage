@@ -1,0 +1,95 @@
+//! Durable sequential ingest queue for the new, isolated storage database.
+
+use sqlx::{mysql::MySqlPoolOptions, pool::PoolConnection, Acquire, MySql, MySqlPool, Row};
+
+#[derive(Clone)]
+pub struct Queue {
+    pool: MySqlPool,
+    lock_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Job {
+    pub id: String,
+    pub operation: String,
+    pub object_key: String,
+    pub source: String,
+    pub status: String,
+    pub attempts: u32,
+    pub error: Option<String>,
+    pub attributes: serde_json::Value,
+}
+
+/// The connection owns the MySQL advisory lock for the entire worker lifetime.
+/// A worker must stop if the connection fails; only then may another take over.
+pub struct Worker {
+    pub(crate) connection: PoolConnection<MySql>,
+    lock_name: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("dedup processing paused because the database server is low on disk space")]
+pub struct StoragePaused;
+
+#[derive(serde::Serialize)]
+pub struct StorageStats {
+    pub archives: u64,
+    pub source_bytes: u64,
+    pub logical_bytes: u64,
+    pub chunk_occurrences: u64,
+    pub unique_chunks: u64,
+    pub unique_plain_bytes: u64,
+    pub unique_stored_bytes: u64,
+    /// Still physically stored; potentially recoverable only after safe pack compaction.
+    pub unreferenced_chunks: u64,
+    pub unreferenced_plain_bytes: u64,
+    pub unreferenced_stored_bytes: u64,
+    pub whole_files: u64,
+    pub whole_live_bytes: u64,
+    pub whole_pending_versions: u64,
+    pub whole_retired_versions: u64,
+    pub whole_retired_bytes: u64,
+    pub whole_multipart_uploads: u64,
+    pub committed_packs: u64,
+    pub committed_pack_bytes: u64,
+    pub pending_packs: u64,
+    pub pending_pack_bytes: u64,
+    pub queued_jobs: u64,
+    pub running_jobs: u64,
+    pub failed_jobs: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct GameStats {
+    pub game: Option<String>,
+    pub archives: u64,
+    pub source_bytes: u64,
+    pub logical_bytes: u64,
+    /// New unique bytes introduced while these archives were ingested. The
+    /// allocation between games depends on processing order.
+    pub new_stored_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct QueueDepth {
+    pub queued_jobs: u64,
+    pub running_jobs: u64,
+}
+
+mod schema;
+mod stats;
+mod submit;
+mod worker;
+
+fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
+    Ok(Job {
+        id: row.try_get("id")?,
+        operation: row.try_get("operation")?,
+        object_key: String::from_utf8(row.try_get("object_key")?)?,
+        source: String::from_utf8(row.try_get("source")?)?,
+        status: row.try_get("status")?,
+        attempts: row.try_get("attempts")?,
+        error: row.try_get("error")?,
+        attributes: serde_json::from_str(row.try_get("attributes")?)?,
+    })
+}

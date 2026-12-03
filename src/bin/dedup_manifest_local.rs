@@ -2,7 +2,7 @@
 use std::io::{self, BufRead, Write};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use open_workshop_storage::dedup_experimental::decode_archive_manifest;
+use open_workshop_storage::loader::dedup::experimental::decode_archive_manifest;
 
 fn main() -> anyhow::Result<()> {
     let stdin = io::stdin();

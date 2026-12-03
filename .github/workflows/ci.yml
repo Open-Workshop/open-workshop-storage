@@ -1,0 +1,29 @@
+name: Rust checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install archive utility
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+      - name: Verify integration test registration
+        run: python3 scripts/check_test_targets.py
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets and features
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test all features
+        run: cargo test --locked --all-features
+      - name: Check default feature set
+        run: cargo check --locked --all-targets

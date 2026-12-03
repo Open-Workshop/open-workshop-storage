@@ -1,0 +1,220 @@
+use super::*;
+
+impl Queue {
+    pub async fn enqueue(
+        &self,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        self.enqueue_with_id(object_key, source, attributes, uuid::Uuid::new_v4())
+            .await
+    }
+
+    pub async fn enqueue_with_id(
+        &self,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty()
+            || object_key.len() > 512
+            || source.is_empty()
+            || source.len() > 2048
+            || object_key.contains('\0')
+            || source.contains('\0')
+        {
+            anyhow::bail!("invalid object key or source");
+        }
+        if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
+            anyhow::bail!("attributes must be a JSON object up to 16 KiB");
+        }
+        let id = request_id.to_string();
+        sqlx::query(
+            "INSERT INTO ow_dedup_jobs (id, object_key, source, attributes) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE id=id",
+        )
+        .bind(&id)
+        .bind(object_key.as_bytes())
+        .bind(source.as_bytes())
+        .bind(attributes.to_string())
+        .execute(&self.pool)
+        .await?;
+        let stored = self
+            .get(&id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("enqueued job disappeared"))?;
+        if stored.object_key != object_key
+            || stored.source != source
+            || stored.attributes != *attributes
+            || stored.operation != "ingest"
+        {
+            anyhow::bail!("request ID already belongs to a different job");
+        }
+        Ok(id)
+    }
+
+    pub async fn get(&self, id: &str) -> anyhow::Result<Option<Job>> {
+        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id = ?")
+            .bind(id).fetch_optional(&self.pool).await?;
+        row.map(row_to_job).transpose()
+    }
+
+    /// Queue metadata-only deletion alongside ingests. A stable request ID
+    /// makes retries safe; the same ID cannot identify a different operation.
+    pub async fn enqueue_delete(
+        &self,
+        object_key: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
+            anyhow::bail!("invalid object key");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,'',JSON_OBJECT()) ON DUPLICATE KEY UPDATE id=id")
+            .bind(&id).bind(object_key.as_bytes()).execute(&mut *tx).await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        let key: Vec<u8> = row.try_get("object_key")?;
+        let source: Vec<u8> = row.try_get("source")?;
+        let attrs: String = row.try_get("attributes")?;
+        let operation: Option<String> = row.try_get("operation")?;
+        if key != object_key.as_bytes()
+            || !source.is_empty()
+            || serde_json::from_str::<serde_json::Value>(&attrs)? != serde_json::json!({})
+            || operation.as_deref().is_some_and(|kind| kind != "delete")
+        {
+            tx.rollback().await?;
+            anyhow::bail!("request ID already belongs to a different job");
+        }
+        sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete') ON DUPLICATE KEY UPDATE job_id=job_id")
+            .bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Atomically submit replacement as a distinct operation, so the worker
+    /// cannot claim it as an ordinary create before its type is recorded.
+    pub async fn enqueue_replace(
+        &self,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty()
+            || object_key.len() > 512
+            || object_key.contains('\0')
+            || source.is_empty()
+            || source.len() > 2048
+            || source.contains('\0')
+        {
+            anyhow::bail!("invalid object key or source");
+        }
+        if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
+            anyhow::bail!("attributes must be a JSON object up to 16 KiB");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let stored_source: Vec<u8> = row.try_get("source")?;
+            let attrs: String = row.try_get("attributes")?;
+            let operation: Option<String> = row.try_get("operation")?;
+            if key != object_key.as_bytes()
+                || stored_source != source.as_bytes()
+                || serde_json::from_str::<serde_json::Value>(&attrs)? != *attributes
+                || operation.as_deref() != Some("replace")
+            {
+                tx.rollback().await?;
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(source.as_bytes())
+            .bind(attributes.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'replace')")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Submit a whole-resource operation. The operation row and job are
+    /// committed together so the worker can never mistake one for an ingest.
+    pub async fn enqueue_file(
+        &self,
+        operation: &str,
+        object_key: &str,
+        source: &str,
+        attributes: &serde_json::Value,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if !matches!(operation, "put_file" | "replace_file" | "delete_file")
+            || object_key.is_empty()
+            || object_key.len() > 512
+            || object_key.contains('\0')
+            || source.len() > 2048
+            || source.contains('\0')
+            || (operation == "delete_file") != source.is_empty()
+            || !attributes.is_object()
+            || attributes.to_string().len() > 16 * 1024
+        {
+            anyhow::bail!("invalid whole-resource operation");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let stored_source: Vec<u8> = row.try_get("source")?;
+            let attrs: String = row.try_get("attributes")?;
+            let stored_kind: Option<String> = row.try_get("operation")?;
+            if key != object_key.as_bytes()
+                || stored_source != source.as_bytes()
+                || serde_json::from_str::<serde_json::Value>(&attrs)? != *attributes
+                || stored_kind.as_deref() != Some(operation)
+            {
+                tx.rollback().await?;
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(source.as_bytes())
+            .bind(attributes.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,?)")
+                .bind(&id)
+                .bind(operation)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// An explicit operator retry preserves the stable job ID and attempt
+    /// history; it cannot change or republish a completed job.
+    pub async fn retry_failed(&self, id: &str) -> anyhow::Result<Option<Job>> {
+        sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
+            .bind(id).execute(&self.pool).await?;
+        self.get(id).await
+    }
+}

@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 
-use open_workshop_storage::config::AppConfig;
-use open_workshop_storage::runtime::AppState;
-use open_workshop_storage::telemetry;
-use open_workshop_storage::web::build_distributor_router;
+use open_workshop_storage::distributor::routes::build_distributor_router;
+use open_workshop_storage::shared::config::AppConfig;
+use open_workshop_storage::shared::runtime::AppState;
+use open_workshop_storage::shared::telemetry;
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -17,9 +17,10 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
-    let _telemetry = tokio::task::spawn_blocking(|| telemetry::init("open-workshop-storage-distributor"))
-        .await
-        .unwrap_or(None);
+    let _telemetry =
+        tokio::task::spawn_blocking(|| telemetry::init("open-workshop-storage-distributor"))
+            .await
+            .unwrap_or(None);
     let config = AppConfig::load();
     let state = AppState::new(config)?;
     let app = build_distributor_router(state);

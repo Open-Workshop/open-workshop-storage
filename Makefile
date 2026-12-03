@@ -6,19 +6,21 @@ build:
 	$(CARGO) build
 
 check:
-	$(CARGO) check
+	python3 scripts/check_test_targets.py
+	$(CARGO) check --locked --all-targets
 
 test:
-	$(CARGO) test
+	$(CARGO) test --locked --all-features
 
 fmt:
 	$(CARGO) fmt
 
 fmt-check:
-	$(CARGO) fmt --check
+	python3 scripts/check_test_targets.py
+	$(CARGO) fmt --all -- --check
 
 lint:
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --locked --all-targets --all-features -- -D warnings
 
 run-distributor:
 	$(CARGO) run --bin distributor

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [features]
 dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:zip"]
 dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:uuid", "dep:fs2", "dep:s3"]
@@ -33,7 +36,7 @@ http-body-util = "0.1"
 http-body = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-hyper-rustls = { version = "0.27", features = ["webpki-roots"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
 once_cell = "1"
 regex = "1"
 rand = "0.10.4"
@@ -65,3 +68,101 @@ required-features = ["dedup-experimental"]
 name = "dedup_manifest_local"
 path = "src/bin/dedup_manifest_local.rs"
 required-features = ["dedup-experimental"]
+
+# Integration test targets are grouped by component under tests/integration.
+
+[[test]]
+name = "archive"
+path = "tests/integration/shared/archive.rs"
+
+[[test]]
+name = "auth"
+path = "tests/integration/shared/auth.rs"
+
+[[test]]
+name = "openapi"
+path = "tests/integration/shared/openapi.rs"
+
+[[test]]
+name = "service_split"
+path = "tests/integration/shared/service_split.rs"
+
+[[test]]
+name = "telemetry"
+path = "tests/integration/shared/telemetry.rs"
+
+[[test]]
+name = "telemetry_callback"
+path = "tests/integration/shared/telemetry_callback.rs"
+
+[[test]]
+name = "telemetry_stream"
+path = "tests/integration/shared/telemetry_stream.rs"
+
+[[test]]
+name = "blurhash"
+path = "tests/integration/distributor/blurhash.rs"
+
+[[test]]
+name = "cache_key_compat"
+path = "tests/integration/distributor/cache_key_compat.rs"
+
+[[test]]
+name = "download_headers"
+path = "tests/integration/distributor/download_headers.rs"
+
+[[test]]
+name = "redis_parity"
+path = "tests/integration/distributor/redis_parity.rs"
+
+[[test]]
+name = "redis_popularity"
+path = "tests/integration/distributor/redis_popularity.rs"
+
+[[test]]
+name = "transfer_safety"
+path = "tests/integration/loader/transfer_safety.rs"
+
+[[test]]
+name = "transfers"
+path = "tests/integration/loader/transfers.rs"
+
+[[test]]
+name = "dedup_archive"
+path = "tests/integration/loader/dedup/dedup_archive.rs"
+
+[[test]]
+name = "dedup_batch_integration"
+path = "tests/integration/loader/dedup/dedup_batch_integration.rs"
+
+[[test]]
+name = "dedup_cleanup_integration"
+path = "tests/integration/loader/dedup/dedup_cleanup_integration.rs"
+
+[[test]]
+name = "dedup_commit_integration"
+path = "tests/integration/loader/dedup/dedup_commit_integration.rs"
+
+[[test]]
+name = "dedup_experimental"
+path = "tests/integration/loader/dedup/dedup_experimental.rs"
+
+[[test]]
+name = "dedup_identity_integration"
+path = "tests/integration/loader/dedup/dedup_identity_integration.rs"
+
+[[test]]
+name = "dedup_queue_integration"
+path = "tests/integration/loader/dedup/dedup_queue_integration.rs"
+
+[[test]]
+name = "dedup_staging"
+path = "tests/integration/loader/dedup/dedup_staging.rs"
+
+[[test]]
+name = "dedup_whole_integration"
+path = "tests/integration/loader/dedup/dedup_whole_integration.rs"
+
+[[test]]
+name = "dedup_whole_transfer_integration"
+path = "tests/integration/loader/dedup/dedup_whole_transfer_integration.rs"
