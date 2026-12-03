@@ -301,11 +301,22 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
     let job1 = worker.next().await?.unwrap();
     let job2 = worker.next().await?.unwrap();
     assert_eq!((&job1.id, &job2.id), (&id1, &id2));
-    let mut spool1 = Staging::create(&root, 1024 * 1024)?;
+    let mut spool1 = Staging::create(&root, 5 * 1024 * 1024)?;
     let mut spool2 = Staging::create(&root, 1024 * 1024)?;
-    let data1 = format!("one-{token}");
+    let mut state = u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into()?);
+    if state == 0 {
+        state = 1;
+    }
+    let data1: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
     let data2 = format!("two-{token}");
-    let m1 = manifest(&mut spool1, &[("file", data1.as_bytes())])?;
+    let m1 = manifest(&mut spool1, &[("file", data1.as_slice())])?;
     let m2 = manifest(&mut spool2, &[("file", data2.as_bytes())])?;
     let metrics = IngestMetrics::default();
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -364,7 +375,11 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
             .into_iter()
             .collect();
     let created: Vec<_> = after.difference(&before).cloned().collect();
-    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created.len(),
+        2,
+        "both in-flight packs must be tracked before the S3 failure"
+    );
     let retried1 = worker.next().await?.unwrap();
     let retried2 = worker.next().await?.unwrap();
     assert_eq!((&retried1.id, &retried2.id), (&id1, &id2));
@@ -393,11 +408,13 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
         assert_eq!(states, ["deferred", "complete"]);
     }
     worker.shutdown().await?;
-    // Only the specific pending test pack created against the closed port.
-    sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending'")
-        .bind(&created[0])
-        .execute(&db)
-        .await?;
+    // Only the specific pending test packs created against the closed port.
+    for id in created {
+        sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending'")
+            .bind(id)
+            .execute(&db)
+            .await?;
+    }
     drop((spool1, spool2));
     std::fs::remove_dir(root)?;
     Ok(())
