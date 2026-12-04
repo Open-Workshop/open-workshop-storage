@@ -1,0 +1,381 @@
+//! BlurHash generation for whole files in S3, retaining local and Redis caches.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::{
+    extract::Extension,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures_util::{stream, StreamExt};
+use object_store::{path::Path, ObjectStoreExt};
+use opentelemetry::{
+    global,
+    trace::{FutureExt, TraceContextExt, Tracer},
+    Context, KeyValue,
+};
+use sha2::{Digest, Sha256};
+
+use crate::distributor::{
+    blurhash_cache::build_blurhash_cache_key,
+    blurhash_service::{lookup_cache, store_cache, BlurhashOutcome},
+    dedup::{catalog::WholeObject, reader::Reader, whole},
+    handlers::files::{
+        normalize_blurhash_target, BlurhashBatchRequest, BlurhashBatchResponse, BlurhashItemRead,
+    },
+};
+use crate::shared::{access_client, runtime::AppState};
+
+const MAX_IMAGES: usize = 1024;
+const PARALLEL_METADATA: usize = 8;
+const MAX_DECODED_PIXELS: u64 = 8_388_608;
+
+async fn compute(
+    state: Arc<AppState>,
+    reader: Arc<Reader>,
+    object: WholeObject,
+) -> BlurhashOutcome {
+    let digest: String = object.sha256.iter().map(|b| format!("{b:02x}")).collect();
+    let cache_key =
+        build_blurhash_cache_key(&format!("s3-sha256:{digest}"), 0, object.size, 4, 3, 64);
+    let mut outcome = lookup_cache(&state, &cache_key).await;
+    if outcome.value.is_some() {
+        return outcome;
+    }
+    if object.size == 0 || object.size > reader.max_blurhash_bytes {
+        return outcome;
+    }
+    let queued = Instant::now();
+    let Ok(permit) = state.blurhash_compute_limit.clone().acquire_owned().await else {
+        return outcome;
+    };
+    outcome.compute_queue_us = queued.elapsed().as_micros() as u64;
+    let compute_started = Instant::now();
+    let started = Instant::now();
+    let bytes = reader
+        .store
+        .get_range(&Path::from(object.key), 0..object.size)
+        .await;
+    outcome.read_us = started.elapsed().as_micros() as u64;
+    let Ok(bytes) = bytes else {
+        return outcome;
+    };
+    if bytes.len() as u64 != object.size {
+        return outcome;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let encode_started = Instant::now();
+        let result = if Sha256::digest(&bytes).as_slice() == object.sha256 {
+            crate::shared::images::image_bytes_to_blurhash_bounded(
+                &bytes,
+                4,
+                3,
+                64,
+                MAX_DECODED_PIXELS,
+            )
+            .ok()
+        } else {
+            None
+        };
+        (result, encode_started.elapsed().as_micros() as u64)
+    })
+    .await;
+    outcome.compute_us = compute_started.elapsed().as_micros() as u64;
+    let Ok((Some(value), encode_us)) = result else {
+        return outcome;
+    };
+    outcome.encode_us = encode_us;
+    store_cache(&state, &cache_key, &value).await;
+    outcome.source = "computed";
+    outcome.value = Some(value);
+    outcome
+}
+
+/// Returns placeholders in input order. Hidden/missing/invalid images never
+/// disclose a hash; Access or catalog outages fail the request explicitly.
+pub async fn blurhashes(
+    Extension(state): Extension<Arc<AppState>>,
+    Extension(reader): Extension<Arc<Reader>>,
+    headers: HeaderMap,
+    Json(payload): Json<BlurhashBatchRequest>,
+) -> Response {
+    if payload.paths.len() > MAX_IMAGES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Too many images").into_response();
+    }
+    let root = Context::current();
+    let tracer = global::tracer("open-workshop-storage.blurhash");
+    let span = tracer.start_with_context("Blurhash: S3 cache and generate", &root);
+    let context = root.with_span(span);
+    let requested = payload.paths.len();
+    let prepare_started = Instant::now();
+    let parsed: Vec<_> = payload
+        .paths
+        .iter()
+        .map(|raw| {
+            normalize_blurhash_target(raw).and_then(|(kind, path)| whole::classify(&kind, &path))
+        })
+        .collect();
+    let owners: HashSet<_> = parsed
+        .iter()
+        .filter_map(|v| v.as_ref().and_then(|(_, owner)| *owner))
+        .collect();
+    let owners: Vec<_> = owners.into_iter().collect();
+    let rights = match access_client::resolve_resource_visibility_batch(
+        &headers,
+        &owners,
+        &state.config.access_service_url,
+        state.config.access_service_timeout_seconds,
+    )
+    .with_context(context.clone())
+    .await
+    {
+        Ok(rights) => rights,
+        Err(_) => {
+            context.span().end();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Access service unavailable",
+            )
+                .into_response();
+        }
+    };
+    let authorized: Vec<_> = parsed
+        .into_iter()
+        .map(|entry| {
+            entry.and_then(|(key, owner)| {
+                if owner.is_none_or(|value| rights.get(&value) == Some(&true)) {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    let keys: Vec<String> = authorized
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let objects = match reader
+        .catalog
+        .whole_many(&keys)
+        .with_context(context.clone())
+        .await
+    {
+        Ok(objects) => objects,
+        Err(err) => {
+            tracing::error!(error = %err, "blurhash catalog read failed");
+            context.span().end();
+            return (StatusCode::SERVICE_UNAVAILABLE, "Image catalog unavailable").into_response();
+        }
+    };
+    let prepare_us = prepare_started
+        .elapsed()
+        .as_micros()
+        .min(u128::from(u64::MAX)) as u64;
+    let mut unique: HashMap<[u8; 32], WholeObject> = HashMap::new();
+    for object in objects.values() {
+        if unique
+            .get(&object.sha256)
+            .is_some_and(|existing| existing.size != object.size)
+        {
+            tracing::error!("whole-file catalog has inconsistent sizes for one digest");
+            context.span().end();
+            return (StatusCode::SERVICE_UNAVAILABLE, "Image catalog unavailable").into_response();
+        }
+        unique
+            .entry(object.sha256)
+            .or_insert_with(|| object.clone());
+    }
+    let computed = stream::iter(unique.into_values())
+        .map(|object| {
+            let state = state.clone();
+            let reader = reader.clone();
+            async move {
+                let digest = object.sha256;
+                (digest, compute(state, reader, object).await)
+            }
+        })
+        .buffer_unordered(PARALLEL_METADATA)
+        .collect::<Vec<_>>()
+        .with_context(context.clone())
+        .await;
+    let local = computed
+        .iter()
+        .filter(|(_, out)| out.source == "local")
+        .count();
+    let redis = computed
+        .iter()
+        .filter(|(_, out)| out.source == "redis")
+        .count();
+    let generated = computed
+        .iter()
+        .filter(|(_, out)| out.source == "computed")
+        .count();
+    let failed = computed
+        .iter()
+        .filter(|(_, out)| out.source == "failed")
+        .count();
+    for (name, value) in [
+        ("ow.blurhash.requested", requested),
+        ("ow.blurhash.unique", computed.len()),
+        ("ow.blurhash.local_hits", local),
+        ("ow.blurhash.redis_hits", redis),
+        ("ow.blurhash.generated", generated),
+        ("ow.blurhash.failed", failed),
+        (
+            "ow.blurhash.invalid",
+            authorized
+                .iter()
+                .filter(|k| k.as_ref().is_none_or(|key| !objects.contains_key(key)))
+                .count(),
+        ),
+    ] {
+        context
+            .span()
+            .set_attribute(KeyValue::new(name, value as i64));
+    }
+    let span = context.span();
+    span.set_attribute(KeyValue::new(
+        "ow.blurhash.cache_policy",
+        if state.config.blurhash_cache_size == 0 || state.config.blurhash_cache_max_bytes == 0 {
+            "disabled"
+        } else {
+            "moka_tinylfu"
+        },
+    ));
+    let popularity = state.take_blurhash_popularity_stats();
+    for (name, value) in [
+        ("ow.blurhash.prepare_us", prepare_us),
+        (
+            "ow.blurhash.local_lookup_us_sum",
+            computed
+                .iter()
+                .map(|(_, v)| v.local_us)
+                .fold(0, u64::saturating_add),
+        ),
+        (
+            "ow.blurhash.redis_lookup_us_sum",
+            computed
+                .iter()
+                .map(|(_, v)| v.redis_us)
+                .fold(0, u64::saturating_add),
+        ),
+        (
+            "ow.blurhash.read_us_sum",
+            computed
+                .iter()
+                .map(|(_, v)| v.read_us)
+                .fold(0, u64::saturating_add),
+        ),
+        (
+            "ow.blurhash.encode_us_sum",
+            computed
+                .iter()
+                .map(|(_, v)| v.encode_us)
+                .fold(0, u64::saturating_add),
+        ),
+        (
+            "ow.blurhash.redis_misses",
+            computed
+                .iter()
+                .filter(|(_, out)| out.redis_status == "miss")
+                .count() as u64,
+        ),
+        (
+            "ow.blurhash.redis_errors",
+            computed
+                .iter()
+                .filter(|(_, out)| out.redis_status == "error")
+                .count() as u64,
+        ),
+        (
+            "ow.blurhash.redis_disabled",
+            computed
+                .iter()
+                .filter(|(_, out)| out.redis_status == "disabled")
+                .count() as u64,
+        ),
+        (
+            "ow.blurhash.local_entries_estimate",
+            state.local_blurhash_cache_entries(),
+        ),
+        (
+            "ow.blurhash.local_capacity",
+            state.config.blurhash_cache_size as u64,
+        ),
+        (
+            "ow.blurhash.local_weight_bytes_estimate",
+            state.local_blurhash_cache_weight_bytes(),
+        ),
+        (
+            "ow.blurhash.local_budget_bytes",
+            state.config.blurhash_cache_max_bytes as u64,
+        ),
+        ("ow.blurhash.popularity_queued", popularity[0]),
+        ("ow.blurhash.popularity_dropped", popularity[1]),
+        ("ow.blurhash.popularity_forwarded", popularity[2]),
+        ("ow.blurhash.popularity_restored", popularity[3]),
+        ("ow.blurhash.popularity_renewed", popularity[4]),
+        ("ow.blurhash.popularity_failed", popularity[5]),
+        (
+            "ow.blurhash.read_us_max",
+            computed.iter().map(|(_, v)| v.read_us).max().unwrap_or(0),
+        ),
+        (
+            "ow.blurhash.encode_us_max",
+            computed.iter().map(|(_, v)| v.encode_us).max().unwrap_or(0),
+        ),
+        (
+            "ow.blurhash.compute_us_max",
+            computed
+                .iter()
+                .map(|(_, v)| v.compute_us)
+                .max()
+                .unwrap_or(0),
+        ),
+        (
+            "ow.blurhash.compute_queue_us_max",
+            computed
+                .iter()
+                .map(|(_, v)| v.compute_queue_us)
+                .max()
+                .unwrap_or(0),
+        ),
+    ] {
+        span.set_attribute(KeyValue::new(name, value.min(i64::MAX as u64) as i64));
+    }
+    let results: HashMap<_, _> = computed
+        .into_iter()
+        .map(|(digest, outcome)| (digest, outcome.value))
+        .collect();
+    let items = payload
+        .paths
+        .into_iter()
+        .zip(authorized)
+        .map(|(path, key)| {
+            let value = key
+                .and_then(|key| objects.get(&key))
+                .and_then(|object| results.get(&object.sha256))
+                .and_then(|v| v.clone());
+            let (blurhash, width, height) = value
+                .map_or((None, None, None), |(hash, width, height)| {
+                    (Some(hash), Some(width), Some(height))
+                });
+            BlurhashItemRead {
+                path,
+                blurhash,
+                width,
+                height,
+            }
+        })
+        .collect();
+    context.span().end();
+    Json(BlurhashBatchResponse { items }).into_response()
+}

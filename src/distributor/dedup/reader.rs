@@ -9,14 +9,16 @@ use object_store::{
 };
 use tokio::sync::Semaphore;
 
-use crate::distributor::dedup::catalog::Catalog;
+use crate::distributor::dedup::{catalog::Catalog, signed::SignedUrls};
 
 pub struct Reader {
     pub catalog: Catalog,
     pub store: Arc<dyn ObjectStore>,
+    pub signed: Option<SignedUrls>,
     pub requests: Arc<Semaphore>,
     pub max_range_bytes: u64,
     pub plan_budget_bytes: usize,
+    pub max_blurhash_bytes: u64,
 }
 
 impl Reader {
@@ -81,6 +83,22 @@ impl Reader {
             &region,
         )
         .await?;
+        let credentials =
+            s3::creds::Credentials::new(Some(&access), Some(&secret), None, None, None)?;
+        let signer_bucket = s3::Bucket::new(
+            &bucket,
+            s3::Region::Custom {
+                endpoint: endpoint.clone(),
+                region: region.clone(),
+            },
+            credentials,
+        )?
+        .with_path_style();
+        let signed = SignedUrls::new(
+            signer_bucket,
+            prefix.clone(),
+            limit("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 60, 300)? as u32,
+        )?;
         let store = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(bucket)
@@ -107,12 +125,19 @@ impl Reader {
             16 * 1024 * 1024,
             128 * 1024 * 1024,
         )?;
+        let max_blurhash_bytes = limit(
+            "OW_DISTRIBUTOR_BLURHASH_MAX_BYTES",
+            8 * 1024 * 1024,
+            32 * 1024 * 1024,
+        )? as u64;
         Ok(Some(Arc::new(Self {
             catalog,
             store,
+            signed: Some(signed),
             requests: Arc::new(Semaphore::new(concurrency)),
             max_range_bytes,
             plan_budget_bytes,
+            max_blurhash_bytes,
         })))
     }
 }

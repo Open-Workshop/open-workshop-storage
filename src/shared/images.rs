@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::path::Path;
 
 use blurhash::encode;
@@ -36,6 +37,46 @@ pub fn image_bytes_to_blurhash(
     max_dimension: u32,
 ) -> Result<(String, u32, u32), ImageError> {
     let img = image::load_from_memory(data)?;
+    blurhash_from_image(img, components_x, components_y, max_dimension)
+}
+
+/// Check dimensions before allocating the decoded bitmap. Decoder limits are
+/// also supplied as a best-effort bound on its intermediate allocations.
+pub fn image_bytes_to_blurhash_bounded(
+    data: &[u8],
+    components_x: u32,
+    components_y: u32,
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<(String, u32, u32), ImageError> {
+    let (width, height) = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    if width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || u64::from(width) * u64::from(height) > max_pixels
+    {
+        return Err(ImageError::Limits(image::error::LimitError::from_kind(
+            image::error::LimitErrorKind::DimensionError,
+        )));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    blurhash_from_image(reader.decode()?, components_x, components_y, max_dimension)
+}
+
+fn blurhash_from_image(
+    img: DynamicImage,
+    components_x: u32,
+    components_y: u32,
+    max_dimension: u32,
+) -> Result<(String, u32, u32), ImageError> {
     let (width, height) = img.dimensions();
     let mut rgba = img.to_rgba8();
     if width.max(height) > max_dimension {

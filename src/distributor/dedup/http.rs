@@ -17,7 +17,7 @@ use crate::distributor::{
         reader::Reader,
         stream,
     },
-    handlers::files::{self, DownloadPath, DownloadQuery},
+    handlers::files::{DownloadPath, DownloadQuery},
 };
 use crate::shared::{access_client, runtime::AppState};
 
@@ -135,12 +135,8 @@ pub async fn download(
     Path(path): Path<DownloadPath>,
     Query(query): Query<DownloadQuery>,
 ) -> Response {
-    // The existing resource/avatar implementation remains active until the
-    // separately indexed whole-object reader and BlurHash are integrated.
     if path.storage_type != "archive" {
-        return files::download(Extension(state), method, headers, Path(path), Query(query))
-            .await
-            .into_response();
+        return super::whole::download(state, reader, method, headers, path, query).await;
     }
     if path.path.is_empty()
         || path.path.len() > 500

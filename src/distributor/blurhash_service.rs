@@ -53,39 +53,9 @@ pub async fn get_or_compute_with_stats(
         max_dimension,
     );
 
-    let mut outcome = BlurhashOutcome {
-        source: "failed",
-        redis_status: "not_checked",
-        ..Default::default()
-    };
-    let started = Instant::now();
-    let local = state.read_local_blurhash_cache(&cache_key).await;
-    outcome.local_us = started.elapsed().as_micros() as u64;
-    if let Some(cached) = local {
-        outcome.source = "local";
-        outcome.value = Some(cached);
+    let mut outcome = lookup_cache(&state, &cache_key).await;
+    if outcome.value.is_some() {
         return outcome;
-    }
-
-    let started = Instant::now();
-    let redis = state.read_blurhash_cache_checked(&cache_key).await;
-    outcome.redis_us = started.elapsed().as_micros() as u64;
-    match redis {
-        BlurhashCacheLookup::Hit(cached) => {
-            if let Some(result) = cached.as_object().and_then(decode_blurhash_cache_value) {
-                state
-                    .write_local_blurhash_cache(&cache_key, result.clone())
-                    .await;
-                outcome.redis_status = "hit";
-                outcome.source = "redis";
-                outcome.value = Some(result);
-                return outcome;
-            }
-            outcome.redis_status = "error";
-        }
-        BlurhashCacheLookup::Miss => outcome.redis_status = "miss",
-        BlurhashCacheLookup::Error => outcome.redis_status = "error",
-        BlurhashCacheLookup::Disabled => outcome.redis_status = "disabled",
     }
 
     let path = real_path.clone();
@@ -125,17 +95,59 @@ pub async fn get_or_compute_with_stats(
         return outcome;
     };
 
-    let (blurhash, width, height) = result.clone();
-    let _ = state
-        .write_local_blurhash_cache(&cache_key, (blurhash.clone(), width, height))
-        .await;
-    let _ = state
-        .write_blurhash_cache(
-            &cache_key,
-            Value::Object(encode_blurhash_cache_value(&blurhash, width, height)),
-        )
-        .await;
+    store_cache(&state, &cache_key, &result).await;
     outcome.source = "computed";
     outcome.value = Some(result);
     outcome
+}
+
+/// Shared by local and S3-backed images; preserves the two-level cache policy.
+pub(crate) async fn lookup_cache(state: &AppState, cache_key: &str) -> BlurhashOutcome {
+    let mut outcome = BlurhashOutcome {
+        source: "failed",
+        redis_status: "not_checked",
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let local = state.read_local_blurhash_cache(cache_key).await;
+    outcome.local_us = started.elapsed().as_micros() as u64;
+    if let Some(cached) = local {
+        outcome.source = "local";
+        outcome.value = Some(cached);
+        return outcome;
+    }
+    let started = Instant::now();
+    let redis = state.read_blurhash_cache_checked(cache_key).await;
+    outcome.redis_us = started.elapsed().as_micros() as u64;
+    match redis {
+        BlurhashCacheLookup::Hit(cached) => {
+            if let Some(result) = cached.as_object().and_then(decode_blurhash_cache_value) {
+                state
+                    .write_local_blurhash_cache(cache_key, result.clone())
+                    .await;
+                outcome.redis_status = "hit";
+                outcome.source = "redis";
+                outcome.value = Some(result);
+                return outcome;
+            }
+            outcome.redis_status = "error";
+        }
+        BlurhashCacheLookup::Miss => outcome.redis_status = "miss",
+        BlurhashCacheLookup::Error => outcome.redis_status = "error",
+        BlurhashCacheLookup::Disabled => outcome.redis_status = "disabled",
+    }
+    outcome
+}
+
+pub(crate) async fn store_cache(state: &AppState, cache_key: &str, result: &(String, u32, u32)) {
+    let (blurhash, width, height) = result;
+    state
+        .write_local_blurhash_cache(cache_key, result.clone())
+        .await;
+    state
+        .write_blurhash_cache(
+            cache_key,
+            Value::Object(encode_blurhash_cache_value(blurhash, *width, *height)),
+        )
+        .await;
 }

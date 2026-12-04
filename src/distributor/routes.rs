@@ -10,9 +10,7 @@ use crate::shared::web::{base_router, cors_middleware};
 use crate::shared::{openapi_docs, telemetry};
 
 fn common() -> Router {
-    base_router()
-        .merge(openapi_docs::distributor_docs_router())
-        .route("/blurhashes", post(distributor_files::blurhashes))
+    base_router().merge(openapi_docs::distributor_docs_router())
 }
 
 fn middleware(router: Router) -> Router {
@@ -24,6 +22,7 @@ fn middleware(router: Router) -> Router {
 pub fn build_distributor_router(state: Arc<AppState>) -> Router {
     middleware(
         common()
+            .route("/blurhashes", post(distributor_files::blurhashes))
             .route(
                 "/download/{storage_type}/{*path}",
                 get(distributor_files::download).head(distributor_files::download),
@@ -40,6 +39,10 @@ pub fn build_dedup_distributor_router(
     use crate::distributor::dedup::http;
     middleware(
         common()
+            .route(
+                "/blurhashes",
+                post(crate::distributor::dedup::blurhash::blurhashes),
+            )
             .route(
                 "/download/{storage_type}/{*path}",
                 get(http::download).head(http::download),

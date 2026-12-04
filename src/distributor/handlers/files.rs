@@ -55,7 +55,7 @@ fn error_response(status: StatusCode, content: impl Into<String>) -> Response {
     (status, content.into()).into_response()
 }
 
-fn normalize_blurhash_target(raw_path: &str) -> Option<(String, String)> {
+pub(crate) fn normalize_blurhash_target(raw_path: &str) -> Option<(String, String)> {
     let mut value = raw_path.trim().to_string();
     if value.is_empty() {
         return None;

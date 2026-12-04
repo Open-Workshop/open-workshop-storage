@@ -27,3 +27,14 @@ fn decodes_upstream_color_index_regression() {
     let bytes = include_bytes!("../../fixtures/webp-color-index.webp");
     assert!(image_bytes_to_blurhash(bytes, 4, 3, 64).is_ok());
 }
+
+#[test]
+fn blurhash_rejects_images_above_pixel_limit_before_decoding() {
+    let pixels = [255u8; 16];
+    let mut bytes = Vec::new();
+    WebPEncoder::new_lossless(&mut bytes)
+        .encode(&pixels, 2, 2, ColorType::Rgba8.into())
+        .unwrap();
+    assert!(image_bytes_to_blurhash_bounded(&bytes, 4, 3, 64, 4).is_ok());
+    assert!(image_bytes_to_blurhash_bounded(&bytes, 4, 3, 64, 3).is_err());
+}

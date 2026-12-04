@@ -13,7 +13,7 @@ use open_workshop_storage::distributor::{
     dedup::reader::Reader, routes::build_dedup_distributor_router,
 };
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -166,23 +166,83 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         1024 * 1024,
     )?;
     let allowed = Arc::new(AtomicBool::new(false));
+    let visible = Arc::new(AtomicBool::new(false));
     let access_flag = allowed.clone();
-    let access = common::spawn_server(Router::new().route("/mod/{id}", post(move || {
-        let allowed = access_flag.load(Ordering::SeqCst);
-        async move { Json(serde_json::json!({"download":{"value":allowed,"reason":"denied","reason_code":"test"}})) }
-    }))).await;
+    let visibility_flag = visible.clone();
+    let batch_visibility = visible.clone();
+    let pack_visibility = visible.clone();
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let calls = batch_calls.clone();
+    let access = common::spawn_server(Router::new()
+        .route("/mod/{id}", post(move || {
+            let allowed = access_flag.load(Ordering::SeqCst);
+            let visible = visibility_flag.load(Ordering::SeqCst);
+            async move { Json(serde_json::json!({"download":{"value":allowed,"reason":"denied","reason_code":"test"},"info":{"value":visible,"reason":"hidden","reason_code":"test"}})) }
+        }))
+        .route("/mods", post(move |Json(body): Json<serde_json::Value>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let allowed = batch_visibility.load(Ordering::SeqCst);
+            async move {
+                let mut out = serde_json::Map::new();
+                for id in body["mods_ids"].as_array().expect("batch owner ids") {
+                    if id.as_u64() == Some(13) { continue; }
+                    out.insert(id.to_string(), serde_json::json!({"info":{"value":allowed}}));
+                }
+                Json(serde_json::Value::Object(out))
+            }
+        }))
+        .route("/modpacks", post(move |Json(body): Json<serde_json::Value>| {
+            let allowed = pack_visibility.load(Ordering::SeqCst);
+            async move {
+                let mut out = serde_json::Map::new();
+                for id in body["modpacks_ids"].as_array().expect("batch modpack ids") {
+                    out.insert(id.to_string(), serde_json::json!({"info":{"value":allowed}}));
+                }
+                Json(serde_json::Value::Object(out))
+            }
+        }))
+    ).await;
     let home = common::temp_dir("dedup-http");
     let mut config = common::test_config(home.path());
     config.access_service_url = access.base_url.clone();
+    let signed = if use_s3 {
+        let credentials = s3::creds::Credentials::new(
+            Some(&std::env::var("GARAGE_DEFAULT_ACCESS_KEY")?),
+            Some(&std::env::var("GARAGE_DEFAULT_SECRET_KEY")?),
+            None,
+            None,
+            None,
+        )?;
+        let bucket = s3::Bucket::new(
+            &std::env::var("GARAGE_DEFAULT_BUCKET")?,
+            s3::Region::Custom {
+                endpoint: "http://127.0.0.1:3900".into(),
+                region: region.clone(),
+            },
+            credentials,
+        )?
+        .with_path_style();
+        Some(
+            open_workshop_storage::distributor::dedup::signed::SignedUrls::new(
+                bucket,
+                "__ow_reader_test".into(),
+                60,
+            )?,
+        )
+    } else {
+        None
+    };
     let reader = Arc::new(Reader {
         catalog,
         store: store.clone(),
+        signed,
         requests: Arc::new(Semaphore::new(1)),
         max_range_bytes: 1024 * 1024,
         plan_budget_bytes: 1024 * 1024,
+        max_blurhash_bytes: 8 * 1024 * 1024,
     });
-    let app =
-        build_dedup_distributor_router(common::test_state_with_config(config), reader.clone());
+    let app_state = common::test_state_with_config(config);
+    let app = build_dedup_distributor_router(app_state.clone(), reader.clone());
     let uri = format!("/download/{}?filename=Example", key);
     let denied = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -268,10 +328,12 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     // Whole files use immutable S3 objects and become visible only after
     // verification and publication of their database version.
     let whole_key = format!("resource/mods/42/{}.webp", uuid::Uuid::new_v4());
-    let bytes = b"test whole object";
+    let image_path = home.path().join("resource.webp");
+    common::write_png(&image_path, 6, 4, [255, 64, 0]);
+    let bytes = std::fs::read(image_path)?;
     let digest: [u8; 32] = {
         use sha2::Digest;
-        sha2::Sha256::digest(bytes).into()
+        sha2::Sha256::digest(&bytes).into()
     };
     let put_id = queue
         .enqueue_file(
@@ -304,7 +366,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     store
         .put(
             &ObjectPath::from(format!("objects/{version}")),
-            bytes::Bytes::from_static(bytes).into(),
+            bytes::Bytes::copy_from_slice(&bytes).into(),
         )
         .await?;
     mark_verified(&mut worker, &put_job, version).await?;
@@ -318,6 +380,137 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     assert_eq!(object.sha256, digest);
     assert_eq!(object.size, bytes.len() as u64);
     assert_eq!(object.content_type.as_deref(), Some("image/webp"));
+    let whole_uri = format!("/download/{}", whole_key);
+    let hidden = common::call(&app, Method::GET, &whole_uri, Body::empty()).await;
+    assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
+    assert!(!hidden.headers().contains_key("location"));
+    // Visibility and download are different rights: an image can be visible
+    // even if downloading the associated archive is forbidden.
+    allowed.store(false, Ordering::SeqCst);
+    let batch = serde_json::json!({"paths":[whole_uri, whole_uri, "/download/resource/mods/42/missing.webp"]}).to_string();
+    let hidden_hash = common::call_with_headers(
+        &app,
+        Method::POST,
+        "/blurhashes",
+        &[("content-type", "application/json")],
+        Body::from(batch.clone()),
+    )
+    .await;
+    let hidden_json: serde_json::Value =
+        serde_json::from_slice(&common::response_bytes(hidden_hash).await)?;
+    assert!(hidden_json["items"][0]["blurhash"].is_null());
+    visible.store(true, Ordering::SeqCst);
+    use open_workshop_storage::shared::access_client::{
+        resolve_resource_visibility_batch, ResourceOwner,
+    };
+    let rights = resolve_resource_visibility_batch(
+        &axum::http::HeaderMap::new(),
+        &[
+            (ResourceOwner::Mod, 42),
+            (ResourceOwner::Mod, 13),
+            (ResourceOwner::Modpack, 9),
+        ],
+        &access.base_url,
+        5,
+    )
+    .await?;
+    assert_eq!(rights.get(&(ResourceOwner::Mod, 42)), Some(&true));
+    assert_eq!(
+        rights.get(&(ResourceOwner::Mod, 13)),
+        Some(&false),
+        "missing Access result must fail closed"
+    );
+    assert_eq!(rights.get(&(ResourceOwner::Modpack, 9)), Some(&true));
+    let response = common::call_with_headers(
+        &app,
+        Method::POST,
+        "/blurhashes",
+        &[("content-type", "application/json")],
+        Body::from(batch.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_slice(&common::response_bytes(response).await)?;
+    let hash = result["items"][0]["blurhash"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing S3 blurhash"))?
+        .to_owned();
+    assert_eq!(result["items"][1]["blurhash"], hash);
+    assert_eq!(result["items"][0]["width"], 6);
+    assert_eq!(result["items"][0]["height"], 4);
+    assert!(result["items"][2]["blurhash"].is_null());
+    // Remove only this test's object to prove a local hit does not fetch S3.
+    let physical = ObjectPath::from(format!("objects/{version}"));
+    store.delete(&physical).await?;
+    let cached = common::call_with_headers(
+        &app,
+        Method::POST,
+        "/blurhashes",
+        &[("content-type", "application/json")],
+        Body::from(batch),
+    )
+    .await;
+    let cached_json: serde_json::Value =
+        serde_json::from_slice(&common::response_bytes(cached).await)?;
+    assert_eq!(cached_json["items"][0]["blurhash"], hash);
+    store
+        .put(&physical, bytes::Bytes::copy_from_slice(&bytes).into())
+        .await?;
+    let owners: Vec<String> = (1..=25)
+        .map(|id| format!("/download/resource/mods/{id}/missing.webp"))
+        .collect();
+    let before = batch_calls.load(Ordering::SeqCst);
+    let response = common::call_with_headers(
+        &app,
+        Method::POST,
+        "/blurhashes",
+        &[("content-type", "application/json")],
+        Body::from(serde_json::json!({"paths": owners}).to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        batch_calls.load(Ordering::SeqCst) - before,
+        1,
+        "25 owners require one batch request"
+    );
+    let whole_head = common::call(&app, Method::HEAD, &whole_uri, Body::empty()).await;
+    assert_eq!(whole_head.status(), StatusCode::OK);
+    assert_eq!(whole_head.headers()["content-type"], "image/webp");
+    assert_eq!(
+        whole_head.headers()["content-length"]
+            .to_str()?
+            .parse::<u64>()?,
+        bytes.len() as u64
+    );
+    let redirect = common::call(&app, Method::GET, &whole_uri, Body::empty()).await;
+    if use_s3 {
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirect.headers()["cache-control"], "private, no-store");
+        let target = redirect.headers()["location"]
+            .to_str()?
+            .parse::<axum::http::Uri>()?;
+        let request = axum::http::Request::get(target)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))?;
+        let response = open_workshop_storage::shared::http_client::build_hyper_client()
+            .request(request)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            response.into_body().collect().await?.to_bytes().as_ref(),
+            bytes.as_slice()
+        );
+    } else {
+        assert_eq!(redirect.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
     let delete_id = queue
         .enqueue_file(
             "delete_file",
@@ -339,7 +532,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             .get_range(&ObjectPath::from(object.key), 0..object.size)
             .await?
             .as_ref(),
-        bytes
+        bytes.as_slice()
     );
     worker.shutdown().await?;
     drop(spool);

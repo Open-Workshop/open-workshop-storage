@@ -78,39 +78,64 @@ impl Catalog {
         Ok(Self { pool })
     }
 
-    /// Look up the current published whole-file version. Pending, unverified
-    /// and retired objects are intentionally invisible to new requests.
+    /// Look up only published, verified immutable whole-file versions.
     pub async fn whole(&self, object_key: &str) -> anyhow::Result<Option<WholeObject>> {
-        if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
-            anyhow::bail!("invalid whole-file key");
-        }
-        let row = sqlx::query("SELECT v.s3_key,v.size_bytes,v.sha256,v.content_type FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE f.object_key=? AND v.state='live' AND v.verified_at IS NOT NULL")
-            .bind(object_key.as_bytes()).fetch_optional(&self.pool).await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let key = String::from_utf8(row.try_get("s3_key")?)?;
-        if !key.starts_with("objects/") || Path::parse(&key).is_err() {
-            anyhow::bail!("invalid whole-file location in catalog");
-        }
-        let raw_digest: Vec<u8> = row.try_get("sha256")?;
-        let sha256 = raw_digest
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid whole-file digest"))?;
-        let raw_type: Option<Vec<u8>> = row.try_get("content_type")?;
-        let content_type = raw_type.map(String::from_utf8).transpose()?;
-        if content_type
-            .as_ref()
-            .is_some_and(|v| v.is_empty() || axum::http::HeaderValue::from_str(v).is_err())
+        Ok(self
+            .whole_many(&[object_key.to_owned()])
+            .await?
+            .remove(object_key))
+    }
+
+    /// Batch lookups to avoid one database round trip per image on a page.
+    pub async fn whole_many(
+        &self,
+        keys: &[String],
+    ) -> anyhow::Result<HashMap<String, WholeObject>> {
+        if keys.len() > 1024
+            || keys
+                .iter()
+                .any(|k| k.is_empty() || k.len() > 512 || k.contains('\0'))
         {
-            anyhow::bail!("invalid whole-file content type");
+            anyhow::bail!("invalid whole-file keys");
         }
-        Ok(Some(WholeObject {
-            key,
-            size: row.try_get("size_bytes")?,
-            sha256,
-            content_type,
-        }))
+        let mut objects = HashMap::new();
+        for batch in keys.chunks(LOOKUP_BATCH) {
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new("SELECT f.object_key,v.s3_key,v.size_bytes,v.sha256,v.content_type FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE v.state='live' AND v.verified_at IS NOT NULL AND f.object_key IN (");
+            let mut separated = query.separated(",");
+            for key in batch {
+                separated.push_bind(key.as_bytes().to_vec());
+            }
+            separated.push_unseparated(")");
+            for row in query.build().fetch_all(&self.pool).await? {
+                let logical = String::from_utf8(row.try_get("object_key")?)?;
+                let key = String::from_utf8(row.try_get("s3_key")?)?;
+                if !key.starts_with("objects/") || Path::parse(&key).is_err() {
+                    anyhow::bail!("invalid whole-file location in catalog");
+                }
+                let raw_digest: Vec<u8> = row.try_get("sha256")?;
+                let sha256 = raw_digest
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid whole-file digest"))?;
+                let raw_type: Option<Vec<u8>> = row.try_get("content_type")?;
+                let content_type = raw_type.map(String::from_utf8).transpose()?;
+                if content_type
+                    .as_ref()
+                    .is_some_and(|v| v.is_empty() || axum::http::HeaderValue::from_str(v).is_err())
+                {
+                    anyhow::bail!("invalid whole-file content type");
+                }
+                objects.insert(
+                    logical,
+                    WholeObject {
+                        key,
+                        size: row.try_get("size_bytes")?,
+                        sha256,
+                        content_type,
+                    },
+                );
+            }
+        }
+        Ok(objects)
     }
 
     /// Resolve one immutable snapshot. The current writer retains committed

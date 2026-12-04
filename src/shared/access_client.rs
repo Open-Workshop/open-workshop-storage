@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::http::header::{CONTENT_TYPE, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Request, Response, Uri};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper::StatusCode;
 use opentelemetry::propagation::Injector;
@@ -80,7 +81,7 @@ fn extract_error_message(response_text: &str) -> String {
 
 async fn read_response_text(response: Response<Incoming>) -> Result<String, AccessServiceError> {
     let status = response.status();
-    let body = response.into_body();
+    let body = Limited::new(response.into_body(), 16 * 1024 * 1024);
     let bytes = body.collect().await.map_err(|err| AccessServiceError {
         message: if status == StatusCode::OK {
             "Access service unavailable".to_string()
@@ -93,27 +94,101 @@ async fn read_response_text(response: Response<Incoming>) -> Result<String, Acce
     Ok(String::from_utf8_lossy(&bytes.to_bytes()).to_string())
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ResourceOwner {
+    Mod,
+    Modpack,
+}
+
+#[derive(Clone, Copy)]
+enum AccessTarget {
+    ModDownload,
+    ModInfo,
+    ModpackInfo,
+}
+
+impl AccessTarget {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::ModDownload | Self::ModInfo => "mod",
+            Self::ModpackInfo => "modpack",
+        }
+    }
+    fn route(self) -> &'static str {
+        match self {
+            Self::ModDownload | Self::ModInfo => "/mod/{mod_id}",
+            Self::ModpackInfo => "/modpack/{modpack_id}",
+        }
+    }
+    fn right(self) -> &'static str {
+        match self {
+            Self::ModDownload => "download",
+            Self::ModInfo | Self::ModpackInfo => "info",
+        }
+    }
+}
+
 pub async fn resolve_mod_download_access(
     request_headers: &HeaderMap,
     mod_id: u64,
     access_service_url: &str,
     timeout_seconds: u64,
 ) -> Result<ModDownloadAccessResult, AccessServiceError> {
-    let tracer = global::tracer("open-workshop-storage.access");
-    let span = tracer
-        .span_builder("POST /mod/{mod_id}")
-        .with_kind(SpanKind::Client)
-        .with_attributes(vec![
-            KeyValue::new("http.request.method", "POST"),
-            KeyValue::new("http.route", "/mod/{mod_id}"),
-        ])
-        .start(&tracer);
-    let context = Context::current_with_span(span);
-    let result = resolve_mod_download_access_inner(
+    resolve_access(
         request_headers,
         mod_id,
         access_service_url,
         timeout_seconds,
+        AccessTarget::ModDownload,
+    )
+    .await
+}
+
+/// The `info` right controls visibility and is distinct from archive download.
+pub async fn resolve_resource_visibility(
+    request_headers: &HeaderMap,
+    owner_id: u64,
+    owner: ResourceOwner,
+    access_service_url: &str,
+    timeout_seconds: u64,
+) -> Result<ModDownloadAccessResult, AccessServiceError> {
+    let target = match owner {
+        ResourceOwner::Mod => AccessTarget::ModInfo,
+        ResourceOwner::Modpack => AccessTarget::ModpackInfo,
+    };
+    resolve_access(
+        request_headers,
+        owner_id,
+        access_service_url,
+        timeout_seconds,
+        target,
+    )
+    .await
+}
+
+async fn resolve_access(
+    request_headers: &HeaderMap,
+    owner_id: u64,
+    access_service_url: &str,
+    timeout_seconds: u64,
+    target: AccessTarget,
+) -> Result<ModDownloadAccessResult, AccessServiceError> {
+    let tracer = global::tracer("open-workshop-storage.access");
+    let span = tracer
+        .span_builder(format!("POST {}", target.route()))
+        .with_kind(SpanKind::Client)
+        .with_attributes(vec![
+            KeyValue::new("http.request.method", "POST"),
+            KeyValue::new("http.route", target.route()),
+        ])
+        .start(&tracer);
+    let context = Context::current_with_span(span);
+    let result = resolve_access_inner(
+        request_headers,
+        owner_id,
+        access_service_url,
+        timeout_seconds,
+        target,
     )
     .with_context(context.clone())
     .await;
@@ -143,13 +218,15 @@ impl Injector for TraceHeaders<'_> {
     }
 }
 
-async fn resolve_mod_download_access_inner(
+/// Perform one bounded Access request, preserving cookies and trace context.
+async fn post_access_json(
     request_headers: &HeaderMap,
-    mod_id: u64,
     access_service_url: &str,
     timeout_seconds: u64,
-) -> Result<ModDownloadAccessResult, AccessServiceError> {
-    let url = format!("{}/mod/{mod_id}", access_service_url.trim_end_matches('/'));
+    route: &str,
+    body: Bytes,
+) -> Result<serde_json::Value, AccessServiceError> {
+    let url = format!("{}{}", access_service_url.trim_end_matches('/'), route);
     let uri: Uri = url.parse::<Uri>().map_err(|err| AccessServiceError {
         message: err.to_string(),
         status_code: Some(503),
@@ -165,7 +242,7 @@ async fn resolve_mod_download_access_inner(
 
     let mut request_builder = Request::post(uri)
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(b"{}")))
+        .body(Full::new(body))
         .map_err(|err| AccessServiceError {
             message: err.to_string(),
             status_code: Some(503),
@@ -212,7 +289,11 @@ async fn resolve_mod_download_access_inner(
 
     if response.status() != StatusCode::OK {
         let status_code = response.status().as_u16();
-        let response_text = read_response_text(response).await.unwrap_or_default();
+        let response_text = tokio::time::timeout(timeout, read_response_text(response))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         return Err(AccessServiceError {
             message: extract_error_message(&response_text),
             status_code: Some(status_code),
@@ -220,8 +301,13 @@ async fn resolve_mod_download_access_inner(
         });
     }
 
-    let response_text = read_response_text(response)
+    let response_text = tokio::time::timeout(timeout, read_response_text(response))
         .await
+        .map_err(|_| AccessServiceError {
+            message: "Access service unavailable".to_string(),
+            status_code: Some(503),
+            response_text: None,
+        })?
         .map_err(|err| AccessServiceError {
             message: if err.message == "Access service unavailable" {
                 "Access service unavailable".to_string()
@@ -232,15 +318,132 @@ async fn resolve_mod_download_access_inner(
             response_text: None,
         })?;
 
-    let payload: serde_json::Value =
-        serde_json::from_str(&response_text).map_err(|_| AccessServiceError {
-            message: "Access service returned invalid JSON".to_string(),
-            status_code: Some(502),
+    serde_json::from_str(&response_text).map_err(|_| AccessServiceError {
+        message: "Access service returned invalid JSON".to_string(),
+        status_code: Some(502),
+        response_text: None,
+    })
+}
+
+/// Resolve all owners in at most one request per type; absent rights fail closed.
+pub async fn resolve_resource_visibility_batch(
+    headers: &HeaderMap,
+    owners: &[(ResourceOwner, u64)],
+    access_service_url: &str,
+    timeout_seconds: u64,
+) -> Result<HashMap<(ResourceOwner, u64), bool>, AccessServiceError> {
+    if owners.len() > 1024 {
+        return Err(AccessServiceError {
+            message: "Too many owners".into(),
+            status_code: Some(400),
+            response_text: None,
+        });
+    }
+    let mods: Vec<u64> = owners
+        .iter()
+        .filter_map(|(kind, id)| (*kind == ResourceOwner::Mod).then_some(*id))
+        .collect();
+    let packs: Vec<u64> = owners
+        .iter()
+        .filter_map(|(kind, id)| (*kind == ResourceOwner::Modpack).then_some(*id))
+        .collect();
+    let (mods, packs) = tokio::try_join!(
+        visibility_group(
+            headers,
+            access_service_url,
+            timeout_seconds,
+            ResourceOwner::Mod,
+            &mods
+        ),
+        visibility_group(
+            headers,
+            access_service_url,
+            timeout_seconds,
+            ResourceOwner::Modpack,
+            &packs
+        ),
+    )?;
+    Ok(mods.into_iter().chain(packs).collect())
+}
+
+async fn visibility_group(
+    headers: &HeaderMap,
+    url: &str,
+    timeout: u64,
+    owner: ResourceOwner,
+    ids: &[u64],
+) -> Result<HashMap<(ResourceOwner, u64), bool>, AccessServiceError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (route, field) = match owner {
+        ResourceOwner::Mod => ("/mods", "mods_ids"),
+        ResourceOwner::Modpack => ("/modpacks", "modpacks_ids"),
+    };
+    let body =
+        serde_json::to_vec(&serde_json::json!({field: ids})).map_err(|_| AccessServiceError {
+            message: "Invalid Access request".into(),
+            status_code: Some(500),
             response_text: None,
         })?;
+    let tracer = global::tracer("open-workshop-storage.access");
+    let span = tracer
+        .span_builder(format!("POST {route}"))
+        .with_kind(SpanKind::Client)
+        .with_attributes(vec![
+            KeyValue::new("http.request.method", "POST"),
+            KeyValue::new("http.route", route),
+        ])
+        .start(&tracer);
+    let context = Context::current_with_span(span);
+    let result = post_access_json(headers, url, timeout, route, Bytes::from(body))
+        .with_context(context.clone())
+        .await;
+    if result.is_err() {
+        context
+            .span()
+            .set_status(Status::error("access request failed"));
+    }
+    context.span().end();
+    let payload = result?;
+    let map = payload.as_object().ok_or_else(|| AccessServiceError {
+        message: "Access service returned unexpected response".into(),
+        status_code: Some(502),
+        response_text: None,
+    })?;
+    Ok(ids
+        .iter()
+        .map(|id| {
+            let allowed = map
+                .get(&id.to_string())
+                .and_then(|v| v.get("info"))
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            ((owner, *id), allowed)
+        })
+        .collect())
+}
+
+async fn resolve_access_inner(
+    request_headers: &HeaderMap,
+    mod_id: u64,
+    access_service_url: &str,
+    timeout_seconds: u64,
+    target: AccessTarget,
+) -> Result<ModDownloadAccessResult, AccessServiceError> {
+    let route = format!("/{}/{mod_id}", target.prefix());
+    let payload = post_access_json(
+        request_headers,
+        access_service_url,
+        timeout_seconds,
+        &route,
+        Bytes::from_static(b"{}"),
+    )
+    .await?;
 
     let download = payload
-        .get("download")
+        .get(target.right())
         .and_then(|value| value.as_object())
         .ok_or_else(|| AccessServiceError {
             message: "Access service returned unexpected response".to_string(),
@@ -259,7 +462,11 @@ async fn resolve_mod_download_access_inner(
         .map(|value| value.to_string())
         .unwrap_or_else(|| {
             if allowed {
-                "Мод доступен для скачивания.".to_string()
+                if matches!(target, AccessTarget::ModDownload) {
+                    "Мод доступен для скачивания.".to_string()
+                } else {
+                    "Доступно.".to_string()
+                }
             } else {
                 "Access denied".to_string()
             }
