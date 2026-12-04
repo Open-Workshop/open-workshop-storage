@@ -61,6 +61,19 @@ same explicit destination preconditions as archive promotion.
 
 ## Incoming files (experimental)
 
+`OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS=1` additionally enables the experimental
+`POST /transfer/upload` archive receiver on the same private Unix socket.
+Only that exact path may be exposed by a separately configured reverse proxy;
+all other socket routes must remain private. It requires a valid Manager-signed
+transfer JWT, a UUID job ID, archive/create-or-replace claims and Content-Length.
+The archive is staged under a private key, the bound job is queued and opted
+into terminal notifications. A retry of the same job recovers an interrupted
+seal or subscription, without accepting a different signed mod or mode. It
+returns 202 after queuing; it does not yet send a Manager callback, convert
+images, expose progress, or promote the result. It is not a drop-in replacement
+for the legacy upload endpoint. Do not enable it until those pieces and the
+proxy configuration are verified together.
+
 `OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area
 inside `OW_DEDUP_SOURCE_ROOT`. Archive and whole-file source roots must be the
 same when enabled. `PUT /incoming/{uuid}` on the private Unix socket requires a

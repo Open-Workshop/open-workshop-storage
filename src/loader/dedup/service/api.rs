@@ -557,7 +557,18 @@ async fn get_game_stats(State(api): State<Api>) -> impl IntoResponse {
     }
 }
 pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) -> Router {
-    Router::new()
+    let public = if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref() == Ok("1") {
+        incoming.as_ref().map(|incoming| {
+            super::public_upload::router(
+                queue.clone(),
+                incoming.clone(),
+                crate::shared::config::AppConfig::load(),
+            )
+        })
+    } else {
+        None
+    };
+    let router = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/jobs", post(enqueue))
         .route("/jobs/{id}", get(get_job))
@@ -582,7 +593,11 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
         .route("/jobs/files/move", post(enqueue_file_move))
         .route("/jobs/files/delete", post(enqueue_file_delete))
         .route("/stats/games", get(get_game_stats))
-        .with_state(Api { queue, incoming })
+        .with_state(Api { queue, incoming });
+    match public {
+        Some(public) => router.merge(public),
+        None => router,
+    }
 }
 
 #[cfg(test)]

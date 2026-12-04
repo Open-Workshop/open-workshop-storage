@@ -75,8 +75,10 @@ pub fn decode_transfer_jwt(
     }
 
     let signing_input = format!("{header}.{payload}");
-    let expected_signature = sign(secret, &signing_input)?;
-    if expected_signature != signature {
+    let signature = b64url_decode(signature)?;
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(signing_input.as_bytes());
+    if mac.verify_slice(&signature).is_err() {
         return None;
     }
 

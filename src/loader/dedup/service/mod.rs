@@ -40,6 +40,7 @@ use crate::{
 
 mod api;
 mod incoming;
+mod public_upload;
 mod settings;
 mod worker;
 

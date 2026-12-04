@@ -103,6 +103,19 @@ impl Settings {
         if settings.incoming_limit.is_some() && settings.source_root != settings.file_source_root {
             anyhow::bail!("incoming uploads require the same archive and file source root");
         }
+        match std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref() {
+            Ok("1")
+                if settings.incoming_limit.is_some()
+                    && crate::shared::config::AppConfig::load()
+                        .transfer_jwt_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty()) => {}
+            Ok("1") => anyhow::bail!(
+                "public archive uploads require incoming capacity and a transfer JWT secret"
+            ),
+            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            _ => anyhow::bail!("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS must be 0 or 1"),
+        }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");
         }
