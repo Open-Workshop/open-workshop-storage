@@ -74,6 +74,15 @@ images, expose progress, or promote the result. It is not a drop-in replacement
 for the legacy upload endpoint. Do not enable it until those pieces and the
 proxy configuration are verified together.
 
+When enabled, `POST /transfer/move` also accepts the existing Manager form and
+validates its management token. For archives it binds the destination and
+replacement mode to the signed upload's saved claims and queues one stable
+move ID. It returns 202 while that move is queued/running, 200 with the recorded
+result after commit, and 409 on conflict. Manager must retry 202 and ambiguous
+transport failures without marking the upload failed. `final_bytes` is the
+original ZIP size, not the generated tar.zst size. This route must only be
+reachable by the trusted Manager, separately from the public upload route.
+
 `OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area
 inside `OW_DEDUP_SOURCE_ROOT`. Archive and whole-file source roots must be the
 same when enabled. `PUT /incoming/{uuid}` on the private Unix socket requires a

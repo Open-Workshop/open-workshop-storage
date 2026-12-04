@@ -30,6 +30,126 @@ struct Claims {
     mode: String,
 }
 
+#[derive(Deserialize)]
+struct MoveForm {
+    job_id: String,
+    #[serde(rename = "type")]
+    storage_type: String,
+    #[serde(rename = "path")]
+    path: String,
+    token: Option<String>,
+}
+
+fn move_id(upload: uuid::Uuid) -> uuid::Uuid {
+    let mut hash = Sha256::new();
+    hash.update(b"open-workshop/dedup/archive-move/v1\0");
+    hash.update(upload.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Distinguish derived IDs from ordinary random UUIDs in the queue.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes)
+}
+
+async fn move_archive(
+    State(api): State<UploadApi>,
+    axum::Form(form): axum::Form<MoveForm>,
+) -> Response {
+    let Some(token) = form.token else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let config = api.config.clone();
+    let authorized = tokio::task::spawn_blocking(move || {
+        auth::check_token(&config, "storage_manage_token", &token)
+    })
+    .await;
+    if !matches!(authorized, Ok(true)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if form.storage_type != "archive" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(upload_id) = uuid::Uuid::parse_str(&form.job_id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if form.job_id != upload_id.simple().to_string() && form.job_id != upload_id.to_string() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let upload = match api.queue.get(&upload_id.to_string()).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let data = &upload.attributes["upload"];
+    let Some(mod_id) = data
+        .get("mod_id")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id != 0)
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let mode = data.get("mode").and_then(serde_json::Value::as_str);
+    if upload.operation != "ingest"
+        || upload.status != "complete"
+        || upload.object_key != format!("prepared/archive/{upload_id}")
+        || data.get("job_id").and_then(serde_json::Value::as_str) != Some(form.job_id.as_str())
+        || form.path != format!("mods/{mod_id}/main.zip")
+        || !matches!(mode, Some("create" | "replace"))
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match api.queue.result(&upload.id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::CONFLICT.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    let destination = format!("archive/{}", form.path);
+    let request_id = move_id(upload_id);
+    let move_job = match api
+        .queue
+        .enqueue_archive_move(
+            &upload.object_key,
+            &destination,
+            mode == Some("replace"),
+            request_id,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    };
+    let job = match api.queue.get(&move_job).await {
+        Ok(Some(job)) => job,
+        _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match job.status.as_str() {
+        "queued" | "running" => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"job_id":form.job_id,"status":"pending"})),
+        )
+            .into_response(),
+        "complete" => match api.queue.result(&move_job).await {
+            Ok(Some(result))
+                if result["operation"] == "move_archive" && result["object_key"] == destination =>
+            {
+                // This is the original ZIP size, not the generated tar.zst size.
+                match (result["source_bytes"].as_u64(), result["logical_bytes"].as_u64()) {
+                    (Some(size), Some(unpacked)) => (StatusCode::OK, Json(serde_json::json!({"job_id":form.job_id,"final_path":destination,"final_bytes":size,"unpacked_bytes":unpacked}))).into_response(),
+                    _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        "failed" => StatusCode::CONFLICT.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 fn claims(
     config: &AppConfig,
     headers: &HeaderMap,
@@ -207,6 +327,7 @@ async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Respons
 pub(super) fn router(queue: Queue, incoming: Arc<incoming::Incoming>, config: AppConfig) -> Router {
     Router::new()
         .route("/transfer/upload", post(upload))
+        .route("/transfer/move", post(move_archive))
         .with_state(UploadApi {
             queue,
             incoming,

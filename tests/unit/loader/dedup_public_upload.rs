@@ -39,6 +39,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     let mut config = AppConfig::load();
     config.transfer_jwt_secret = Some("test-only-secret".into());
     config.transfer_max_bytes = Some(10);
+    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let app = router(queue.clone(), incoming.clone(), config);
     let id = uuid::Uuid::new_v4();
     let job_id = id.simple().to_string();
@@ -93,6 +94,80 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(job.object_key, format!("prepared/archive/{id}"));
     assert_eq!(job.attributes["upload"]["mod_id"], 42);
     assert_eq!(job.attributes["upload"]["mode"], "create");
+    let do_move = |token: &str, path: &str| {
+        Request::post("/transfer/move")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "job_id={job_id}&type=archive&path={path}&token={token}"
+            )))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(do_move("wrong", "mods/42/main.zip"))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,JSON_OBJECT())")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(do_move("manage-secret", "mods/43/main.zip"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let movement = move_id(id).to_string();
+    let move_job = queue.get(&movement).await?.unwrap();
+    assert_eq!(move_job.object_key, "archive/mods/42/main.zip");
+    assert_eq!(move_job.attributes["replace"], false);
+    sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
+        .bind(&movement)
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(&movement)
+        .bind(serde_json::json!({"operation":"move_archive","object_key":"archive/mods/42/main.zip","source_bytes":3,"logical_bytes":9}).to_string()).execute(&db).await?;
+    let moved = app
+        .clone()
+        .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+        .await?;
+    assert_eq!(moved.status(), StatusCode::OK);
+    let moved: serde_json::Value =
+        serde_json::from_slice(&to_bytes(moved.into_body(), 4096).await?)?;
+    assert_eq!(moved["final_bytes"], 3);
+    assert_eq!(moved["unpacked_bytes"], 9);
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(&movement)
+        .execute(&db)
+        .await?;
     assert_eq!(
         app.clone()
             .oneshot(send(&valid, "", "different"))
