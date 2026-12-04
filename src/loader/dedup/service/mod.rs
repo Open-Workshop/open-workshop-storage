@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod api;
+mod callback;
 mod incoming;
 mod public_upload;
 mod settings;
@@ -167,11 +168,29 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         })
         .transpose()?
         .map(Arc::new);
+    let callbacks = if std::env::var("OW_DEDUP_MANAGER_CALLBACKS").as_deref() == Ok("1") {
+        Some(callback::Sender::new(
+            queue.clone(),
+            incoming
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("callbacks require incoming storage"))?,
+            crate::shared::config::AppConfig::load(),
+        )?)
+    } else {
+        None
+    };
     let router = api::router(queue, incoming);
     let worker = worker::worker_loop(worker, lookup_pool, settings, store, bucket);
+    let notify = async move {
+        match callbacks {
+            Some(sender) => sender.run().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         result = worker => result,
-        result = axum::serve(listener, router) => { result?; Ok(()) }
+        result = axum::serve(listener, router) => { result?; Ok(()) },
+        _ = notify => anyhow::bail!("manager notification loop stopped"),
     }
 }
 

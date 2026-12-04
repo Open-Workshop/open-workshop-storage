@@ -116,6 +116,12 @@ impl Settings {
             Ok("0") | Err(std::env::VarError::NotPresent) => {}
             _ => anyhow::bail!("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS must be 0 or 1"),
         }
+        match std::env::var("OW_DEDUP_MANAGER_CALLBACKS").as_deref() {
+            Ok("1") if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref() == Ok("1") => {}
+            Ok("1") => anyhow::bail!("manager callbacks require public archive uploads"),
+            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            _ => anyhow::bail!("OW_DEDUP_MANAGER_CALLBACKS must be 0 or 1"),
+        }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");
         }

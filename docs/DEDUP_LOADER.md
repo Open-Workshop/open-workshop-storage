@@ -69,10 +69,18 @@ transfer JWT, a UUID job ID, archive/create-or-replace claims and Content-Length
 The archive is staged under a private key, the bound job is queued and opted
 into terminal notifications. A retry of the same job recovers an interrupted
 seal or subscription, without accepting a different signed mod or mode. It
-returns 202 after queuing; it does not yet send a Manager callback, convert
-images, expose progress, or promote the result. It is not a drop-in replacement
+returns 202 after queuing; it does not by itself convert images, expose progress,
+or promote the result. It is not a drop-in replacement
 for the legacy upload endpoint. Do not enable it until those pieces and the
 proxy configuration are verified together.
+
+`OW_DEDUP_MANAGER_CALLBACKS=1` separately enables a retrying sender for
+successful subscribed archive uploads. It signs each notification for Manager,
+keeps it pending on timeout or non-2xx response, and only releases the source
+and acknowledges after Manager accepts the result. The callback address must
+use HTTPS or loopback HTTP. This sender does not yet report failed jobs; those
+remain available through the private notifications API. A future complete
+integration must handle failures and progress before enabling this in use.
 
 When enabled, `POST /transfer/move` also accepts the existing Manager form and
 validates its management token. For archives it binds the destination and
