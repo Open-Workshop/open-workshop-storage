@@ -28,8 +28,8 @@ use tokio::net::UnixListener;
 use crate::{
     loader::dedup::archive::{prepare_zip, ArchiveLimits},
     loader::dedup::commit::{
-        cleanup_abandoned_packs, commit_archive, commit_batch, commit_delete, BatchItem,
-        IngestMetrics,
+        cleanup_abandoned_packs, commit_archive, commit_archive_move, commit_batch, commit_delete,
+        BatchItem, IngestMetrics,
     },
     loader::dedup::experimental::{ArchiveManifest, ChunkParams},
     loader::dedup::queue::{Job, Queue, StoragePaused, Worker},

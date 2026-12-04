@@ -259,6 +259,68 @@ impl Queue {
         Ok(id)
     }
 
+    /// Promote a prepared, non-public archive through the single-writer queue.
+    /// A retry must retain the exact source, destination and replacement mode.
+    pub async fn enqueue_archive_move(
+        &self,
+        source: &str,
+        destination: &str,
+        replace: bool,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        let prepared = source
+            .strip_prefix("prepared/archive/")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some_and(|id| source == format!("prepared/archive/{id}"));
+        if !prepared
+            || !destination.starts_with("archive/")
+            || destination.len() > 512
+            || destination.contains('\\')
+            || destination.contains('\0')
+            || destination
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            anyhow::bail!("invalid prepared archive or destination");
+        }
+        let attrs = serde_json::json!({"replace": replace});
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let stored_source: Vec<u8> = row.try_get("source")?;
+            let stored_attrs: String = row.try_get("attributes")?;
+            let operation: Option<String> = row.try_get("operation")?;
+            if key != destination.as_bytes()
+                || stored_source != source.as_bytes()
+                || serde_json::from_str::<serde_json::Value>(&stored_attrs)? != attrs
+                || operation.as_deref() != Some("move_archive")
+            {
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(destination.as_bytes())
+            .bind(source.as_bytes())
+            .bind(attrs.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'move_archive')",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// An explicit operator retry preserves the stable job ID and attempt
     /// history; it cannot change or republish a completed job.
     pub async fn retry_failed(&self, id: &str) -> anyhow::Result<Option<Job>> {

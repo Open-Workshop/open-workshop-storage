@@ -455,7 +455,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     );
     let receipt: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
-    let key = format!("incoming-test/{id}.zip");
+    let key = format!("prepared/archive/{id}");
     let payload = serde_json::json!({"object_key":key,"source":receipt["source"],"request_id":id});
     let response = app
         .clone()
@@ -515,6 +515,53 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         queue.result(&id.to_string()).await?.unwrap()["object_key"],
         key
     );
+    let move_id = uuid::Uuid::new_v4();
+    let destination = format!("archive/mods/42/{move_id}.zip");
+    let move_request = serde_json::json!({"source": key,"object_key": destination,"replace": false,"request_id": move_id});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs/archive/move")
+                .header("content-type", "application/json")
+                .body(Body::from(move_request.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&move_id.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("move job vanished"))?;
+            if job.status == "complete" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "failed" {
+                anyhow::bail!("move failed: {:?}", job.error);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(catalog.archive(&key).await?.is_none());
+    let moved = catalog
+        .archive(&destination)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("moved archive missing"))?;
+    let moved_plan = plan::build(&moved.manifest, &moved.chunks, 1024 * 1024, 1024 * 1024)?;
+    let moved_bytes = stream::body(moved_plan, store.clone())
+        .collect()
+        .await?
+        .to_bytes();
+    let moved_tar = zstd::stream::decode_all(Cursor::new(moved_bytes))?;
+    let mut moved_archive = tar::Archive::new(Cursor::new(moved_tar));
+    let mut moved_entry = moved_archive
+        .entries()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("moved archive empty"))??;
+    let mut moved_content = String::new();
+    moved_entry.read_to_string(&mut moved_content)?;
+    assert_eq!(moved_content, content);
     assert_eq!(
         app.clone()
             .oneshot(Request::delete(format!("/incoming/{id}")).body(Body::empty())?)

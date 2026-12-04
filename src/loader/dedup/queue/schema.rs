@@ -104,7 +104,7 @@ impl Queue {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
             job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
-            kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL,\
+            kind ENUM('delete','replace','put_file','replace_file','delete_file','move_archive') NOT NULL,\
             FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
@@ -115,14 +115,18 @@ impl Queue {
             .fetch_one(&pool).await?;
         if matches!(
             kind_type.as_str(),
-            "enum('delete')" | "enum('delete','replace')"
+            "enum('delete')"
+                | "enum('delete','replace')"
+                | "enum('delete','replace','put_file','replace_file','delete_file')"
         ) {
             sqlx::query(
-                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace','put_file','replace_file','delete_file') NOT NULL",
+                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace','put_file','replace_file','delete_file','move_archive') NOT NULL",
             )
             .execute(&pool)
             .await?;
-        } else if kind_type != "enum('delete','replace','put_file','replace_file','delete_file')" {
+        } else if kind_type
+            != "enum('delete','replace','put_file','replace_file','delete_file','move_archive')"
+        {
             anyhow::bail!("unsupported dedup job operation schema");
         }
         sqlx::query(

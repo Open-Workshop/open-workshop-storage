@@ -24,6 +24,19 @@ neither is the size of the generated download. Older jobs may have no result,
 and a missing result must not be interpreted as a successful publication.
 This is an internal building block, not yet the Manager upload integration.
 
+For a future two-step Manager upload, a prepared archive can be ingested under
+`prepared/archive/{uuid}` and then promoted with `POST /jobs/archive/move` on
+the private socket. The JSON body contains `source`, `object_key`, `replace`
+and an optional stable `request_id`. The destination must be an `archive/`
+key; create refuses an existing destination, and replace requires one. The
+queue serializes promotion with other operations. One MySQL transaction moves
+the manifest and analysis metadata, updates references for a replaced archive,
+and records the result. It never rewrites or removes S3 packs; previously
+resolved readers can continue. A failed operation leaves both mappings intact.
+The result reports original ZIP and uncompressed sizes, not the generated
+`.tar.zst` download size. This primitive is not yet a public upload endpoint or
+an acknowledgement from Manager.
+
 ## Incoming files (experimental)
 
 `OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area

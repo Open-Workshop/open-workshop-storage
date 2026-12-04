@@ -146,6 +146,10 @@ name = "dedup_commit_integration"
 path = "tests/integration/loader/dedup/dedup_commit_integration.rs"
 
 [[test]]
+name = "dedup_move_integration"
+path = "tests/integration/loader/dedup/dedup_move_integration.rs"
+
+[[test]]
 name = "dedup_experimental"
 path = "tests/integration/loader/dedup/dedup_experimental.rs"
 

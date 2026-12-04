@@ -22,12 +22,14 @@ const PARALLEL_PACK_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 mod batch;
 mod delete;
+mod move_archive;
 mod pack;
 mod single;
 
 pub use batch::commit_batch;
 use delete::decrement_manifest_refs;
 pub use delete::{commit_delete, delete_archive_metadata};
+pub use move_archive::commit_archive_move;
 pub use pack::cleanup_abandoned_packs;
 #[cfg(test)]
 use pack::upload_registered_pack;

@@ -165,7 +165,7 @@ pub(super) async fn worker_loop(
             }
             continue;
         }
-        if job.operation == "delete" {
+        if matches!(job.operation.as_str(), "delete" | "move_archive") {
             // Preserve queue order: no earlier prepared write may commit after
             // this delete. On backend trouble retry the delete as well.
             let deferred = flush_staged(
@@ -179,13 +179,20 @@ pub(super) async fn worker_loop(
             pending_manifest_memory = 0;
             if deferred {
                 worker
-                    .defer(&job.id, "backend unavailable before delete")
+                    .defer(&job.id, "backend unavailable before metadata operation")
                     .await?;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 continue;
             }
-            match commit_delete(&mut worker, &job).await {
-                Ok(removed) => tracing::info!(job_id=%job.id, removed, "dedup delete complete"),
+            let result = if job.operation == "delete" {
+                commit_delete(&mut worker, &job).await.map(|_| ())
+            } else {
+                commit_archive_move(&mut worker, &job).await
+            };
+            match result {
+                Ok(()) => {
+                    tracing::info!(job_id=%job.id, operation=%job.operation, "dedup metadata operation complete")
+                }
                 Err(err) if is_backend_failure(&err) => {
                     worker.defer(&job.id, &format!("{err:#}")).await?;
                     tokio::time::sleep(Duration::from_secs(60)).await;
