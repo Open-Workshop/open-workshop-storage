@@ -112,9 +112,12 @@ pub(super) async fn worker_loop(
             } else {
                 let prep_settings = settings.clone();
                 let prep_job = job.clone();
-                let prepared =
-                    tokio::task::spawn_blocking(move || prepare_whole(&prep_settings, &prep_job))
-                        .await?;
+                let prep_pool = lookup_pool.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    prepare_whole(&prep_settings, &prep_job, prep_pool, runtime)
+                })
+                .await?;
                 match prepared {
                     Err(error) => Err(error),
                     Ok((file, size, hash, hash_ms, content_type)) => {

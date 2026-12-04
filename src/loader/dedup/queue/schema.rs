@@ -62,6 +62,21 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // A tombstone prevents reusing an upload ID after its source was
+        // released. Enqueue and release coordinate by locking this row.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_incoming (\
+            id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            size_bytes BIGINT UNSIGNED NOT NULL, sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            state ENUM('ready','deleting','deleted') NOT NULL DEFAULT 'ready',\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        let source_index: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='ow_dedup_jobs' AND index_name='incoming_source'")
+            .fetch_one(&pool).await?;
+        if source_index == 0 {
+            sqlx::query("ALTER TABLE ow_dedup_jobs ADD INDEX incoming_source (source(64),status)")
+                .execute(&pool)
+                .await?;
+        }
         // Results outlive the current logical object mapping. A caller can
         // reconcile a lost response even after a later replacement or delete.
         sqlx::query(

@@ -76,10 +76,13 @@ pub struct QueueDepth {
     pub running_jobs: u64,
 }
 
+mod incoming;
 mod schema;
 mod stats;
 mod submit;
 mod worker;
+pub(crate) use incoming::incoming_id;
+pub(crate) use incoming::IncomingRegistryError;
 
 /// Store the immutable outcome in the same transaction that publishes data.
 pub(crate) async fn record_result(

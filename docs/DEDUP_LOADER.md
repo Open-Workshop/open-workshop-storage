@@ -36,11 +36,21 @@ the same URL recomputes the receipt, for example after a lost response. An ID
 cannot overwrite an existing file. Only one receive/inspection runs at once;
 unfinished uploads are discarded on restart under an exclusive directory lock.
 
-The returned path can be submitted to the existing job API. This is not yet a
-complete upload workflow: no authenticated public upload route, automatic
-release of completed incoming files, or Manager callback is connected. The
-capacity limit and 4,096-file ceiling prevent unbounded growth; do not enable this on production
-until a reader-safe, job-aware cleanup and the remaining integration are ready.
+The returned path can be submitted to the existing job API. Loader compares
+the file against its registered size and SHA-256 before processing. After all
+jobs using it have completed with durable results, `DELETE /incoming/{id}`
+releases the file; queued, running, failed, or result-less jobs prevent release.
+The database serializes new submissions against deletion. A tombstone prevents
+reuse of a released ID, and a repeated delete safely resumes after interruption;
+an identical job submission remains reconcilable after its source is gone.
+
+This is not yet a complete upload workflow: no authenticated public upload
+route, automatic release, or Manager callback is connected. The capacity limit
+and 4,096-file ceiling prevent unbounded growth. `OW_DEDUP_INCOMING_LIMIT_BYTES`
+must remain unset in production until the remaining integration is ready.
+If the process stopped after sealing a file but before recording its receipt,
+`GET /incoming/{id}` rechecks the file and restores that receipt before the
+client submits or releases it.
 
 Required environment variables: `OW_DEDUP_SOCKET`, `OW_DEDUP_SOURCE_ROOT`,
 `OW_DEDUP_STAGING_ROOT`, `OW_DEDUP_DATABASE_URL`, `OW_DEDUP_DATABASE_NAME`,

@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::loader::dedup::queue::{IncomingRegistryError, Queue};
 use axum::body::Body;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,21 @@ use tokio::{io::AsyncWriteExt, sync::Semaphore};
 
 const INCOMING: &str = ".ow-incoming";
 const MAX_INCOMING_FILES: usize = 4096;
+const REGISTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(super) async fn registry<T>(
+    future: impl std::future::Future<Output = Result<T, IncomingRegistryError>>,
+) -> Result<T, IncomingError> {
+    tokio::time::timeout(REGISTRY_TIMEOUT, future)
+        .await
+        .map_err(|_| {
+            IncomingError::Storage(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "incoming registry timed out",
+            ))
+        })?
+        .map_err(Into::into)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IncomingError {
@@ -34,6 +50,8 @@ pub enum IncomingError {
     Stream,
     #[error("incoming storage unavailable")]
     Storage(#[from] io::Error),
+    #[error(transparent)]
+    Registry(#[from] IncomingRegistryError),
 }
 
 #[derive(serde::Serialize)]
@@ -151,8 +169,29 @@ impl Incoming {
         })
     }
 
+    #[cfg(test)]
     pub async fn put(
         &self,
+        id: uuid::Uuid,
+        expected: u64,
+        body: Body,
+    ) -> Result<Receipt, IncomingError> {
+        self.put_inner(None, id, expected, body).await
+    }
+
+    pub async fn put_registered(
+        &self,
+        queue: &Queue,
+        id: uuid::Uuid,
+        expected: u64,
+        body: Body,
+    ) -> Result<Receipt, IncomingError> {
+        self.put_inner(Some(queue), id, expected, body).await
+    }
+
+    async fn put_inner(
+        &self,
+        queue: Option<&Queue>,
         id: uuid::Uuid,
         expected: u64,
         mut body: Body,
@@ -162,6 +201,11 @@ impl Incoming {
             .clone()
             .try_acquire_owned()
             .map_err(|_| IncomingError::Busy)?;
+        if let Some(queue) = queue {
+            if !registry(queue.can_receive(id)).await? {
+                return Err(IncomingError::Exists);
+            }
+        }
         if expected > self.max_file {
             return Err(IncomingError::Limit);
         }
@@ -272,7 +316,33 @@ impl Incoming {
         }
         tokio::fs::remove_file(&partial_path).await?;
         tokio::fs::File::open(&dir).await?.sync_all().await?;
-        Ok(receipt(id, size, hasher.finalize().as_slice()))
+        let receipt = receipt(id, size, hasher.finalize().as_slice());
+        if let Some(queue) = queue {
+            registry(queue.register_incoming(id, receipt.bytes, &receipt.sha256)).await?;
+        }
+        Ok(receipt)
+    }
+
+    /// Two-phase removal: the database tombstone is durable before unlink.
+    /// The caller must keep this future alive across HTTP cancellation.
+    pub async fn release(&self, queue: &Queue, id: uuid::Uuid) -> Result<(), IncomingError> {
+        let _permit = self
+            .operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IncomingError::Busy)?;
+        if !registry(queue.begin_incoming_release(id)).await? {
+            return Ok(());
+        }
+        let path = self.dir.join(id.to_string());
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        tokio::fs::File::open(&self.dir).await?.sync_all().await?;
+        registry(queue.finish_incoming_release(id)).await?;
+        Ok(())
     }
 
     pub async fn inspect(&self, id: uuid::Uuid) -> Result<Receipt, IncomingError> {

@@ -1,5 +1,29 @@
 use super::*;
 
+fn verify_incoming_receipt(
+    job: &Job,
+    size: u64,
+    hash: [u8; 32],
+    pool: &sqlx::MySqlPool,
+    runtime: &tokio::runtime::Handle,
+) -> anyhow::Result<()> {
+    use sqlx::Row;
+    let Some(id) = crate::loader::dedup::queue::incoming_id(&job.source)? else {
+        return Ok(());
+    };
+    let row = runtime.block_on(sqlx::query("SELECT size_bytes,CAST(sha256 AS CHAR CHARACTER SET utf8mb4) AS sha256,CAST(state AS CHAR) AS state FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string()).fetch_optional(pool))?
+        .ok_or_else(|| anyhow::anyhow!("incoming receipt missing"))?;
+    let expected_size: u64 = row.try_get("size_bytes")?;
+    let expected_hash: String = row.try_get("sha256")?;
+    let state: String = row.try_get("state")?;
+    let actual_hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    if state != "ready" || size != expected_size || actual_hash != expected_hash {
+        anyhow::bail!("incoming source differs from its registered receipt");
+    }
+    Ok(())
+}
+
 fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
@@ -98,6 +122,7 @@ pub(super) fn prepare(
     if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during hashing");
     }
+    verify_incoming_receipt(job, metadata.len(), before, &pool, &runtime)?;
     input.seek(SeekFrom::Start(0))?;
     let staging = Staging::create_with_reserve(
         &settings.staging_root,
@@ -142,6 +167,8 @@ pub(super) fn prepare(
 pub(super) fn prepare_whole(
     settings: &Settings,
     job: &Job,
+    pool: sqlx::MySqlPool,
+    runtime: tokio::runtime::Handle,
 ) -> anyhow::Result<(File, u64, [u8; 32], u64, String)> {
     if !safe_relative(&job.source) {
         anyhow::bail!("invalid whole-file source path");
@@ -181,6 +208,7 @@ pub(super) fn prepare_whole(
     if !same_source(&metadata, &reader.inner.metadata()?) {
         anyhow::bail!("whole-file source changed during hashing");
     }
+    verify_incoming_receipt(job, metadata.len(), hash, &pool, &runtime)?;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let content_type = match job.attributes.get("content_type") {
         None => "application/octet-stream",

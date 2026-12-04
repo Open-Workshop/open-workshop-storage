@@ -30,9 +30,34 @@ fn incoming_error(error: incoming::IncomingError) -> axum::response::Response {
             StatusCode::BAD_REQUEST
         }
         incoming::IncomingError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        incoming::IncomingError::Registry(ref error) => match error {
+            crate::loader::dedup::queue::IncomingRegistryError::Missing => StatusCode::NOT_FOUND,
+            crate::loader::dedup::queue::IncomingRegistryError::Database(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::CONFLICT,
+        },
     };
     tracing::warn!(%error, "incoming file operation failed");
     (status, error.to_string()).into_response()
+}
+
+fn queue_error(error: &anyhow::Error) -> axum::response::Response {
+    let status = if error.chain().any(|cause| cause.is::<sqlx::Error>()) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if error
+        .downcast_ref::<crate::loader::dedup::queue::IncomingRegistryError>()
+        .is_some()
+    {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        status,
+        Json(serde_json::json!({"error":"request could not be queued"})),
+    )
+        .into_response()
 }
 
 async fn put_incoming(
@@ -51,7 +76,12 @@ async fn put_incoming(
     else {
         return StatusCode::LENGTH_REQUIRED.into_response();
     };
-    match tokio::time::timeout(Duration::from_secs(3600), incoming.put(id, size, body)).await {
+    match tokio::time::timeout(
+        Duration::from_secs(3600),
+        incoming.put_registered(&api.queue, id, size, body),
+    )
+    .await
+    {
         Ok(Ok(result)) => (StatusCode::CREATED, Json(result)).into_response(),
         Ok(Err(error)) => incoming_error(error),
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
@@ -66,8 +96,33 @@ async fn get_incoming(
         return StatusCode::NOT_FOUND.into_response();
     };
     match incoming.inspect(id).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(result) => match incoming::registry(api.queue.register_incoming(
+            id,
+            result.bytes,
+            &result.sha256,
+        ))
+        .await
+        {
+            Ok(()) => (StatusCode::OK, Json(result)).into_response(),
+            Err(error) => incoming_error(error),
+        },
         Err(error) => incoming_error(error),
+    }
+}
+
+async fn delete_incoming(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<uuid::Uuid>,
+) -> axum::response::Response {
+    let Some(incoming) = api.incoming else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Keep the entire release alive even when the HTTP client disconnects.
+    // A crash leaves a durable `deleting` tombstone and the same call retries.
+    match tokio::spawn(async move { incoming.release(&api.queue, id).await }).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) => incoming_error(error),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 #[derive(Deserialize)]
@@ -84,6 +139,42 @@ fn empty_object() -> serde_json::Value {
 #[derive(Serialize)]
 struct Accepted {
     id: String,
+}
+
+/// A lost enqueue response is safe to retry even after its source was released.
+async fn duplicate_submission(
+    api: &Api,
+    req: &Submit,
+    operation: &str,
+) -> Option<axum::response::Response> {
+    // Legacy/migration sources are not reclaimed by this API and already use
+    // the queue's idempotence check, so do not add a database round trip.
+    if !req.source.starts_with(".ow-incoming/") {
+        return None;
+    }
+    let id = req.request_id?;
+    match api.queue.get(&id.to_string()).await {
+        Ok(None) => None,
+        Ok(Some(job))
+            if job.object_key == req.object_key
+                && job.source == req.source
+                && job.attributes == req.attributes
+                && job.operation == operation =>
+        {
+            Some(
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!(Accepted { id: id.to_string() })),
+                )
+                    .into_response(),
+            )
+        }
+        Ok(Some(_)) => Some(StatusCode::CONFLICT.into_response()),
+        Err(error) => {
+            tracing::warn!(%error, "dedup duplicate lookup failed");
+            Some(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -111,16 +202,15 @@ async fn enqueue_delete(
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "dedup delete enqueue failed");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
-            )
-                .into_response()
+            queue_error(&err)
         }
     }
 }
 
 async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
+    if let Some(response) = duplicate_submission(&api, &req, "ingest").await {
+        return response;
+    }
     let valid = match valid_source(&api, &req.source).await {
         Ok(valid) => valid,
         Err(error) => return incoming_error(error),
@@ -149,16 +239,15 @@ async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoRe
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "dedup enqueue failed");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
-            )
-                .into_response()
+            queue_error(&err)
         }
     }
 }
 
 async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
+    if let Some(response) = duplicate_submission(&api, &req, "replace").await {
+        return response;
+    }
     let valid = match valid_source(&api, &req.source).await {
         Ok(valid) => valid,
         Err(error) => return incoming_error(error),
@@ -187,11 +276,7 @@ async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> imp
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "dedup replacement enqueue failed");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":"invalid request or queue unavailable"})),
-            )
-                .into_response()
+            queue_error(&err)
         }
     }
 }
@@ -206,6 +291,9 @@ async fn enqueue_file_job(
         "replace" => "replace_file",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    if let Some(response) = duplicate_submission(&api, &req, kind).await {
+        return response;
+    }
     let valid = match valid_source(&api, &req.source).await {
         Ok(valid) => valid,
         Err(error) => return incoming_error(error),
@@ -231,7 +319,7 @@ async fn enqueue_file_job(
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "file enqueue failed");
-            StatusCode::BAD_REQUEST.into_response()
+            queue_error(&err)
         }
     }
 }
@@ -258,7 +346,7 @@ async fn enqueue_file_delete(
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "file delete enqueue failed");
-            StatusCode::BAD_REQUEST.into_response()
+            queue_error(&err)
         }
     }
 }
@@ -335,7 +423,10 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
         .route("/jobs", post(enqueue))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/result", get(get_job_result))
-        .route("/incoming/{id}", get(get_incoming).put(put_incoming))
+        .route(
+            "/incoming/{id}",
+            get(get_incoming).put(put_incoming).delete(delete_incoming),
+        )
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))

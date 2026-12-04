@@ -43,6 +43,18 @@ impl Queue {
         if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
             anyhow::bail!("attributes must be a JSON object up to 16 KiB");
         }
+        if let Some(incoming_id) = super::incoming::incoming_id(source)? {
+            return self
+                .enqueue_incoming(
+                    "ingest",
+                    object_key,
+                    source,
+                    attributes,
+                    request_id,
+                    incoming_id,
+                )
+                .await;
+        }
         let id = request_id.to_string();
         sqlx::query(
             "INSERT INTO ow_dedup_jobs (id, object_key, source, attributes) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE id=id",
@@ -128,6 +140,18 @@ impl Queue {
         if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
             anyhow::bail!("attributes must be a JSON object up to 16 KiB");
         }
+        if let Some(incoming_id) = super::incoming::incoming_id(source)? {
+            return self
+                .enqueue_incoming(
+                    "replace",
+                    object_key,
+                    source,
+                    attributes,
+                    request_id,
+                    incoming_id,
+                )
+                .await;
+        }
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
@@ -185,6 +209,18 @@ impl Queue {
             || attributes.to_string().len() > 16 * 1024
         {
             anyhow::bail!("invalid whole-resource operation");
+        }
+        if let Some(incoming_id) = super::incoming::incoming_id(source)? {
+            return self
+                .enqueue_incoming(
+                    operation,
+                    object_key,
+                    source,
+                    attributes,
+                    request_id,
+                    incoming_id,
+                )
+                .await;
         }
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;

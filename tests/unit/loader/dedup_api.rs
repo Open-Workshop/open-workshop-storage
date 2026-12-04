@@ -6,6 +6,133 @@ use axum::{
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+#[test]
+fn queue_outages_are_retryable_and_retired_sources_conflict() {
+    let outage: anyhow::Error = sqlx::Error::PoolTimedOut.into();
+    assert_eq!(
+        queue_error(&outage).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let retired: anyhow::Error = crate::loader::dedup::queue::IncomingRegistryError::Retired.into();
+    assert_eq!(queue_error(&retired).status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn enqueue_and_release_cannot_both_claim_the_same_source() -> anyhow::Result<()> {
+    use crate::loader::dedup::queue::IncomingRegistryError;
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    for operation in ["ingest", "replace", "put_file", "replace_file"]
+        .into_iter()
+        .cycle()
+        .take(8)
+    {
+        let id = uuid::Uuid::new_v4();
+        let job = uuid::Uuid::new_v4();
+        let source = format!(".ow-incoming/{id}");
+        let key = format!("race-test/{id}");
+        queue.register_incoming(id, 1, &"0".repeat(64)).await?;
+        let attrs = serde_json::json!({});
+        let submit = async {
+            match operation {
+                "ingest" => queue.enqueue_with_id(&key, &source, &attrs, job).await,
+                "replace" => queue.enqueue_replace(&key, &source, &attrs, job).await,
+                _ => {
+                    queue
+                        .enqueue_file(operation, &key, &source, &attrs, job)
+                        .await
+                }
+            }
+        };
+        let (enqueued, released) = tokio::join!(submit, queue.begin_incoming_release(id));
+        match (enqueued, released) {
+            (Ok(_), Err(IncomingRegistryError::InUse)) => {
+                sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+                    .bind(job.to_string())
+                    .execute(&db)
+                    .await?;
+                assert!(queue.begin_incoming_release(id).await?);
+            }
+            (Err(_), Ok(true)) => {}
+            (other_job, other_release) => anyhow::bail!(
+                "unsafe race outcome: enqueue={other_job:?}, release={other_release:?}"
+            ),
+        }
+        queue.finish_incoming_release(id).await?;
+        sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+            .bind(id.to_string())
+            .execute(&db)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_job_using_a_source_must_finish_before_release() -> anyhow::Result<()> {
+    use crate::loader::dedup::queue::IncomingRegistryError;
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    let id = uuid::Uuid::new_v4();
+    let source = format!(".ow-incoming/{id}");
+    queue.register_incoming(id, 1, &"0".repeat(64)).await?;
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    queue
+        .enqueue_with_id(
+            &format!("shared-test/{first}"),
+            &source,
+            &serde_json::json!({}),
+            first,
+        )
+        .await?;
+    queue
+        .enqueue_with_id(
+            &format!("shared-test/{second}"),
+            &source,
+            &serde_json::json!({}),
+            second,
+        )
+        .await?;
+    for (number, job) in [first, second].into_iter().enumerate() {
+        sqlx::query("UPDATE ow_dedup_jobs SET status='complete' WHERE id=?")
+            .bind(job.to_string())
+            .execute(&db)
+            .await?;
+        sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,JSON_OBJECT())")
+            .bind(job.to_string())
+            .execute(&db)
+            .await?;
+        if number == 0 {
+            assert!(matches!(
+                queue.begin_incoming_release(id).await,
+                Err(IncomingRegistryError::InUse)
+            ));
+        }
+    }
+    assert!(queue.begin_incoming_release(id).await?);
+    queue.finish_incoming_release(id).await?;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id IN (?,?)")
+        .bind(first.to_string())
+        .bind(second.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    Ok(())
+}
+
 // Requires a dedicated local test database; no external service is contacted.
 #[tokio::test]
 async fn only_a_complete_incoming_file_can_enter_the_durable_queue() -> anyhow::Result<()> {
@@ -65,19 +192,138 @@ async fn only_a_complete_incoming_file_can_enter_the_durable_queue() -> anyhow::
         StatusCode::ACCEPTED
     );
     assert_eq!(queue.get(&job.to_string()).await?.unwrap().source, source);
+    let delete_request = || {
+        Request::delete(format!("/incoming/{id}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(delete_request()).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let mut worker = queue.worker().await?;
+    let picked = worker
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("job missing"))?;
+    anyhow::ensure!(
+        picked.id == job.to_string(),
+        "unexpected job in dedicated test DB"
+    );
+    worker.finish(&picked.id, Some("simulated failure")).await?;
+    assert_eq!(
+        app.clone().oneshot(delete_request()).await?.status(),
+        StatusCode::CONFLICT
+    );
+    queue.retry_failed(&picked.id).await?;
+    let picked = worker
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("retry missing"))?;
+    worker.finish(&picked.id, None).await?;
+    assert_eq!(
+        app.clone().oneshot(delete_request()).await?.status(),
+        StatusCode::CONFLICT,
+        "completion without verified result cannot release a source"
+    );
+    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,JSON_OBJECT())")
+        .bind(&picked.id)
+        .execute(&db)
+        .await?;
+    worker.shutdown().await?;
     let response = app
+        .clone()
         .oneshot(Request::get(format!("/incoming/{id}")).body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let inspected: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
     assert_eq!(inspected["sha256"], receipt["sha256"]);
-    let db = sqlx::MySqlPool::connect(&url).await?;
+    assert_eq!(
+        app.clone().oneshot(delete_request()).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.clone().oneshot(delete_request()).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!root.join(&source).exists());
+    assert_eq!(
+        app.clone().oneshot(submit(&payload)).await?.status(),
+        StatusCode::ACCEPTED,
+        "a lost enqueue response is reconcilable after release"
+    );
+    let reuse = Request::put(format!("/incoming/{id}"))
+        .header("content-length", "5")
+        .body(Body::from("again"))?;
+    assert_eq!(
+        app.clone().oneshot(reuse).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let interrupted = uuid::Uuid::new_v4();
+    let request = Request::put(format!("/incoming/{interrupted}"))
+        .header("content-length", "1")
+        .body(Body::from("x"))?;
+    assert_eq!(
+        app.clone().oneshot(request).await?.status(),
+        StatusCode::CREATED
+    );
+    assert!(
+        queue.begin_incoming_release(interrupted).await?,
+        "simulate interruption after recording deletion"
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{interrupted}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!root
+        .join(".ow-incoming")
+        .join(interrupted.to_string())
+        .exists());
+    let lost = uuid::Uuid::new_v4();
+    incoming.put(lost, 1, Body::from("x")).await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::get(format!("/incoming/{lost}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK,
+        "inspection restores a receipt lost after sealing"
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{lost}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=? AND object_key=?")
         .bind(job.to_string())
         .bind(key.as_bytes())
         .execute(&db)
         .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(interrupted.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(lost.to_string())
+        .execute(&db)
+        .await?;
+    drop(app);
     drop(incoming);
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -89,7 +335,7 @@ async fn only_a_complete_incoming_file_can_enter_the_durable_queue() -> anyhow::
 async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Result<()> {
     use crate::distributor::dedup::{catalog::Catalog, plan, stream};
     use crate::loader::dedup::service::{worker, Settings};
-    use object_store::{aws::AmazonS3Builder, prefix::PrefixStore, ObjectStore};
+    use object_store::{aws::AmazonS3Builder, prefix::PrefixStore, ObjectStore, ObjectStoreExt};
     use std::{
         io::{Cursor, Read, Write},
         os::unix::fs::PermissionsExt,
@@ -199,7 +445,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .oneshot(
             Request::put(format!("/incoming/{id}"))
                 .header("content-length", bytes.len())
-                .body(Body::from(bytes))?,
+                .body(Body::from(bytes.clone()))?,
         )
         .await?;
     anyhow::ensure!(
@@ -252,7 +498,10 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .await?
         .ok_or_else(|| anyhow::anyhow!("archive missing"))?;
     let planned = plan::build(&archive.manifest, &archive.chunks, 1024 * 1024, 1024 * 1024)?;
-    let compressed = stream::body(planned, store).collect().await?.to_bytes();
+    let compressed = stream::body(planned, store.clone())
+        .collect()
+        .await?
+        .to_bytes();
     let decoded = zstd::stream::decode_all(Cursor::new(compressed))?;
     let mut archive = tar::Archive::new(Cursor::new(decoded));
     let mut member = archive
@@ -266,8 +515,197 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         queue.result(&id.to_string()).await?.unwrap()["object_key"],
         key
     );
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{id}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let whole = uuid::Uuid::new_v4();
+    let whole_bytes = b"whole file test bytes";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{whole}"))
+                .header("content-length", whole_bytes.len())
+                .body(Body::from(whole_bytes.as_slice()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let whole_key = format!("resource/mods/42/{whole}.webp");
+    let whole_payload = serde_json::json!({"object_key":whole_key,"source":format!(".ow-incoming/{whole}"),"request_id":whole});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs/files/put")
+                .header("content-type", "application/json")
+                .body(Body::from(whole_payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&whole.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job vanished"))?;
+            if job.status == "complete" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "failed" {
+                anyhow::bail!("whole job failed: {:?}", job.error);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    let object = catalog
+        .whole(&whole_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("whole object missing"))?;
+    assert_eq!(
+        store
+            .get_range(&object_store::path::Path::from(object.key), 0..object.size)
+            .await?
+            .as_ref(),
+        whole_bytes
+    );
+    assert_eq!(
+        queue.result(&whole.to_string()).await?.unwrap()["size_bytes"],
+        whole_bytes.len()
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{whole}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let corrupt = uuid::Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{corrupt}"))
+                .header("content-length", bytes.len())
+                .body(Body::from(bytes.clone()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let path = sources.join(".ow-incoming").join(corrupt.to_string());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let mut changed = bytes;
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    std::fs::write(&path, changed)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+    let corrupt_key = format!("incoming-test/{corrupt}.zip");
+    let payload = serde_json::json!({"object_key":corrupt_key,"source":format!(".ow-incoming/{corrupt}"),"request_id":corrupt});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&corrupt.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job vanished"))?;
+            if job.status == "failed" {
+                anyhow::ensure!(
+                    job.error
+                        .as_deref()
+                        .is_some_and(|s| s.contains("registered receipt")),
+                    "unexpected failure"
+                );
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "complete" {
+                anyhow::bail!("corrupted source was published");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(queue.result(&corrupt.to_string()).await?.is_none());
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{corrupt}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let bad_whole = uuid::Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{bad_whole}"))
+                .header("content-length", "5")
+                .body(Body::from("short"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let path = sources.join(".ow-incoming").join(bad_whole.to_string());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(&path, b"other")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+    let key = format!("resource/mods/42/{bad_whole}.webp");
+    let payload = serde_json::json!({"object_key":key,"source":format!(".ow-incoming/{bad_whole}"),"request_id":bad_whole});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs/files/put")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&bad_whole.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job vanished"))?;
+            if job.status == "failed" {
+                anyhow::ensure!(
+                    job.error
+                        .as_deref()
+                        .is_some_and(|s| s.contains("registered receipt")),
+                    "unexpected failure"
+                );
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "complete" {
+                anyhow::bail!("corrupted whole file was published");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(catalog.whole(&key).await?.is_none());
     background.abort();
     let _ = background.await;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(corrupt.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(corrupt.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(bad_whole.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(bad_whole.to_string())
+        .execute(&db)
+        .await?;
     drop(app);
     drop(incoming);
     std::fs::remove_dir_all(root)?;
