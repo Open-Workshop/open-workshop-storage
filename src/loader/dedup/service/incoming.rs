@@ -1,0 +1,333 @@
+//! Bounded, private staging for files received by the new Loader.
+//! The file becomes visible under its stable ID only after it is complete.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use axum::body::Body;
+use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
+use tokio::{io::AsyncWriteExt, sync::Semaphore};
+
+const INCOMING: &str = ".ow-incoming";
+const MAX_INCOMING_FILES: usize = 4096;
+
+#[derive(Debug, thiserror::Error)]
+pub enum IncomingError {
+    #[error("another incoming operation is running")]
+    Busy,
+    #[error("incoming file already exists")]
+    Exists,
+    #[error("incoming file not found")]
+    Missing,
+    #[error("incoming file size limit exceeded")]
+    Limit,
+    #[error("incoming storage capacity or disk reserve reached")]
+    Capacity,
+    #[error("incoming content length did not match")]
+    Length,
+    #[error("incoming stream failed")]
+    Stream,
+    #[error("incoming storage unavailable")]
+    Storage(#[from] io::Error),
+}
+
+#[derive(serde::Serialize)]
+pub struct Receipt {
+    pub id: uuid::Uuid,
+    pub source: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+pub struct Incoming {
+    dir: PathBuf,
+    limit: u64,
+    max_file: u64,
+    max_files: usize,
+    reserve: u64,
+    _lock: File,
+    operation: Arc<Semaphore>,
+}
+
+struct Partial(PathBuf);
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // A cancelled or failed request must not leave a partial upload.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Incoming {
+    /// Only the final immutable name can be submitted as a source. The
+    /// temporary `part-*` path must never enter the durable job queue.
+    pub async fn is_sealed_source(&self, source: &str) -> Result<bool, IncomingError> {
+        let Some(id) = source.strip_prefix(".ow-incoming/") else {
+            return Ok(false);
+        };
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return Ok(false);
+        };
+        if source != format!("{INCOMING}/{id}") {
+            return Ok(false);
+        }
+        let permit = self
+            .operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IncomingError::Busy)?;
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let path = dir.join(id.to_string());
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(IncomingError::Storage(error)),
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o222 != 0 {
+                return Ok(false);
+            }
+            // A cancelled publisher may have linked the final name just
+            // before it could synchronize the directory. Re-sync both before
+            // allowing the durable job to reference that name.
+            File::open(path)?.sync_all()?;
+            File::open(dir)?.sync_all()?;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| IncomingError::Storage(io::Error::other("incoming validation failed")))?
+    }
+
+    pub fn open(root: &Path, limit: u64, max_file: u64, reserve: u64) -> io::Result<Self> {
+        if limit == 0 || max_file == 0 {
+            return Err(io::Error::other("incoming limits must be nonzero"));
+        }
+        let dir = root.join(INCOMING);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            // Persist the directory entry itself as well as future uploads.
+            Ok(()) => File::open(root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("incoming directory must be private"));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(".lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        // Only our uniquely named unfinished files are removed. A complete
+        // file may belong to a durable job and is never removed at startup.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(io::Error::other("invalid incoming name"));
+            };
+            if let Some(id) = name.strip_prefix("part-") {
+                if uuid::Uuid::parse_str(id).is_ok() && entry.file_type()?.is_file() {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            limit,
+            max_file,
+            max_files: MAX_INCOMING_FILES,
+            reserve,
+            _lock: lock,
+            operation: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    pub async fn put(
+        &self,
+        id: uuid::Uuid,
+        expected: u64,
+        mut body: Body,
+    ) -> Result<Receipt, IncomingError> {
+        let _permit = self
+            .operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IncomingError::Busy)?;
+        if expected > self.max_file {
+            return Err(IncomingError::Limit);
+        }
+        if expected > self.limit {
+            return Err(IncomingError::Capacity);
+        }
+        let dir = self.dir.clone();
+        let used = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || {
+                let mut used = 0u64;
+                let mut count = 0usize;
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("invalid incoming name"))?;
+                    if name == ".lock" {
+                        continue;
+                    }
+                    if uuid::Uuid::parse_str(name).is_err() || !entry.file_type()?.is_file() {
+                        return Err(io::Error::other("unexpected incoming entry"));
+                    }
+                    used = used
+                        .checked_add(entry.metadata()?.len())
+                        .ok_or_else(|| io::Error::other("incoming size overflow"))?;
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("incoming count overflow"))?;
+                }
+                Ok::<_, io::Error>((used, count))
+            }
+        })
+        .await
+        .map_err(|_| io::Error::other("incoming quota check failed"))??;
+        if used.1 >= self.max_files || used.0.checked_add(expected).is_none_or(|v| v > self.limit) {
+            return Err(IncomingError::Capacity);
+        }
+        let available = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || fs2::available_space(dir)
+        })
+        .await
+        .map_err(|_| io::Error::other("incoming reserve check failed"))??;
+        if available
+            .checked_sub(expected)
+            .is_none_or(|v| v < self.reserve)
+        {
+            return Err(IncomingError::Capacity);
+        }
+        let final_path = dir.join(id.to_string());
+        if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
+            return Err(IncomingError::Exists);
+        }
+        let partial_path = dir.join(format!("part-{id}"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial_path)?;
+        let _partial = Partial(partial_path.clone());
+        let mut file = tokio::fs::File::from_std(file);
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut checked_at = 0u64;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| IncomingError::Stream)?;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            size = size
+                .checked_add(bytes.len() as u64)
+                .ok_or(IncomingError::Limit)?;
+            if size > expected {
+                return Err(IncomingError::Length);
+            }
+            if size.saturating_sub(checked_at) >= 4 * 1024 * 1024 {
+                let available = tokio::task::spawn_blocking({
+                    let dir = dir.clone();
+                    move || fs2::available_space(dir)
+                })
+                .await
+                .map_err(|_| io::Error::other("incoming reserve check failed"))??;
+                if available < self.reserve.saturating_add(bytes.len() as u64) {
+                    return Err(IncomingError::Capacity);
+                }
+                checked_at = size;
+            }
+            file.write_all(&bytes).await?;
+            hasher.update(&bytes);
+        }
+        if size != expected {
+            return Err(IncomingError::Length);
+        }
+        file.sync_all().await?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))
+            .await?;
+        file.sync_all().await?;
+        // hard_link fails if an ID already exists and cannot replace a file
+        // that is in use by a queued job, even if a response was lost.
+        match tokio::fs::hard_link(&partial_path, &final_path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(IncomingError::Exists)
+            }
+            Err(error) => return Err(error.into()),
+        }
+        tokio::fs::remove_file(&partial_path).await?;
+        tokio::fs::File::open(&dir).await?.sync_all().await?;
+        Ok(receipt(id, size, hasher.finalize().as_slice()))
+    }
+
+    pub async fn inspect(&self, id: uuid::Uuid) -> Result<Receipt, IncomingError> {
+        let permit = self
+            .operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IncomingError::Busy)?;
+        let path = self.dir.join(id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => {
+                    return Err(IncomingError::Storage(io::Error::other(
+                        "invalid incoming file",
+                    )))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(IncomingError::Missing)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut file = File::open(&path)?;
+            file.sync_all()?;
+            File::open(
+                path.parent()
+                    .ok_or_else(|| io::Error::other("incoming parent missing"))?,
+            )?
+            .sync_all()?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 128 * 1024];
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            Ok(receipt(id, metadata.len(), hash.finalize().as_slice()))
+        })
+        .await
+        .map_err(|_| IncomingError::Storage(io::Error::other("incoming inspection failed")))?
+    }
+}
+
+fn receipt(id: uuid::Uuid, bytes: u64, digest: &[u8]) -> Receipt {
+    Receipt {
+        id,
+        source: format!("{INCOMING}/{id}"),
+        bytes,
+        sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/dedup_incoming.rs"]
+mod tests;

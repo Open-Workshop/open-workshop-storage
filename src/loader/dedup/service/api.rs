@@ -3,6 +3,72 @@ use super::*;
 #[derive(Clone)]
 struct Api {
     queue: Queue,
+    incoming: Option<Arc<incoming::Incoming>>,
+}
+
+async fn valid_source(api: &Api, source: &str) -> Result<bool, incoming::IncomingError> {
+    if !safe_relative(source) {
+        return Ok(false);
+    }
+    if source == ".ow-incoming" || source.starts_with(".ow-incoming/") {
+        return match &api.incoming {
+            Some(incoming) => incoming.is_sealed_source(source).await,
+            None => Ok(false),
+        };
+    }
+    Ok(true)
+}
+
+fn incoming_error(error: incoming::IncomingError) -> axum::response::Response {
+    let status = match error {
+        incoming::IncomingError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        incoming::IncomingError::Exists => StatusCode::CONFLICT,
+        incoming::IncomingError::Missing => StatusCode::NOT_FOUND,
+        incoming::IncomingError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+        incoming::IncomingError::Capacity => StatusCode::INSUFFICIENT_STORAGE,
+        incoming::IncomingError::Length | incoming::IncomingError::Stream => {
+            StatusCode::BAD_REQUEST
+        }
+        incoming::IncomingError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    tracing::warn!(%error, "incoming file operation failed");
+    (status, error.to_string()).into_response()
+}
+
+async fn put_incoming(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<uuid::Uuid>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    let Some(incoming) = api.incoming else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(size) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(3600), incoming.put(id, size, body)).await {
+        Ok(Ok(result)) => (StatusCode::CREATED, Json(result)).into_response(),
+        Ok(Err(error)) => incoming_error(error),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+async fn get_incoming(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<uuid::Uuid>,
+) -> axum::response::Response {
+    let Some(incoming) = api.incoming else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match incoming.inspect(id).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(error) => incoming_error(error),
+    }
 }
 #[derive(Deserialize)]
 struct Submit {
@@ -55,10 +121,14 @@ async fn enqueue_delete(
 }
 
 async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
-    if !safe_relative(&req.source) {
+    let valid = match valid_source(&api, &req.source).await {
+        Ok(valid) => valid,
+        Err(error) => return incoming_error(error),
+    };
+    if !valid {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error":"source must be a relative path"})),
+            Json(serde_json::json!({"error":"source is invalid, missing, or not fully received"})),
         )
             .into_response();
     }
@@ -89,10 +159,14 @@ async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoRe
 }
 
 async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
-    if !safe_relative(&req.source) {
+    let valid = match valid_source(&api, &req.source).await {
+        Ok(valid) => valid,
+        Err(error) => return incoming_error(error),
+    };
+    if !valid {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error":"source must be a relative path"})),
+            Json(serde_json::json!({"error":"source is invalid, missing, or not fully received"})),
         )
             .into_response();
     }
@@ -132,7 +206,11 @@ async fn enqueue_file_job(
         "replace" => "replace_file",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    if !safe_relative(&req.source) {
+    let valid = match valid_source(&api, &req.source).await {
+        Ok(valid) => valid,
+        Err(error) => return incoming_error(error),
+    };
+    if !valid {
         return StatusCode::BAD_REQUEST.into_response();
     }
     match api
@@ -251,12 +329,13 @@ async fn get_game_stats(State(api): State<Api>) -> impl IntoResponse {
         }
     }
 }
-pub(super) fn router(queue: Queue) -> Router {
+pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/jobs", post(enqueue))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/result", get(get_job_result))
+        .route("/incoming/{id}", get(get_incoming).put(put_incoming))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))
@@ -265,5 +344,9 @@ pub(super) fn router(queue: Queue) -> Router {
         .route("/jobs/files/{operation}", post(enqueue_file_job))
         .route("/jobs/files/delete", post(enqueue_file_delete))
         .route("/stats/games", get(get_game_stats))
-        .with_state(Api { queue })
+        .with_state(Api { queue, incoming })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/dedup_api.rs"]
+mod tests;

@@ -24,6 +24,24 @@ neither is the size of the generated download. Older jobs may have no result,
 and a missing result must not be interpreted as a successful publication.
 This is an internal building block, not yet the Manager upload integration.
 
+## Incoming files (experimental)
+
+`OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area
+inside `OW_DEDUP_SOURCE_ROOT`. Archive and whole-file source roots must be the
+same when enabled. `PUT /incoming/{uuid}` on the private Unix socket requires a
+`Content-Length`; it streams the body to disk, checks its length and reserve,
+and returns the relative `source`, size and SHA-256 only after the file and
+directory are synchronized. The maximum source size still applies. `GET` on
+the same URL recomputes the receipt, for example after a lost response. An ID
+cannot overwrite an existing file. Only one receive/inspection runs at once;
+unfinished uploads are discarded on restart under an exclusive directory lock.
+
+The returned path can be submitted to the existing job API. This is not yet a
+complete upload workflow: no authenticated public upload route, automatic
+release of completed incoming files, or Manager callback is connected. The
+capacity limit and 4,096-file ceiling prevent unbounded growth; do not enable this on production
+until a reader-safe, job-aware cleanup and the remaining integration are ready.
+
 Required environment variables: `OW_DEDUP_SOCKET`, `OW_DEDUP_SOURCE_ROOT`,
 `OW_DEDUP_STAGING_ROOT`, `OW_DEDUP_DATABASE_URL`, `OW_DEDUP_DATABASE_NAME`,
 `OW_DEDUP_S3_ENDPOINT`, `OW_DEDUP_S3_BUCKET`, `OW_DEDUP_S3_REGION`,

@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod api;
+mod incoming;
 mod settings;
 mod worker;
 
@@ -153,7 +154,19 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let listener = UnixListener::bind(&settings.socket)?;
     std::fs::set_permissions(&settings.socket, std::fs::Permissions::from_mode(0o600))?;
     let lookup_pool = queue.read_pool();
-    let router = api::router(queue);
+    let incoming = settings
+        .incoming_limit
+        .map(|limit| {
+            incoming::Incoming::open(
+                &settings.source_root,
+                limit,
+                settings.max_source,
+                settings.disk_reserve,
+            )
+        })
+        .transpose()?
+        .map(Arc::new);
+    let router = api::router(queue, incoming);
     let worker = worker::worker_loop(worker, lookup_pool, settings, store, bucket);
     tokio::select! {
         result = worker => result,

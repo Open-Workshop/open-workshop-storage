@@ -22,6 +22,8 @@ pub struct Settings {
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
     pub s3_checksum_verified: bool,
+    /// Opt-in capacity for incoming uploads; None keeps migration mode unchanged.
+    pub incoming_limit: Option<u64>,
 }
 
 impl Settings {
@@ -83,14 +85,23 @@ impl Settings {
                 Ok("readback") | Err(std::env::VarError::NotPresent) => false,
                 _ => anyhow::bail!("OW_DEDUP_S3_VERIFY_MODE must be readback or checksum"),
             },
+            incoming_limit: match std::env::var("OW_DEDUP_INCOMING_LIMIT_BYTES") {
+                Ok(value) => Some(value.parse()?),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(error) => return Err(error.into()),
+            },
         };
         if settings.s3_timeout_seconds == 0
             || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
             || settings.max_source == 0
             || settings.max_unpacked == 0
+            || settings.incoming_limit == Some(0)
         {
             anyhow::bail!("dedup limits must be nonzero");
+        }
+        if settings.incoming_limit.is_some() && settings.source_root != settings.file_source_root {
+            anyhow::bail!("incoming uploads require the same archive and file source root");
         }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");
