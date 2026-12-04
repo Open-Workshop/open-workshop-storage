@@ -29,7 +29,7 @@ use open_workshop_storage::loader::dedup::{
     staging::Staging,
 };
 use open_workshop_storage::shared::dedup_format::{
-    prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
+    prepare_file, ArchiveFile, ArchiveManifest, ArchiveSymlink, ChunkParams,
 };
 
 /// Opt-in: use a database dedicated to this test, never a production catalog.
@@ -119,7 +119,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 2,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -132,7 +132,12 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         }],
         directories: vec![],
         directory_metadata: vec![],
-        symlinks: vec![],
+        symlinks: vec![ArchiveSymlink {
+            path: "data/link.txt".into(),
+            target: b"test.txt".to_vec(),
+            unix_mode: 0o120777,
+            zip_datetime: [2026, 12, 3, 0, 0, 0],
+        }],
     };
     let key = format!("archive/mods/42/{}.zip", uuid::Uuid::new_v4());
     let id = queue
@@ -155,6 +160,18 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &IngestMetrics::default(),
     )
     .await?;
+    sqlx::query("UPDATE ow_dedup_archives SET logical_bytes=logical_bytes+1 WHERE object_key=?")
+        .bind(key.as_bytes())
+        .execute(&db)
+        .await?;
+    assert!(
+        catalog.archive(&key).await.is_err(),
+        "incorrect metadata must still be rejected"
+    );
+    sqlx::query("UPDATE ow_dedup_archives SET logical_bytes=logical_bytes-1 WHERE object_key=?")
+        .bind(key.as_bytes())
+        .execute(&db)
+        .await?;
     let resolved = catalog
         .archive(&key)
         .await?
@@ -273,13 +290,23 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let full = common::response_bytes(response).await;
     let decoded = zstd::stream::decode_all(Cursor::new(full.clone()))?;
     let mut downloaded = tar::Archive::new(Cursor::new(decoded));
-    let mut entry = downloaded
-        .entries()?
+    let mut entries = downloaded.entries()?;
+    let mut entry = entries
         .next()
         .ok_or_else(|| anyhow::anyhow!("empty HTTP archive"))??;
     let mut downloaded_content = Vec::new();
     entry.read_to_end(&mut downloaded_content)?;
     assert_eq!(downloaded_content, source);
+    drop(entry);
+    let link = entries
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing symlink"))??;
+    assert_eq!(link.path_bytes().as_ref(), b"data/link.txt");
+    assert_eq!(
+        link.link_name_bytes().as_deref(),
+        Some(b"test.txt".as_slice())
+    );
+    assert!(link.header().entry_type().is_symlink());
     let partial = common::call_with_headers(
         &app,
         Method::GET,

@@ -184,6 +184,14 @@ impl Catalog {
                 .ok_or_else(|| anyhow::anyhow!("archive length overflow"))?;
             ids.extend(file.content.chunks.iter().map(|chunk| chunk.id));
         }
+        // Loader records the original ZIP payload of symbolic links in the
+        // archive's logical byte count, even though TAR stores the target in
+        // the link header rather than as an ordinary file body.
+        for link in &manifest.symlinks {
+            logical_bytes = logical_bytes
+                .checked_add(link.target.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("archive length overflow"))?;
+        }
         if logical_bytes != expected_logical {
             anyhow::bail!("archive size disagrees with catalog");
         }
