@@ -69,6 +69,19 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
                 {
                     return StatusCode::FORBIDDEN;
                 }
+                if claims
+                    .as_ref()
+                    .and_then(|p| p.get("status"))
+                    .and_then(|v| v.as_str())
+                    == Some("failed")
+                    && claims
+                        .as_ref()
+                        .and_then(|p| p.get("reason"))
+                        .and_then(|v| v.as_str())
+                        != Some("processing_failed")
+                {
+                    return StatusCode::FORBIDDEN;
+                }
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     StatusCode::SERVICE_UNAVAILABLE
                 } else {
@@ -101,6 +114,55 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .iter()
         .any(|e| e.id == event.id));
     assert!(queue.result(&id.to_string()).await?.is_some());
+    let failed = uuid::Uuid::new_v4();
+    let failed_receipt = incoming
+        .put_registered(&queue, failed, 3, Body::from("bad"))
+        .await?;
+    let failed_key = format!("prepared/archive/{failed}");
+    let failed_attrs = serde_json::json!({"upload":{"job_id":failed.simple().to_string(),"mod_id":42,"mode":"create"}});
+    queue
+        .enqueue_with_id(&failed_key, &failed_receipt.source, &failed_attrs, failed)
+        .await?;
+    queue.subscribe_notifications(&failed.to_string()).await?;
+    sqlx::query("UPDATE ow_dedup_jobs SET status='failed',attempts=1,error='private diagnostic',finished_at=CURRENT_TIMESTAMP(6) WHERE id=?").bind(failed.to_string()).execute(&db).await?;
+    let events = queue.pending_archive_uploads(20, "").await?;
+    let failure = events
+        .iter()
+        .find(|e| e.id == failed.to_string())
+        .ok_or_else(|| anyhow::anyhow!("failure event missing"))?;
+    assert!(queue
+        .retry_failed(&failed.to_string())
+        .await
+        .unwrap_err()
+        .is::<crate::loader::dedup::queue::NotificationPending>());
+    received.store(0, Ordering::SeqCst);
+    assert!(sender.deliver(failure).await.is_err());
+    assert!(root.join(&failed_receipt.source).exists());
+    sender.deliver(failure).await?;
+    assert!(
+        root.join(&failed_receipt.source).exists(),
+        "failed source remains available for review"
+    );
+    assert!(!queue
+        .pending_archive_uploads(20, "")
+        .await?
+        .iter()
+        .any(|e| e.id == failure.id));
+    assert!(queue
+        .retry_failed(&failed.to_string())
+        .await
+        .unwrap_err()
+        .is::<crate::loader::dedup::queue::UploadFailureReported>());
+    assert_eq!(queue.abandon_failed(&failed.to_string()).await?, Some(true));
+    incoming.release(&queue, failed).await?;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(failed.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(failed.to_string())
+        .execute(&db)
+        .await?;
     server.abort();
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(id.to_string())

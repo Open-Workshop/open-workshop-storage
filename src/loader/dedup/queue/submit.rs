@@ -352,6 +352,22 @@ impl Queue {
         if abandoned != 0 {
             return Err(JobAbandoned.into());
         }
+        // A callback sender may be delivering this terminal failure. Do not
+        // let a manual retry overtake it and later mark the new run failed in
+        // Manager. Unsubscribed jobs keep their existing retry behavior.
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_job_notifications n INNER JOIN ow_dedup_jobs j ON j.id=n.job_id WHERE j.id=? AND j.status='failed' AND (n.ack_attempt IS NULL OR n.ack_attempt<>j.attempts OR n.ack_status<>'failed')")
+            .bind(id).fetch_one(&mut *tx).await?;
+        if pending != 0 {
+            return Err(NotificationPending.into());
+        }
+        // Once Manager durably records an upload failure it considers that
+        // upload terminal. A subsequent submission needs a new Manager job;
+        // silently retrying this storage job would produce a rejected success.
+        let reported: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_job_notifications n INNER JOIN ow_dedup_jobs j ON j.id=n.job_id WHERE j.id=? AND j.status='failed' AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL AND n.ack_attempt=j.attempts AND n.ack_status='failed'")
+            .bind(id).fetch_one(&mut *tx).await?;
+        if reported != 0 {
+            return Err(UploadFailureReported.into());
+        }
         sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
             .bind(id).execute(&mut *tx).await?;
         tx.commit().await?;

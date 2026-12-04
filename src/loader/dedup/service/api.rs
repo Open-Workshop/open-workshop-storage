@@ -512,6 +512,12 @@ async fn retry_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> im
         Err(err) if err.is::<crate::loader::dedup::queue::JobAbandoned>() => {
             StatusCode::CONFLICT.into_response()
         }
+        Err(err) if err.is::<crate::loader::dedup::queue::NotificationPending>() => {
+            StatusCode::CONFLICT.into_response()
+        }
+        Err(err) if err.is::<crate::loader::dedup::queue::UploadFailureReported>() => {
+            StatusCode::CONFLICT.into_response()
+        }
         Err(err) => {
             tracing::warn!(error=%err, "dedup retry failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

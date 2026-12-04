@@ -1,4 +1,4 @@
-//! Opt-in delivery of successful archive uploads to Manager.
+//! Opt-in delivery of archive upload outcomes to Manager.
 use super::*;
 use crate::loader::dedup::queue::JobNotification;
 use crate::shared::{auth, config::AppConfig, http_client::build_hyper_client};
@@ -59,7 +59,8 @@ impl Sender {
             .get(&event.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("upload job missing"))?;
-        if job.status != "complete"
+        if !matches!(job.status.as_str(), "complete" | "failed")
+            || job.status != event.status
             || job.attempts != event.attempt
             || job.operation != "ingest"
             || job.object_key != event.object_key
@@ -88,24 +89,32 @@ impl Sender {
             .and_then(serde_json::Value::as_str)
             .filter(|v| matches!(*v, "create" | "replace"))
             .ok_or_else(|| anyhow::anyhow!("upload mode missing"))?;
-        let result = event
-            .result
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("upload result missing"))?;
-        if result["kind"] != "archive"
-            || result["operation"] != "ingest"
-            || result["object_key"] != job.object_key
-        {
-            anyhow::bail!("upload result mismatch");
-        }
-        let size = result["source_bytes"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("upload size missing"))?;
-        let logical = result["logical_bytes"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("logical size missing"))?;
-        let value = serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"success", "mod_id":mod_id,
-            "mode":mode,"pack_format":"zip","bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"});
+        let value = if job.status == "complete" {
+            let result = event
+                .result
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("upload result missing"))?;
+            if result["kind"] != "archive"
+                || result["operation"] != "ingest"
+                || result["object_key"] != job.object_key
+            {
+                anyhow::bail!("upload result mismatch");
+            }
+            let size = result["source_bytes"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("upload size missing"))?;
+            let logical = result["logical_bytes"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("logical size missing"))?;
+            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"success", "mod_id":mod_id,
+                "mode":mode,"pack_format":"zip","bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"})
+        } else {
+            // Internal errors can contain paths and other diagnostic details;
+            // Manager receives a stable reason, while the private job retains
+            // the complete error for an operator.
+            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"failed", "mod_id":mod_id,
+                "mode":mode,"pack_format":"zip","reason":"processing_failed","storage_layout":"dedup-v1"})
+        };
         let payload = value
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("invalid callback payload"))?;
@@ -135,7 +144,9 @@ impl Sender {
         }
         // If a crash occurs between these steps, Manager returns success for
         // the repeated callback and release is idempotent on its tombstone.
-        self.incoming.release(&self.queue, internal_id).await?;
+        if job.status == "complete" {
+            self.incoming.release(&self.queue, internal_id).await?;
+        }
         match self
             .queue
             .acknowledge_notification(&event.id, event.attempt, &event.status)

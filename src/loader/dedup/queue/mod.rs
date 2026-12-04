@@ -36,6 +36,14 @@ pub struct StoragePaused;
 #[error("abandoned jobs cannot be retried")]
 pub struct JobAbandoned;
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed job notification must be acknowledged before retry")]
+pub struct NotificationPending;
+
+#[derive(Debug, thiserror::Error)]
+#[error("upload failure was reported to Manager; create a new upload")]
+pub struct UploadFailureReported;
+
 #[derive(serde::Serialize)]
 pub struct StorageStats {
     pub archives: u64,

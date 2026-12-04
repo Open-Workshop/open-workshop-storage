@@ -64,6 +64,12 @@ async fn notifications_survive_retries_and_require_matching_ack() -> anyhow::Res
         queue.acknowledge_notification(&id, 1, "failed").await?,
         NotificationAck::Changed
     );
+    let error = queue.retry_failed(&id).await.unwrap_err();
+    assert!(error.is::<open_workshop_storage::loader::dedup::queue::NotificationPending>());
+    assert_eq!(
+        queue.acknowledge_notification(&id, 2, "failed").await?,
+        NotificationAck::Acknowledged
+    );
     queue.retry_failed(&id).await?;
     assert_eq!(worker.next().await?.unwrap().id, id);
     worker.finish(&id, None).await?;

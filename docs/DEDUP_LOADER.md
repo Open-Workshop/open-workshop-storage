@@ -32,8 +32,9 @@ with `DELETE /jobs/{id}/notification` and JSON `{ "attempt": N, "status":
 "complete" | "failed" }`. A stale acknowledgement after a retry returns 409;
 duplicate acknowledgements succeed. Successful outcomes are delivered only if
 the transactional result exists. Failed outcomes contain the job error and a
-later retry can generate a new notification; starting a retry supersedes any
-unacknowledged failure from the previous attempt. While the job remains in the
+later retry can generate a new notification; a subscribed failure must be
+acknowledged before retry. For a Manager upload, a failure acknowledged by
+Manager is terminal and a new upload job is required. While the job remains in the
 same terminal state it is returned until acknowledged, so the consumer must be
 idempotent and only acknowledge after its own durable commit.
 This opt-in feed is for one trusted consumer on the private socket; it does not
@@ -75,12 +76,12 @@ for the legacy upload endpoint. Do not enable it until those pieces and the
 proxy configuration are verified together.
 
 `OW_DEDUP_MANAGER_CALLBACKS=1` separately enables a retrying sender for
-successful subscribed archive uploads. It signs each notification for Manager,
+subscribed archive upload outcomes. It signs each notification for Manager,
 keeps it pending on timeout or non-2xx response, and only releases the source
-and acknowledges after Manager accepts the result. The callback address must
-use HTTPS or loopback HTTP. This sender does not yet report failed jobs; those
-remain available through the private notifications API. A future complete
-integration must handle failures and progress before enabling this in use.
+and acknowledges after Manager accepts the result. Failed source files remain
+available for review until explicitly abandoned and released. The callback
+address must use HTTPS or loopback HTTP. A future complete integration must
+handle progress and images before enabling this in use.
 
 When enabled, `POST /transfer/move` also accepts the existing Manager form and
 validates its management token. For archives it binds the destination and

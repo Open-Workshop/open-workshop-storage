@@ -45,8 +45,8 @@ impl Queue {
         self.pending_notifications_filtered(limit, false, "").await
     }
 
-    /// The built-in Manager sender handles only successful archive uploads.
-    /// Other subscribers and failed jobs remain available through the private API.
+    /// Select only subscribed archive uploads for the built-in Manager sender.
+    /// Other subscribers remain available through the private API.
     pub(crate) async fn pending_archive_uploads(
         &self,
         limit: u32,
@@ -65,7 +65,7 @@ impl Queue {
         if !(1..=100).contains(&limit) {
             anyhow::bail!("notification limit must be 1..100");
         }
-        let rows = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id,CAST(j.status AS CHAR) AS status,j.attempts,j.object_key,CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error,CAST(r.result AS CHAR CHARACTER SET utf8mb4) AS result,COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_job_notifications n INNER JOIN ow_dedup_jobs j ON j.id=n.job_id LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status IN ('complete','failed') AND (j.status='failed' OR r.job_id IS NOT NULL) AND (n.ack_attempt IS NULL OR n.ack_attempt<>j.attempts OR n.ack_status<>j.status) AND (?=0 OR (j.status='complete' AND o.job_id IS NULL AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL AND j.id>?)) ORDER BY j.id LIMIT ?")
+        let rows = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id,CAST(j.status AS CHAR) AS status,j.attempts,j.object_key,CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error,CAST(r.result AS CHAR CHARACTER SET utf8mb4) AS result,COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_job_notifications n INNER JOIN ow_dedup_jobs j ON j.id=n.job_id LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status IN ('complete','failed') AND (j.status='failed' OR r.job_id IS NOT NULL) AND (n.ack_attempt IS NULL OR n.ack_attempt<>j.attempts OR n.ack_status<>j.status) AND (?=0 OR (o.job_id IS NULL AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL AND j.id>?)) ORDER BY j.id LIMIT ?")
             .bind(only_archive_uploads).bind(after).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
