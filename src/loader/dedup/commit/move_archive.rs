@@ -6,21 +6,7 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
     if job.status != "running" || job.operation != "move_archive" {
         anyhow::bail!("expected a running archive move job");
     }
-    let prepared = job
-        .source
-        .strip_prefix("prepared/archive/")
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .is_some_and(|id| job.source == format!("prepared/archive/{id}"));
-    if !prepared
-        || !job.object_key.starts_with("archive/")
-        || job.object_key.len() > 512
-        || job.object_key.contains('\\')
-        || job.object_key.contains('\0')
-        || job
-            .object_key
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
-    {
+    if !crate::loader::dedup::queue::valid_move_keys(&job.operation, &job.source, &job.object_key) {
         anyhow::bail!("invalid prepared archive or destination");
     }
     let replace = job

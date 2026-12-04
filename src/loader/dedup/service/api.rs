@@ -217,6 +217,32 @@ async fn enqueue_archive_move(
     }
 }
 
+async fn enqueue_file_move(
+    State(api): State<Api>,
+    Json(req): Json<MoveArchiveRequest>,
+) -> impl IntoResponse {
+    match api
+        .queue
+        .enqueue_file_move(
+            &req.source,
+            &req.object_key,
+            req.replace,
+            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+        )
+        .await
+    {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!(Accepted { id })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "file move enqueue failed");
+            queue_error(&err)
+        }
+    }
+}
+
 async fn enqueue_delete(
     State(api): State<Api>,
     Json(req): Json<DeleteRequest>,
@@ -483,6 +509,7 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
         .route("/jobs/archive/move", post(enqueue_archive_move))
         .route("/jobs/replace", post(enqueue_replace))
         .route("/jobs/files/{operation}", post(enqueue_file_job))
+        .route("/jobs/files/move", post(enqueue_file_move))
         .route("/jobs/files/delete", post(enqueue_file_delete))
         .route("/stats/games", get(get_game_stats))
         .with_state(Api { queue, incoming })

@@ -170,6 +170,10 @@ name = "dedup_whole_integration"
 path = "tests/integration/loader/dedup/dedup_whole_integration.rs"
 
 [[test]]
+name = "dedup_file_move_integration"
+path = "tests/integration/loader/dedup/dedup_file_move_integration.rs"
+
+[[test]]
 name = "dedup_whole_transfer_integration"
 path = "tests/integration/loader/dedup/dedup_whole_transfer_integration.rs"
 

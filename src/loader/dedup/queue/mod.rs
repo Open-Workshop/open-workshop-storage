@@ -89,6 +89,29 @@ mod worker;
 pub(crate) use incoming::incoming_id;
 pub(crate) use incoming::IncomingRegistryError;
 
+/// Prepared keys are deliberately outside the Distributor's public namespaces.
+pub(crate) fn valid_move_keys(operation: &str, source: &str, destination: &str) -> bool {
+    let (source_prefix, destination_prefixes): (&str, &[&str]) = match operation {
+        "move_archive" => ("prepared/archive/", &["archive/"]),
+        "move_file" => ("prepared/file/", &["resource/", "avatar/"]),
+        _ => return false,
+    };
+    let prepared = source
+        .strip_prefix(source_prefix)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .is_some_and(|id| source == format!("{source_prefix}{id}"));
+    prepared
+        && destination_prefixes
+            .iter()
+            .any(|prefix| destination.starts_with(prefix))
+        && destination.len() <= 512
+        && !destination.contains('\\')
+        && !destination.contains('\0')
+        && !destination
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+}
+
 /// Store the immutable outcome in the same transaction that publishes data.
 pub(crate) async fn record_result(
     tx: &mut sqlx::Transaction<'_, MySql>,

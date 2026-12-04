@@ -165,7 +165,10 @@ pub(super) async fn worker_loop(
             }
             continue;
         }
-        if matches!(job.operation.as_str(), "delete" | "move_archive") {
+        if matches!(
+            job.operation.as_str(),
+            "delete" | "move_archive" | "move_file"
+        ) {
             // Preserve queue order: no earlier prepared write may commit after
             // this delete. On backend trouble retry the delete as well.
             let deferred = flush_staged(
@@ -186,8 +189,10 @@ pub(super) async fn worker_loop(
             }
             let result = if job.operation == "delete" {
                 commit_delete(&mut worker, &job).await.map(|_| ())
-            } else {
+            } else if job.operation == "move_archive" {
                 commit_archive_move(&mut worker, &job).await
+            } else {
+                commit_file_move(&mut worker, &job).await
             };
             match result {
                 Ok(()) => {

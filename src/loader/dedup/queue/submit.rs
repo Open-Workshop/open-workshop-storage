@@ -268,20 +268,31 @@ impl Queue {
         replace: bool,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
-        let prepared = source
-            .strip_prefix("prepared/archive/")
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .is_some_and(|id| source == format!("prepared/archive/{id}"));
-        if !prepared
-            || !destination.starts_with("archive/")
-            || destination.len() > 512
-            || destination.contains('\\')
-            || destination.contains('\0')
-            || destination
-                .split('/')
-                .any(|p| p.is_empty() || p == "." || p == "..")
-        {
-            anyhow::bail!("invalid prepared archive or destination");
+        self.enqueue_move("move_archive", source, destination, replace, request_id)
+            .await
+    }
+
+    pub async fn enqueue_file_move(
+        &self,
+        source: &str,
+        destination: &str,
+        replace: bool,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        self.enqueue_move("move_file", source, destination, replace, request_id)
+            .await
+    }
+
+    async fn enqueue_move(
+        &self,
+        kind: &str,
+        source: &str,
+        destination: &str,
+        replace: bool,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if !super::valid_move_keys(kind, source, destination) {
+            anyhow::bail!("invalid prepared object or destination");
         }
         let attrs = serde_json::json!({"replace": replace});
         let id = request_id.to_string();
@@ -296,7 +307,7 @@ impl Queue {
             if key != destination.as_bytes()
                 || stored_source != source.as_bytes()
                 || serde_json::from_str::<serde_json::Value>(&stored_attrs)? != attrs
-                || operation.as_deref() != Some("move_archive")
+                || operation.as_deref() != Some(kind)
             {
                 anyhow::bail!("request ID already belongs to a different job");
             }
@@ -310,12 +321,11 @@ impl Queue {
             .bind(attrs.to_string())
             .execute(&mut *tx)
             .await?;
-            sqlx::query(
-                "INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'move_archive')",
-            )
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,?)")
+                .bind(&id)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(id)

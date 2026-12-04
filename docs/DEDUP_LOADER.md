@@ -37,6 +37,13 @@ The result reports original ZIP and uncompressed sizes, not the generated
 `.tar.zst` download size. This primitive is not yet a public upload endpoint or
 an acknowledgement from Manager.
 
+Whole resources use the same two-step flow under `prepared/file/{uuid}` and
+`POST /jobs/files/move`, with `resource/` or `avatar/` as destination. Promotion
+switches the verified immutable S3 version in MySQL without uploading it again.
+On replacement the old S3 version is retired, not deleted, so already-issued
+download links remain usable until they expire. Create and replace have the
+same explicit destination preconditions as archive promotion.
+
 ## Incoming files (experimental)
 
 `OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area

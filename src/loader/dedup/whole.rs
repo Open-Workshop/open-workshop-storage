@@ -8,6 +8,9 @@
 use crate::loader::dedup::queue::{Job, Worker};
 use sqlx::{Acquire, MySql, Row, Transaction};
 
+mod move_file;
+pub use move_file::commit_file_move;
+
 fn validate_write_job(job: &Job) -> anyhow::Result<()> {
     if job.status != "running" || !matches!(job.operation.as_str(), "put_file" | "replace_file") {
         anyhow::bail!("expected a running whole-file write job");

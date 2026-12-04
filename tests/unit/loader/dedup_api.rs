@@ -580,7 +580,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         )
         .await?;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let whole_key = format!("resource/mods/42/{whole}.webp");
+    let whole_key = format!("prepared/file/{whole}");
     let whole_payload = serde_json::json!({"object_key":whole_key,"source":format!(".ow-incoming/{whole}"),"request_id":whole});
     let response = app
         .clone()
@@ -621,6 +621,49 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     assert_eq!(
         queue.result(&whole.to_string()).await?.unwrap()["size_bytes"],
         whole_bytes.len()
+    );
+    let move_whole_id = uuid::Uuid::new_v4();
+    let whole_destination = format!("resource/mods/42/{whole}.webp");
+    let move_payload = serde_json::json!({"source": whole_key,"object_key":whole_destination,"replace":false,"request_id":move_whole_id});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs/files/move")
+                .header("content-type", "application/json")
+                .body(Body::from(move_payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&move_whole_id.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("file move job vanished"))?;
+            if job.status == "complete" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "failed" {
+                anyhow::bail!("file move failed: {:?}", job.error);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(catalog.whole(&whole_key).await?.is_none());
+    let moved_whole = catalog
+        .whole(&whole_destination)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("moved file missing"))?;
+    assert_eq!(
+        store
+            .get_range(
+                &object_store::path::Path::from(moved_whole.key),
+                0..moved_whole.size
+            )
+            .await?
+            .as_ref(),
+        whole_bytes
     );
     assert_eq!(
         app.clone()

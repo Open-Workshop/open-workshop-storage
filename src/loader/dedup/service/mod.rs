@@ -34,7 +34,7 @@ use crate::{
     loader::dedup::experimental::{ArchiveManifest, ChunkParams},
     loader::dedup::queue::{Job, Queue, StoragePaused, Worker},
     loader::dedup::staging::{BufferedStaging, Staging},
-    loader::dedup::whole::{delete_file, publish_version, register_version},
+    loader::dedup::whole::{commit_file_move, delete_file, publish_version, register_version},
     loader::dedup::whole_transfer::{cleanup_abandoned_files, recover_multiparts, upload_verified},
 };
 
