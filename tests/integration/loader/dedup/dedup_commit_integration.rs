@@ -117,6 +117,12 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         put_ms + get_ms
     );
     assert_eq!(queue.get(&job_id).await?.unwrap().status, "complete");
+    let result = queue.result(&job_id).await?.unwrap();
+    assert_eq!(result["kind"], "archive");
+    assert_eq!(result["object_key"], key);
+    assert_eq!(result["source_bytes"], data.len() as u64);
+    assert_eq!(result["logical_bytes"], data.len() as u64);
+    assert_eq!(result["file_count"], 1);
     store.config_mut(|cfg| {
         cfg.wait_get_per_call = std::time::Duration::ZERO;
     });
@@ -231,6 +237,34 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         )
         .await?;
         assert_eq!(queue.get(&id).await?.unwrap().status, "complete");
+        let result = queue.result(&id).await?.unwrap();
+        assert_eq!(result["source_bytes"], 123);
+        assert_eq!(result["file_count"], if n == 1 { 2 } else { 1 });
+        if n == 1 {
+            // A new request for an already-published identical source also
+            // produces a durable outcome, without creating another archive.
+            let retry_id = queue
+                .enqueue(&key, "input.zip", &serde_json::json!({"game": 2}))
+                .await?;
+            let retry = worker.next().await?.expect("queued repeated ingest");
+            assert_eq!(retry.id, retry_id);
+            commit_archive(
+                &mut worker,
+                &store,
+                &retry,
+                &manifest,
+                [n; 32],
+                123,
+                &mut spool,
+                1024 * 1024,
+                &IngestMetrics::default(),
+            )
+            .await?;
+            let retry_result = queue.result(&retry_id).await?.unwrap();
+            assert_eq!(retry_result["already_present"], true);
+            assert_eq!(retry_result["file_count"], 2);
+            assert_eq!(queue.get(&retry_id).await?.unwrap().status, "complete");
+        }
         let row = sqlx::query("SELECT new_chunks,new_stored_bytes,source_bytes FROM ow_dedup_archives WHERE object_key=?")
             .bind(key.as_bytes()).fetch_one(&db).await?;
         assert_eq!(

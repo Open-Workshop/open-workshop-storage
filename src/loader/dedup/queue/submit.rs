@@ -1,6 +1,19 @@
 use super::*;
 
 impl Queue {
+    /// An absent result includes jobs created before result tracking existed.
+    pub async fn result(&self, id: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT CAST(result AS CHAR CHARACTER SET utf8mb4) FROM ow_dedup_job_results WHERE job_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|v| serde_json::from_str(&v).map_err(Into::into))
+            .transpose()
+    }
+
     pub async fn enqueue(
         &self,
         object_key: &str,

@@ -209,6 +209,7 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
         "absent objects delete idempotently"
     );
     assert_eq!(queue.get(&id).await?.unwrap().status, "complete");
+    assert_eq!(queue.result(&id).await?.unwrap()["removed"], false);
     assert_eq!(queue.enqueue_delete(&delete_key, delete_id).await?, id);
     worker.shutdown().await?;
 

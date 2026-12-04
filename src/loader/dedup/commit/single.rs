@@ -1,5 +1,13 @@
 use super::*;
 
+struct ExistingArchive {
+    source_sha256: Vec<u8>,
+    manifest: Vec<u8>,
+    source_bytes: u64,
+    logical_bytes: u64,
+    file_count: u64,
+}
+
 /// Immutable pack keys are registered in MySQL before upload. A crash can
 /// leave a pending pack, but cannot expose it as a committed archive.
 /// Chunks, archive metadata, pack state and job completion are published in
@@ -35,20 +43,39 @@ pub async fn commit_archive(
     }
     let blob = encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?;
     let manifest_bytes = blob.len() as u64;
-    let old: Option<(Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT source_sha256,manifest FROM ow_dedup_archives WHERE object_key=?")
+    let old: Option<ExistingArchive> =
+        sqlx::query("SELECT source_sha256,manifest,source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.object_key.as_bytes())
             .fetch_optional(&mut *worker.connection)
-            .await?;
+            .await?
+            .map(|row| -> Result<_, sqlx::Error> {
+                Ok(ExistingArchive {
+                    source_sha256: row.try_get("source_sha256")?,
+                    manifest: row.try_get("manifest")?,
+                    source_bytes: row.try_get("source_bytes")?,
+                    logical_bytes: row.try_get("logical_bytes")?,
+                    file_count: row.try_get("file_count")?,
+                })
+            })
+            .transpose()?;
     if job.operation == "replace" {
         if old.is_none() {
             anyhow::bail!("cannot replace an absent archive");
         }
-    } else if let Some((old_sha, _)) = &old {
-        if old_sha.as_slice() != source_sha256 {
+    } else if let Some(old) = &old {
+        if old.source_sha256.as_slice() != source_sha256 {
             anyhow::bail!("object key already exists with a different source");
         }
-        worker.finish(&job.id, None).await?;
+        worker
+            .finish_with_result(
+                &job.id,
+                &serde_json::json!({
+                    "version": 1, "kind": "archive", "operation": "ingest",
+                "object_key": job.object_key, "source_bytes": old.source_bytes,
+                "logical_bytes": old.logical_bytes, "file_count": old.file_count, "already_present": true
+                }),
+            )
+            .await?;
         return Ok(());
     }
     let mut ordered = Vec::new();
@@ -179,7 +206,10 @@ pub async fn commit_archive(
         .bind(job.object_key.as_bytes())
         .fetch_optional(&mut *tx)
         .await?;
-        let previous = &old.as_ref().expect("replacement precondition checked").1;
+        let previous = &old
+            .as_ref()
+            .expect("replacement precondition checked")
+            .manifest;
         if current.as_deref() != Some(previous.as_slice()) {
             anyhow::bail!("archive changed before replacement commit");
         }
@@ -248,6 +278,17 @@ pub async fn commit_archive(
         .bind(job.object_key.as_bytes()).bind(metrics.lookup.batches).bind(metrics.lookup.chunks)
         .bind(metrics.lookup.existing_chunks).bind(metrics.lookup.existing_plain_bytes).bind(metrics.lookup.elapsed_ms)
         .execute(&mut *tx).await?;
+    crate::loader::dedup::queue::record_result(
+        &mut tx,
+        &job.id,
+        &serde_json::json!({
+            "version": 1, "kind": "archive", "operation": job.operation,
+            "object_key": job.object_key, "source_bytes": source_bytes,
+            "logical_bytes": logical, "file_count": manifest.files.len() + manifest.symlinks.len(),
+            "already_present": false
+        }),
+    )
+    .await?;
     let result = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
         .bind(&job.id).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {

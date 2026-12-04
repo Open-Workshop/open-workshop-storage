@@ -81,6 +81,20 @@ mod stats;
 mod submit;
 mod worker;
 
+/// Store the immutable outcome in the same transaction that publishes data.
+pub(crate) async fn record_result(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    job_id: &str,
+    result: &serde_json::Value,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO ow_dedup_job_results (job_id,result) VALUES (?,?)")
+        .bind(job_id)
+        .bind(result.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
     Ok(Job {
         id: row.try_get("id")?,

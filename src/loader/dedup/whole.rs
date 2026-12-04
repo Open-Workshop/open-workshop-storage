@@ -257,12 +257,13 @@ pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> 
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
     let result: anyhow::Result<()> = async {
-        let version = sqlx::query("SELECT CAST(job_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS job_id,CAST(state AS CHAR) AS state,verified_at IS NOT NULL AS verified FROM ow_dedup_file_versions WHERE id=? FOR UPDATE")
+        let version = sqlx::query("SELECT CAST(job_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS job_id,CAST(state AS CHAR) AS state,verified_at IS NOT NULL AS verified,size_bytes FROM ow_dedup_file_versions WHERE id=? FOR UPDATE")
             .bind(id.as_bytes().to_vec()).fetch_optional(&mut *tx).await?
             .ok_or_else(|| anyhow::anyhow!("unknown file version"))?;
         let owner: String = version.try_get("job_id")?;
         let state: String = version.try_get("state")?;
         let verified: i8 = version.try_get("verified")?;
+        let size_bytes: u64 = version.try_get("size_bytes")?;
         if owner != job.id || state != "pending" || verified == 0 { anyhow::bail!("file version is not verified for this job"); }
         let uploads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_file_uploads WHERE version_id=?")
             .bind(id.as_bytes().to_vec()).fetch_one(&mut *tx).await?;
@@ -288,6 +289,11 @@ pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> 
         let changed = sqlx::query("UPDATE ow_dedup_file_versions SET state='live' WHERE id=? AND state='pending' AND verified_at IS NOT NULL")
             .bind(id.as_bytes().to_vec()).execute(&mut *tx).await?.rows_affected();
         if changed != 1 { anyhow::bail!("file version changed before publish"); }
+        crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
+            "version": 1, "kind": "file", "operation": job.operation,
+            "object_key": job.object_key, "size_bytes": size_bytes,
+            "object_version": id.to_string()
+        })).await?;
         finish_job(&mut tx, job).await?;
         Ok(())
     }.await;
@@ -327,6 +333,10 @@ pub async fn delete_file(worker: &mut Worker, job: &Job) -> anyhow::Result<bool>
             if archive != 0 { anyhow::bail!("logical key belongs to an archive"); }
             false
         };
+        crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
+            "version": 1, "kind": "file", "operation": "delete_file",
+            "object_key": job.object_key, "removed": removed
+        })).await?;
         finish_job(&mut tx, job).await?;
         Ok(removed)
     }.await;

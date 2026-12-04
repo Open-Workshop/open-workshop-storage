@@ -16,6 +16,14 @@ An optional UUID `request_id` makes job submission idempotent. `/stats/games`
 groups by the `game` attribute; newly stored bytes are attributed to the game
 that introduced the blocks first, so this is not independent per-game savings.
 
+Newly completed storage operations also expose an immutable JSON outcome at
+`GET /jobs/{id}/result`. The result and publication commit together, so a client
+can reconcile a lost response after a restart, replacement or deletion. Archive
+results distinguish original `source_bytes` from unpacked `logical_bytes`;
+neither is the size of the generated download. Older jobs may have no result,
+and a missing result must not be interpreted as a successful publication.
+This is an internal building block, not yet the Manager upload integration.
+
 Required environment variables: `OW_DEDUP_SOCKET`, `OW_DEDUP_SOURCE_ROOT`,
 `OW_DEDUP_STAGING_ROOT`, `OW_DEDUP_DATABASE_URL`, `OW_DEDUP_DATABASE_NAME`,
 `OW_DEDUP_S3_ENDPOINT`, `OW_DEDUP_S3_BUCKET`, `OW_DEDUP_S3_REGION`,

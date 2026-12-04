@@ -56,6 +56,7 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         "unverified data is not published"
     );
     assert_eq!(queue.get(&first.id).await?.unwrap().status, "running");
+    assert!(queue.result(&first.id).await?.is_none());
     record_multipart(&mut worker, &first, old_id, "upload-id-1").await?;
     record_multipart(&mut worker, &first, old_id, "upload-id-1").await?;
     assert!(
@@ -93,6 +94,9 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     assert_eq!(forged_count, 0, "job mismatch rolls back the file mapping");
     publish_version(&mut worker, &first, old_id).await?;
     assert_eq!(queue.get(&first.id).await?.unwrap().status, "complete");
+    let first_result = queue.result(&first.id).await?.unwrap();
+    assert_eq!(first_result["object_version"], old_id.to_string());
+    assert_eq!(first_result["size_bytes"], 42);
     let row = sqlx::query("SELECT f.version_id,CAST(v.state AS CHAR) AS state,v.size_bytes FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE f.object_key=?")
         .bind(key.as_bytes()).fetch_one(&db).await?;
     assert_eq!(row.try_get::<Vec<u8>, _>("version_id")?, old_id.as_bytes());
@@ -180,6 +184,10 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     );
     mark_verified(&mut worker, &replacement, new_id).await?;
     publish_version(&mut worker, &replacement, new_id).await?;
+    assert_eq!(
+        queue.result(&replacement.id).await?.unwrap()["size_bytes"],
+        80
+    );
     let current: Vec<u8> =
         sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=?")
             .bind(key.as_bytes())
@@ -209,6 +217,8 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     assert_eq!(delete.id, delete_id);
     assert!(delete_file(&mut worker, &delete).await?);
     assert_eq!(queue.get(&delete.id).await?.unwrap().status, "complete");
+    assert_eq!(queue.result(&delete.id).await?.unwrap()["removed"], true);
+    assert_eq!(queue.result(&first.id).await?.unwrap(), first_result);
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
             .bind(key.as_bytes())
@@ -235,6 +245,7 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     let repeated = worker.next().await?.unwrap();
     assert_eq!(repeated.id, repeated_id);
     assert!(!delete_file(&mut worker, &repeated).await?);
+    assert_eq!(queue.result(&repeated.id).await?.unwrap()["removed"], false);
     assert_eq!(queue.get(&repeated.id).await?.unwrap().status, "complete");
     let archive_key = format!("whole-test/archive-{}", uuid::Uuid::new_v4());
     let archive_job_id = queue

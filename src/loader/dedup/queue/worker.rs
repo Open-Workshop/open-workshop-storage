@@ -163,6 +163,28 @@ impl Worker {
         Ok(())
     }
 
+    /// Complete a successful no-op ingest and persist its result atomically.
+    pub(crate) async fn finish_with_result(
+        &mut self,
+        id: &str,
+        result: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.connection.begin().await?;
+        super::record_result(&mut tx, id, result).await?;
+        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',error=NULL,finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
+            .bind(id).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            anyhow::bail!("job is not running");
+        }
+        let changed = sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
+            .bind(id).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            anyhow::bail!("job attempt is not running");
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn defer(&mut self, id: &str, reason: &str) -> anyhow::Result<()> {
         let mut tx = self.connection.begin().await?;
         let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running'")

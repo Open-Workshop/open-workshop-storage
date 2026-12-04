@@ -143,6 +143,8 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
         },
     ];
     commit_batch(&mut worker, &store, &mut items, 1024 * 1024).await?;
+    assert_eq!(queue.result(&id1).await?.unwrap()["source_bytes"], 12);
+    assert_eq!(queue.result(&id2).await?.unwrap()["source_bytes"], 13);
     for (id, references) in [(existing_id, 3u64), (shared_id, 2u64)] {
         let actual: u64 =
             sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE digest=?")
@@ -241,6 +243,7 @@ async fn corrupt_batch_does_not_publish_any_archive() -> anyhow::Result<()> {
     );
     for job in [&job1, &job2] {
         assert_eq!(queue.get(&job.id).await?.unwrap().status, "running");
+        assert!(queue.result(&job.id).await?.is_none());
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
                 .bind(job.object_key.as_bytes())
@@ -362,6 +365,7 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
     assert!(error.chain().any(|e| e.is::<object_store::Error>()));
     for job in [&job1, &job2] {
         assert_eq!(queue.get(&job.id).await?.unwrap().status, "running");
+        assert!(queue.result(&job.id).await?.is_none());
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
                 .bind(job.object_key.as_bytes())

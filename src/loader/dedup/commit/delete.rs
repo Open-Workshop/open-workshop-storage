@@ -87,6 +87,10 @@ async fn delete_archive_transaction(
         false
     };
     if let Some(id) = job_id {
+        crate::loader::dedup::queue::record_result(&mut tx, id, &serde_json::json!({
+            "version": 1, "kind": "archive", "operation": "delete",
+            "object_key": object_key, "removed": removed
+        })).await?;
         let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
             .bind(id).execute(&mut *tx).await?.rows_affected();
         if changed != 1 { anyhow::bail!("delete job is not running"); }

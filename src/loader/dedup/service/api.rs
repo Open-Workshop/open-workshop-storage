@@ -194,6 +194,19 @@ async fn get_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl
         }
     }
 }
+async fn get_job_result(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match api.queue.result(&id).await {
+        Ok(Some(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup result lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
 async fn retry_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
     match api.queue.retry_failed(&id).await {
         // A completed or rapidly failed job can be observed if a retry's
@@ -243,6 +256,7 @@ pub(super) fn router(queue: Queue) -> Router {
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/jobs", post(enqueue))
         .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/result", get(get_job_result))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))

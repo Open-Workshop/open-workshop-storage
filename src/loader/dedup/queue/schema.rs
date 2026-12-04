@@ -62,6 +62,17 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // Results outlive the current logical object mapping. A caller can
+        // reconcile a lost response even after a later replacement or delete.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_job_results (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            result JSON NOT NULL,\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // An absent row means the original ingest operation. Keeping the
         // extension separate avoids rewriting the live queue during upgrade.
         sqlx::query(

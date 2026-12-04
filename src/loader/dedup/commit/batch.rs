@@ -307,6 +307,18 @@ pub async fn commit_batch(
             .bind(item.metrics.lookup.existing_chunks).bind(item.metrics.lookup.existing_plain_bytes).bind(item.metrics.lookup.elapsed_ms).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO ow_dedup_batch_items (object_key,batch_id,batch_reused_chunks,batch_reused_plain_bytes) VALUES (?,?,?,?)")
             .bind(item.job.object_key.as_bytes()).bind(batch_id.to_vec()).bind(stats.batch_reused_chunks).bind(stats.batch_reused_plain).execute(&mut *tx).await?;
+        crate::loader::dedup::queue::record_result(
+            &mut tx,
+            &item.job.id,
+            &serde_json::json!({
+                "version": 1, "kind": "archive", "operation": "ingest",
+                "object_key": item.job.object_key, "source_bytes": item.source_bytes,
+                "logical_bytes": stats.logical,
+                "file_count": item.manifest.files.len() + item.manifest.symlinks.len(),
+                "already_present": false
+            }),
+        )
+        .await?;
         if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
             .bind(&item.job.id).execute(&mut *tx).await?.rows_affected() != 1 {
             anyhow::bail!("batch job is not running");
