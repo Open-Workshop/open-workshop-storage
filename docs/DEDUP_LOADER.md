@@ -40,6 +40,12 @@ The returned path can be submitted to the existing job API. Loader compares
 the file against its registered size and SHA-256 before processing. After all
 jobs using it have completed with durable results, `DELETE /incoming/{id}`
 releases the file; queued, running, failed, or result-less jobs prevent release.
+An operator may explicitly abandon a failed job with `POST /jobs/{id}/abandon`;
+this is idempotent and never applies to queued, running or completed jobs.
+The job keeps its failed status and error and reports `abandoned: true`; it
+cannot be retried after abandonment. A shared source is releasable only when
+every job has either a durable success result or has been explicitly abandoned.
+Abandonment does not delete the source or any published object by itself.
 The database serializes new submissions against deletion. A tombstone prevents
 reuse of a released ID, and a repeated delete safely resumes after interruption;
 an identical job submission remains reconcilable after its source is gone.

@@ -88,6 +88,17 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // A failed job may be explicitly abandoned, without pretending that
+        // publication succeeded or discarding its error and attempt history.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_job_abandoned (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            abandoned_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // An absent row means the original ingest operation. Keeping the
         // extension separate avoids rewriting the live queue during upgrade.
         sqlx::query(

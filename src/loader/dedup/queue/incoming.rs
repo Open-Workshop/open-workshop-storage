@@ -99,7 +99,7 @@ impl Queue {
         }
         if state == "ready" {
             let source = format!(".ow-incoming/{id}");
-            let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id WHERE j.source=? AND (j.status<>'complete' OR r.job_id IS NULL)")
+            let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id LEFT JOIN ow_dedup_job_abandoned a ON a.job_id=j.id WHERE j.source=? AND NOT ((j.status='complete' AND r.job_id IS NOT NULL) OR (j.status='failed' AND a.job_id IS NOT NULL))")
                 .bind(source.as_bytes()).fetch_one(&mut *tx).await?;
             if used != 0 {
                 return Err(IncomingRegistryError::InUse);

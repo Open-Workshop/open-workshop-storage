@@ -126,7 +126,7 @@ impl Worker {
             return Ok(None);
         }
         let mut tx = self.connection.begin().await?;
-        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE")
+        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE")
             .fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.commit().await?;

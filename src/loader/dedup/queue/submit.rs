@@ -80,7 +80,7 @@ impl Queue {
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Option<Job>> {
-        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id = ?")
+        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(a.job_id IS NOT NULL AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id LEFT JOIN ow_dedup_job_abandoned a ON a.job_id=j.id WHERE j.id = ?")
             .bind(id).fetch_optional(&self.pool).await?;
         row.map(row_to_job).transpose()
     }
@@ -262,8 +262,51 @@ impl Queue {
     /// An explicit operator retry preserves the stable job ID and attempt
     /// history; it cannot change or republish a completed job.
     pub async fn retry_failed(&self, id: &str) -> anyhow::Result<Option<Job>> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT CAST(id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM ow_dedup_jobs WHERE id=? FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let abandoned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_job_abandoned WHERE job_id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if abandoned != 0 {
+            return Err(JobAbandoned.into());
+        }
         sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
-            .bind(id).execute(&self.pool).await?;
+            .bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         self.get(id).await
+    }
+
+    /// Explicitly retire a failed job. The row lock serializes this decision
+    /// with retries; active or successfully published jobs cannot be abandoned.
+    pub async fn abandon_failed(&self, id: &str) -> anyhow::Result<Option<bool>> {
+        let mut tx = self.pool.begin().await?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT CAST(status AS CHAR) FROM ow_dedup_jobs WHERE id=? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(status) = status else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        if status != "failed" {
+            tx.commit().await?;
+            return Ok(Some(false));
+        }
+        sqlx::query("INSERT INTO ow_dedup_job_abandoned(job_id) VALUES (?) ON DUPLICATE KEY UPDATE job_id=job_id")
+            .bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(true))
     }
 }

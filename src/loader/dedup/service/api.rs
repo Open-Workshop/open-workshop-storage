@@ -384,9 +384,23 @@ async fn retry_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> im
         )
             .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) if err.is::<crate::loader::dedup::queue::JobAbandoned>() => {
+            StatusCode::CONFLICT.into_response()
+        }
         Err(err) => {
             tracing::warn!(error=%err, "dedup retry failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+async fn abandon_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
+    match api.queue.abandon_failed(&id).await {
+        Ok(Some(true)) => StatusCode::NO_CONTENT,
+        Ok(Some(false)) => StatusCode::CONFLICT,
+        Ok(None) => StatusCode::NOT_FOUND,
+        Err(err) => {
+            tracing::warn!(error=%err, "dedup abandon failed");
+            StatusCode::SERVICE_UNAVAILABLE
         }
     }
 }
@@ -428,6 +442,7 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
             get(get_incoming).put(put_incoming).delete(delete_incoming),
         )
         .route("/jobs/{id}/retry", post(retry_job))
+        .route("/jobs/{id}/abandon", post(abandon_job))
         .route("/stats", get(get_stats))
         .route("/queue", get(get_queue_depth))
         .route("/jobs/delete", post(enqueue_delete))
@@ -441,3 +456,7 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
 #[cfg(test)]
 #[path = "../../../../tests/unit/loader/dedup_api.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/dedup_abandon.rs"]
+mod abandon_tests;

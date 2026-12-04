@@ -15,6 +15,7 @@ pub struct Job {
     pub object_key: String,
     pub source: String,
     pub status: String,
+    pub abandoned: bool,
     pub attempts: u32,
     pub error: Option<String>,
     pub attributes: serde_json::Value,
@@ -30,6 +31,10 @@ pub struct Worker {
 #[derive(Debug, thiserror::Error)]
 #[error("dedup processing paused because the database server is low on disk space")]
 pub struct StoragePaused;
+
+#[derive(Debug, thiserror::Error)]
+#[error("abandoned jobs cannot be retried")]
+pub struct JobAbandoned;
 
 #[derive(serde::Serialize)]
 pub struct StorageStats {
@@ -105,6 +110,7 @@ fn row_to_job(row: sqlx::mysql::MySqlRow) -> anyhow::Result<Job> {
         object_key: String::from_utf8(row.try_get("object_key")?)?,
         source: String::from_utf8(row.try_get("source")?)?,
         status: row.try_get("status")?,
+        abandoned: row.try_get::<i64, _>("abandoned")? != 0,
         attempts: row.try_get("attempts")?,
         error: row.try_get("error")?,
         attributes: serde_json::from_str(row.try_get("attributes")?)?,
