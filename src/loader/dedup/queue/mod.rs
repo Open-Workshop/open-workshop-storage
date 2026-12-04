@@ -82,12 +82,14 @@ pub struct QueueDepth {
 }
 
 mod incoming;
+mod notifications;
 mod schema;
 mod stats;
 mod submit;
 mod worker;
 pub(crate) use incoming::incoming_id;
 pub(crate) use incoming::IncomingRegistryError;
+pub use notifications::{JobNotification, NotificationAck};
 
 /// Prepared keys are deliberately outside the Distributor's public namespaces.
 pub(crate) fn valid_move_keys(operation: &str, source: &str, destination: &str) -> bool {

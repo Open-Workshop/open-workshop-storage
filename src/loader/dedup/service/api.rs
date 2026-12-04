@@ -433,6 +433,71 @@ async fn get_job_result(
         }
     }
 }
+
+#[derive(Deserialize)]
+struct NotificationQuery {
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct NotificationAckRequest {
+    attempt: u32,
+    status: String,
+}
+
+async fn subscribe_notification(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match api.queue.subscribe_notifications(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(error) => {
+            tracing::warn!(%error, "notification registration failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+async fn pending_notifications(
+    State(api): State<Api>,
+    axum::extract::Query(query): axum::extract::Query<NotificationQuery>,
+) -> axum::response::Response {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match api.queue.pending_notifications(limit).await {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "notification listing failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+async fn acknowledge_notification(
+    State(api): State<Api>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<NotificationAckRequest>,
+) -> impl IntoResponse {
+    if !matches!(req.status.as_str(), "complete" | "failed") {
+        return StatusCode::BAD_REQUEST;
+    }
+    match api
+        .queue
+        .acknowledge_notification(&id, req.attempt, &req.status)
+        .await
+    {
+        Ok(crate::loader::dedup::queue::NotificationAck::Acknowledged) => StatusCode::NO_CONTENT,
+        Ok(crate::loader::dedup::queue::NotificationAck::Missing) => StatusCode::NOT_FOUND,
+        Ok(crate::loader::dedup::queue::NotificationAck::Changed) => StatusCode::CONFLICT,
+        Err(error) => {
+            tracing::warn!(%error, "notification acknowledgement failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
 async fn retry_job(State(api): State<Api>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
     match api.queue.retry_failed(&id).await {
         // A completed or rapidly failed job can be observed if a retry's
@@ -498,6 +563,11 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/result", get(get_job_result))
         .route(
+            "/jobs/{id}/notification",
+            post(subscribe_notification).delete(acknowledge_notification),
+        )
+        .route("/notifications", get(pending_notifications))
+        .route(
             "/incoming/{id}",
             get(get_incoming).put(put_incoming).delete(delete_incoming),
         )
@@ -522,3 +592,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../../../../tests/unit/loader/dedup_abandon.rs"]
 mod abandon_tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/dedup_notifications_api.rs"]
+mod notification_tests;

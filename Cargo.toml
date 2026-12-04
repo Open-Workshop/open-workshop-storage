@@ -162,6 +162,10 @@ name = "dedup_queue_integration"
 path = "tests/integration/loader/dedup/dedup_queue_integration.rs"
 
 [[test]]
+name = "dedup_notification_integration"
+path = "tests/integration/loader/dedup/dedup_notification_integration.rs"
+
+[[test]]
 name = "dedup_staging"
 path = "tests/integration/loader/dedup/dedup_staging.rs"
 

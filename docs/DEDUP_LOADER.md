@@ -24,6 +24,21 @@ neither is the size of the generated download. Older jobs may have no result,
 and a missing result must not be interpreted as a successful publication.
 This is an internal building block, not yet the Manager upload integration.
 
+For a trusted integration client, `POST /jobs/{id}/notification` idempotently
+subscribes an existing job, even if it already finished. `GET /notifications`
+returns at most 50 pending terminal outcomes by default (limit 1–100). Reads do
+not consume outcomes. After durably processing one, the client acknowledges it
+with `DELETE /jobs/{id}/notification` and JSON `{ "attempt": N, "status":
+"complete" | "failed" }`. A stale acknowledgement after a retry returns 409;
+duplicate acknowledgements succeed. Successful outcomes are delivered only if
+the transactional result exists. Failed outcomes contain the job error and a
+later retry can generate a new notification; starting a retry supersedes any
+unacknowledged failure from the previous attempt. While the job remains in the
+same terminal state it is returned until acknowledged, so the consumer must be
+idempotent and only acknowledge after its own durable commit.
+This opt-in feed is for one trusted consumer on the private socket; it does not
+send callbacks, register jobs automatically, or change Manager yet.
+
 For a future two-step Manager upload, a prepared archive can be ingested under
 `prepared/archive/{uuid}` and then promoted with `POST /jobs/archive/move` on
 the private socket. The JSON body contains `source`, `object_key`, `replace`

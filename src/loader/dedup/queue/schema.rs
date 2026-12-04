@@ -88,6 +88,18 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // Only explicitly subscribed jobs participate: migration traffic must
+        // not create a second unbounded queue of application notifications.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_job_notifications (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            ack_attempt INT UNSIGNED NULL, ack_status ENUM('complete','failed') NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // A failed job may be explicitly abandoned, without pretending that
         // publication succeeded or discarding its error and attempt history.
         sqlx::query(
