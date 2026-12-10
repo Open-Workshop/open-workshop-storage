@@ -145,7 +145,7 @@ async fn only_a_complete_incoming_file_can_enter_the_durable_queue() -> anyhow::
     let root = std::env::temp_dir().join(format!("ow-incoming-api-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
-    let app = router(queue.clone(), Some(incoming.clone()));
+    let app = router(queue.clone(), Some(incoming.clone()), 60);
     let id = uuid::Uuid::new_v4();
     let source = format!(".ow-incoming/{id}");
     let key = format!("incoming-test/{id}");
@@ -434,6 +434,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         cleanup_batch_size: 10,
         callback_poll_seconds: 1,
         callback_batch_size: 20,
+        incoming_upload_timeout_seconds: 60,
         s3_checksum_verified: false,
         incoming_limit: Some(1024 * 1024),
         image_limits: None,
@@ -444,7 +445,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         1024 * 1024,
         0,
     )?);
-    let app = router(queue.clone(), Some(incoming.clone()));
+    let app = router(queue.clone(), Some(incoming.clone()), 60);
     let background = tokio::spawn(worker::worker_loop(
         worker,
         queue.read_pool(),

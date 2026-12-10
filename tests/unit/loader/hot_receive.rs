@@ -365,6 +365,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         cleanup_batch_size: 10,
         callback_poll_seconds: 1,
         callback_batch_size: 20,
+        incoming_upload_timeout_seconds: 60,
         s3_checksum_verified: false,
         incoming_limit: Some(1024 * 1024),
         image_limits: None,

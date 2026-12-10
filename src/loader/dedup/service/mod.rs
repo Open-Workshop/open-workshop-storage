@@ -275,7 +275,11 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         (None, None) => None,
         _ => anyhow::bail!("inconsistent public upload configuration"),
     };
-    let router = api::router(queue, incoming.clone());
+    let router = api::router(
+        queue,
+        incoming.clone(),
+        settings.incoming_upload_timeout_seconds,
+    );
     let resources = async {
         match resource_worker {
             Some(worker) => {

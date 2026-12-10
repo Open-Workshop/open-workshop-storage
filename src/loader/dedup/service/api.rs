@@ -4,6 +4,7 @@ use super::*;
 struct Api {
     queue: Queue,
     incoming: Option<Arc<incoming::Incoming>>,
+    incoming_upload_timeout_seconds: u64,
 }
 
 async fn valid_source(api: &Api, source: &str) -> Result<bool, incoming::IncomingError> {
@@ -77,7 +78,7 @@ async fn put_incoming(
         return StatusCode::LENGTH_REQUIRED.into_response();
     };
     match tokio::time::timeout(
-        Duration::from_secs(3600),
+        Duration::from_secs(api.incoming_upload_timeout_seconds),
         incoming.put_registered(&api.queue, id, size, body),
     )
     .await
@@ -562,7 +563,11 @@ async fn get_game_stats(State(api): State<Api>) -> impl IntoResponse {
         }
     }
 }
-pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) -> Router {
+pub(super) fn router(
+    queue: Queue,
+    incoming: Option<Arc<incoming::Incoming>>,
+    incoming_upload_timeout_seconds: u64,
+) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/jobs", post(enqueue))
@@ -588,7 +593,11 @@ pub(super) fn router(queue: Queue, incoming: Option<Arc<incoming::Incoming>>) ->
         .route("/jobs/files/move", post(enqueue_file_move))
         .route("/jobs/files/delete", post(enqueue_file_delete))
         .route("/stats/games", get(get_game_stats))
-        .with_state(Api { queue, incoming })
+        .with_state(Api {
+            queue,
+            incoming,
+            incoming_upload_timeout_seconds,
+        })
 }
 
 #[cfg(test)]

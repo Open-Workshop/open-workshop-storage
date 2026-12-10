@@ -25,7 +25,7 @@ async fn notification_api_replays_until_a_matching_ack() -> anyhow::Result<()> {
     // Simulate a durable terminal result created before the consumer could subscribe.
     sqlx::query("UPDATE ow_dedup_jobs SET status='failed',attempts=1,error='example',finished_at=CURRENT_TIMESTAMP(6) WHERE id=?")
         .bind(&id).execute(&db).await?;
-    let app = router(queue.clone(), None);
+    let app = router(queue.clone(), None, 60);
     let subscribe = || {
         Request::post(format!("/jobs/{id}/notification"))
             .body(Body::empty())

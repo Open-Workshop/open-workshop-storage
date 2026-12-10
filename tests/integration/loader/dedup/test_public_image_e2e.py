@@ -269,6 +269,7 @@ class PublicImageE2E(unittest.TestCase):
                     "OW_DEDUP_CLEANUP_BATCH_SIZE": "10",
                     "OW_DEDUP_CALLBACK_POLL_SECONDS": "1",
                     "OW_DEDUP_CALLBACK_BATCH_SIZE": "20",
+                    "OW_DEDUP_INCOMING_UPLOAD_TIMEOUT_SECONDS": "60",
                     "OW_DEDUP_STAGING_LIMIT_BYTES": "1073741824",
                     "OW_DEDUP_STAGING_TOTAL_BYTES": "1073741824",
                     "OW_DEDUP_MAX_SOURCE_BYTES": "1073741824",

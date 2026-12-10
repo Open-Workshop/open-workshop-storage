@@ -85,6 +85,7 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
         cleanup_batch_size: 10,
         callback_poll_seconds: 1,
         callback_batch_size: 20,
+        incoming_upload_timeout_seconds: 60,
         s3_checksum_verified: false,
         incoming_limit: Some(1024 * 1024),
         image_limits: Some(crate::loader::dedup::service::settings::ImageLimits {

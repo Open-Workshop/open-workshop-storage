@@ -37,7 +37,7 @@ async fn failed_job_can_be_abandoned_without_losing_shared_source() -> anyhow::R
             )
             .await?;
     }
-    let app = router(queue.clone(), None);
+    let app = router(queue.clone(), None, 60);
     let request = || {
         Request::post(format!("/jobs/{failed}/abandon"))
             .body(Body::empty())

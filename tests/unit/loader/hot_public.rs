@@ -91,7 +91,7 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
             .status(),
         StatusCode::NOT_FOUND
     );
-    let private = super::super::api::router(queue.clone(), None);
+    let private = super::super::api::router(queue.clone(), None, 60);
     assert_eq!(
         private
             .oneshot(Request::post("/transfer/prepare").body(Body::empty())?)

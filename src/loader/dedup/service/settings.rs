@@ -41,6 +41,7 @@ pub struct Settings {
     pub cleanup_batch_size: u32,
     pub callback_poll_seconds: u64,
     pub callback_batch_size: u32,
+    pub incoming_upload_timeout_seconds: u64,
     pub s3_checksum_verified: bool,
     /// Opt-in capacity for incoming uploads; None keeps migration mode unchanged.
     pub incoming_limit: Option<u64>,
@@ -119,6 +120,7 @@ impl Settings {
             cleanup_batch_size: u32::try_from(number("OW_DEDUP_CLEANUP_BATCH_SIZE")?)?,
             callback_poll_seconds: number("OW_DEDUP_CALLBACK_POLL_SECONDS")?,
             callback_batch_size: u32::try_from(number("OW_DEDUP_CALLBACK_BATCH_SIZE")?)?,
+            incoming_upload_timeout_seconds: number("OW_DEDUP_INCOMING_UPLOAD_TIMEOUT_SECONDS")?,
             s3_checksum_verified: match std::env::var("OW_DEDUP_S3_VERIFY_MODE").as_deref() {
                 Ok("checksum") => true,
                 Ok("readback") => false,
@@ -142,6 +144,7 @@ impl Settings {
         if settings.worker_retry_seconds == 0
             || settings.callback_poll_seconds == 0
             || settings.callback_batch_size == 0
+            || settings.incoming_upload_timeout_seconds == 0
             || settings.worker_idle_seconds == 0
             || settings.recovery_interval_seconds == 0
             || settings.cleanup_interval_seconds == 0
