@@ -17,7 +17,7 @@ use crate::distributor::{
         reader::Reader,
         stream,
     },
-    handlers::files::{DownloadPath, DownloadQuery},
+    requests::{DownloadPath, DownloadQuery},
 };
 use crate::shared::{access_client, runtime::AppState};
 
@@ -182,6 +182,18 @@ pub async fn download(
         return error(StatusCode::SERVICE_UNAVAILABLE, "Archive reader busy");
     };
     let object_key = format!("archive/{}", path.path);
+    let hot_cache = if method == Method::GET {
+        match &reader.hot {
+            Some(handle) => handle.current().await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    // A partial HTTP request must not make every chunk in the archive look
+    // popular. Full downloads are counted once per distinct catalog chunk.
+    let observe_hot = method == Method::GET && !headers.contains_key(header::RANGE);
+    let planning_hot = hot_cache.clone();
     // Keep the slot even if the client disconnects while a non-cancellable
     // blocking metadata task is still running. This prevents abandoned tasks
     // from bypassing the reader's concurrency limit.
@@ -194,15 +206,24 @@ pub async fn download(
         let max_range_bytes = planning_reader.max_range_bytes;
         let plan_budget_bytes = planning_reader.plan_budget_bytes;
         let (result, permit) = tokio::task::spawn_blocking(move || {
-            (
-                plan::build(
-                    &resolved.manifest,
-                    &resolved.chunks,
-                    max_range_bytes,
-                    plan_budget_bytes,
-                ),
-                permit,
-            )
+            let result = plan::build(
+                &resolved.manifest,
+                &resolved.chunks,
+                max_range_bytes,
+                plan_budget_bytes,
+            );
+            if result.is_ok() && observe_hot {
+                if let Some(cache) = planning_hot {
+                    for chunk in resolved.chunks.values() {
+                        cache.observe(super::hot_pack::SourceRange {
+                            object_key: chunk.location.pack_key.clone(),
+                            offset: chunk.location.offset,
+                            length: u64::from(chunk.location.stored_size),
+                        });
+                    }
+                }
+            }
+            (result, permit)
         })
         .await?;
         Ok(Some((result?, permit)))
@@ -272,7 +293,11 @@ pub async fn download(
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        stream::body_with_permit(plan, reader.store.clone(), Some(permit))
+        let hot = match hot_cache {
+            Some(cache) => Some(cache.read_context().await),
+            None => None,
+        };
+        stream::body_with_hot_context(plan, reader.store.clone(), hot, Some(permit))
     };
     response
         .body(body)

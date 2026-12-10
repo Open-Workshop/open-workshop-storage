@@ -322,6 +322,16 @@ pub async fn delete_file(worker: &mut Worker, job: &Job) -> anyhow::Result<bool>
     let result: anyhow::Result<bool> = async {
         let old: Option<Vec<u8>> = sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=? FOR UPDATE")
             .bind(job.object_key.as_bytes()).fetch_optional(&mut *tx).await?;
+        // A delayed or retried delete must not remove a newer replacement.
+        // An explicitly null version means the object was absent at admission.
+        if let Some(expected) = job.attributes.get("expected_version") {
+            let expected = match expected {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(value) => Some(uuid::Uuid::parse_str(value)?.as_bytes().to_vec()),
+                _ => anyhow::bail!("invalid expected file version"),
+            };
+            if old != expected { anyhow::bail!("file version changed before deletion"); }
+        }
         let removed = if let Some(old) = old {
             let changed = sqlx::query("DELETE FROM ow_dedup_files WHERE object_key=?")
                 .bind(job.object_key.as_bytes()).execute(&mut *tx).await?.rows_affected();

@@ -33,13 +33,18 @@ use crate::{
     },
     loader::dedup::experimental::{ArchiveManifest, ChunkParams},
     loader::dedup::queue::{Job, Queue, StoragePaused, Worker},
-    loader::dedup::staging::{BufferedStaging, Staging},
+    loader::dedup::staging::{BufferedStaging, Staging, StagingBudget},
     loader::dedup::whole::{commit_file_move, delete_file, publish_version, register_version},
     loader::dedup::whole_transfer::{cleanup_abandoned_files, recover_multiparts, upload_verified},
 };
 
 mod api;
 mod callback;
+pub mod hot_admission;
+mod hot_public;
+pub mod hot_queue_config;
+pub mod hot_receive;
+pub mod hot_uploads;
 mod incoming;
 mod public_upload;
 mod settings;
@@ -59,6 +64,17 @@ fn safe_relative(value: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 
+fn validate_private_socket_parent(socket: &Path) -> anyhow::Result<()> {
+    let parent = socket
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("socket parent missing"))?;
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        anyhow::bail!("private socket parent must be a private directory");
+    }
+    Ok(())
+}
+
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
     // Protect the private staging directory across databases or accidental
     // second processes before removing only files that this Loader can create.
@@ -72,14 +88,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     fs2::FileExt::try_lock_exclusive(&staging_lock)?;
     // A private runtime directory allows safe recovery of a stale socket after
     // a crash. Never remove a regular file, symlink or a listening socket.
+    validate_private_socket_parent(&settings.socket)?;
     if let Ok(meta) = std::fs::symlink_metadata(&settings.socket) {
-        let parent = settings
-            .socket
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("socket parent missing"))?;
-        if !meta.file_type().is_socket()
-            || std::fs::metadata(parent)?.permissions().mode() & 0o077 != 0
-        {
+        if !meta.file_type().is_socket() {
             anyhow::bail!("socket path exists or runtime directory is not private");
         }
         match tokio::net::UnixStream::connect(&settings.socket).await {
@@ -96,9 +107,21 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     } else {
         format!("{}/{}", settings.s3_bucket, settings.s3_prefix)
     };
-    let worker = queue
-        .worker_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
-        .await?;
+    let (worker, resource_worker) = if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref()
+        == Ok("1")
+    {
+        let (archives, resources) = queue
+            .workers_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
+            .await?;
+        (archives, Some(resources))
+    } else {
+        (
+            queue
+                .worker_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
+                .await?,
+            None,
+        )
+    };
     for entry in std::fs::read_dir(&settings.staging_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -168,29 +191,143 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         })
         .transpose()?
         .map(Arc::new);
+    let (hot_public, public_listen) = if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref()
+        == Ok("1")
+    {
+        let config = hot_queue_config::HotQueueConfig::from_env(&settings.s3_bucket)?;
+        let admission = hot_admission::HotAdmission::open(
+            lookup_pool.clone(),
+            config.max_files,
+            config.max_bytes,
+            config.ticket_ttl_seconds,
+            &config.storage_identity()?,
+        )
+        .await?;
+        let uploads = hot_uploads::HotUploads::open(lookup_pool.clone()).await?;
+        let receiver = Arc::new(hot_receive::HotReceiver::new(uploads, &config).await?);
+        let listen = config.public_listen;
+        (
+            Some(hot_public::HotPublic {
+                queue: queue.clone(),
+                admission,
+                receiver,
+                config: crate::shared::config::AppConfig::load(),
+                image_enabled: std::env::var("OW_DEDUP_PUBLIC_IMAGE_UPLOADS").as_deref() == Ok("1"),
+                max_source_bytes: settings.max_source,
+                max_image_bytes: config.max_image_bytes,
+                max_queue_bytes: config.max_bytes,
+                notify_interval_ms: config.notify_interval_ms,
+                recovery_batch_size: config.recovery_batch_size,
+                recovery_grace_seconds: config.recovery_grace_seconds,
+            }),
+            Some(listen),
+        )
+    } else {
+        (None, None)
+    };
+    let hot = hot_public.as_ref().map(|public| public.receiver.clone());
+    if hot.is_some() {
+        let incoming = incoming
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("hot uploads require incoming storage"))?;
+        let cleaned = incoming.cleanup_hot_after_restart(&lookup_pool).await?;
+        if cleaned != 0 {
+            tracing::info!(
+                count = cleaned,
+                "removed recoverable hot staging files after restart"
+            );
+        }
+    }
     let callbacks = if std::env::var("OW_DEDUP_MANAGER_CALLBACKS").as_deref() == Ok("1") {
         Some(callback::Sender::new(
             queue.clone(),
             incoming
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("callbacks require incoming storage"))?,
+            hot.clone(),
             crate::shared::config::AppConfig::load(),
         )?)
     } else {
         None
     };
-    let router = api::router(queue, incoming);
-    let worker = worker::worker_loop(worker, lookup_pool, settings, store, bucket);
+    let recovery = hot_public.clone();
+    let public = match (hot_public, public_listen) {
+        (Some(public), Some(address)) => {
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            let moves = public_upload::move_router(
+                queue.clone(),
+                incoming
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("public uploads require incoming storage"))?,
+                public.config.clone(),
+                public.image_enabled,
+                public.notify_interval_ms,
+            );
+            Some((
+                listener,
+                hot_public::router(public)
+                    .merge(moves)
+                    .merge(crate::shared::openapi_docs::loader_docs_router()),
+            ))
+        }
+        (None, None) => None,
+        _ => anyhow::bail!("inconsistent public upload configuration"),
+    };
+    let router = api::router(queue, incoming.clone());
+    let resources = async {
+        match resource_worker {
+            Some(worker) => {
+                worker::worker_loop(
+                    worker,
+                    lookup_pool.clone(),
+                    settings.clone(),
+                    store.clone(),
+                    bucket.clone(),
+                    incoming.clone(),
+                    hot.clone(),
+                )
+                .await
+            }
+            None => std::future::pending::<anyhow::Result<()>>().await,
+        }
+    };
+    let worker = worker::worker_loop(
+        worker,
+        lookup_pool.clone(),
+        settings.clone(),
+        store.clone(),
+        bucket.clone(),
+        incoming.clone(),
+        hot.clone(),
+    );
     let notify = async move {
         match callbacks {
             Some(sender) => sender.run().await,
             None => std::future::pending::<()>().await,
         }
     };
+    let recover = async move {
+        match recovery {
+            Some(public) => public.recovery_loop().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let serve_public = async move {
+        match public {
+            Some((listener, router)) => {
+                axum::serve(listener, router).await?;
+                anyhow::bail!("public upload listener stopped")
+            }
+            None => std::future::pending::<anyhow::Result<()>>().await,
+        }
+    };
     tokio::select! {
         result = worker => result,
+        result = resources => result,
         result = axum::serve(listener, router) => { result?; Ok(()) },
+        result = serve_public => result,
         _ = notify => anyhow::bail!("manager notification loop stopped"),
+        _ = recover => anyhow::bail!("hot queue recovery loop stopped"),
     }
 }
 

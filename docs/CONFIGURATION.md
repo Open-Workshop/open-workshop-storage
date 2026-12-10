@@ -10,6 +10,8 @@ anymore.
 | `MAIN_DIR` | yes | Root directory for permanent and temporary storage |
 | `MANAGER_URL` | yes | Base Manager API URL used for fallback transfer callback URL, without a path suffix |
 | `ACCESS_SERVICE_URL` | yes | Base access service URL used for protected mod download checks |
+| `BLURHASH_COMPONENTS_X`, `BLURHASH_COMPONENTS_Y` | yes, Distributor | BlurHash horizontal and vertical component counts, integers 1–9. Both are required at startup; the example configuration sets `6` and `4`. Different dimensions use separate cache keys. |
+| `BLURHASH_MAX_DIMENSION` | yes, Distributor | Maximum image dimension used when generating a BlurHash, integer 1–16384. Required at startup. |
 | `MANAGER_TRANSFER_CALLBACK_URL` | no | Explicit callback endpoint; if empty, fallback is `<MANAGER_URL>/internal/storage/transfer-completions` |
 | `TRANSFER_JWT_SECRET` | yes | Shared secret for transfer JWT validation and Manager callback signing |
 | `REDIS_URL` | no | Redis connection URL used for shared job state, metadata, and websocket fan-out; leave empty for local in-memory fallback |

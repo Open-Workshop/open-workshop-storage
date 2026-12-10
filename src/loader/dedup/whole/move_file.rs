@@ -12,11 +12,15 @@ pub async fn commit_file_move(worker: &mut Worker, job: &Job) -> anyhow::Result<
     {
         anyhow::bail!("invalid running file move job");
     }
-    let replace = job
-        .attributes
-        .get("replace")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| anyhow::anyhow!("file move requires replacement mode"))?;
+    let replace = match job.attributes.get("replace") {
+        Some(serde_json::Value::Bool(value)) => Some(*value),
+        Some(serde_json::Value::Null)
+            if job.object_key.starts_with("avatar/") || job.object_key.starts_with("resource/") =>
+        {
+            None
+        }
+        _ => anyhow::bail!("file move requires a valid replacement mode"),
+    };
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
     let result: anyhow::Result<()> = async {
@@ -31,7 +35,8 @@ pub async fn commit_file_move(worker: &mut Worker, job: &Job) -> anyhow::Result<
         if archive != 0 { anyhow::bail!("destination belongs to an archive"); }
         let old: Option<Vec<u8>> = sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=? FOR UPDATE")
             .bind(job.object_key.as_bytes()).fetch_optional(&mut *tx).await?;
-        if old.is_some() != replace { anyhow::bail!("file destination conflicts with replacement mode"); }
+        if replace.is_some_and(|expected| old.is_some() != expected) { anyhow::bail!("file destination conflicts with replacement mode"); }
+        let replaced = old.is_some();
         if let Some(old) = old {
             if sqlx::query("UPDATE ow_dedup_file_versions SET state='retired',retired_at=CURRENT_TIMESTAMP(6) WHERE id=? AND state='live'")
                 .bind(old).execute(&mut *tx).await?.rows_affected() != 1 {
@@ -50,7 +55,7 @@ pub async fn commit_file_move(worker: &mut Worker, job: &Job) -> anyhow::Result<
         crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
             "version": 1, "kind": "file", "operation": "move_file", "object_key": job.object_key,
             "source_object_key": job.source, "object_version": version_id.to_string(),
-            "size_bytes": size_bytes, "replaced": replace
+            "size_bytes": size_bytes, "replaced": replaced
         })).await?;
         finish_job(&mut tx, job).await?;
         Ok(())

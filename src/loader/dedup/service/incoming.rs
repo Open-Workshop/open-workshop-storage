@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -81,6 +81,196 @@ impl Drop for Partial {
 }
 
 impl Incoming {
+    /// Remove recoverable local copies left by a crash. Only hot-upload IDs
+    /// with a verified S3 receipt or a durably completed job are eligible;
+    /// private incoming files and uncertain sources are left untouched.
+    pub async fn cleanup_hot_after_restart(
+        &self,
+        pool: &sqlx::MySqlPool,
+    ) -> Result<u64, IncomingError> {
+        let _permit = self
+            .operation
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IncomingError::Busy)?;
+        let dir = self.dir.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let mut ids = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("invalid incoming name"))?;
+                if name == ".lock" {
+                    continue;
+                }
+                let id = uuid::Uuid::parse_str(name)
+                    .map_err(|_| io::Error::other("unexpected incoming entry"))?;
+                if !entry.file_type()?.is_file() {
+                    return Err(io::Error::other("unexpected incoming entry"));
+                }
+                ids.push(id);
+            }
+            Ok::<_, io::Error>(ids)
+        })
+        .await
+        .map_err(|_| io::Error::other("incoming cleanup scan failed"))??;
+        let mut removed = 0;
+        for id in ids {
+            let safe: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ow_hot_admission a WHERE a.upload_id=? AND (EXISTS(SELECT 1 FROM ow_hot_uploads u WHERE u.upload_id=a.upload_id AND u.state='stored') OR EXISTS(SELECT 1 FROM ow_dedup_jobs j JOIN ow_dedup_job_results r ON r.job_id=j.id WHERE j.id=a.upload_id AND j.status='complete')))")
+                .bind(id.to_string()).fetch_one(pool).await.map_err(io::Error::other)?;
+            if safe != 0 {
+                tokio::fs::remove_file(self.dir.join(id.to_string())).await?;
+                removed += 1;
+            }
+        }
+        if removed != 0 {
+            tokio::fs::File::open(&self.dir).await?.sync_all().await?;
+        }
+        Ok(removed)
+    }
+
+    /// Restore only the source currently being processed. The final local
+    /// name becomes visible after the S3 bytes have passed size and SHA-256
+    /// verification; interrupted downloads remain private partial files.
+    pub async fn materialize_hot(
+        &self,
+        hot: &super::hot_receive::HotReceiver,
+        id: uuid::Uuid,
+    ) -> Result<Receipt, IncomingError> {
+        let permit = self
+            .operation
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IncomingError::Busy)?;
+        let attempt = hot
+            .stored(id)
+            .await
+            .map_err(|error| IncomingError::Storage(io::Error::other(error)))?;
+        if attempt.size > self.max_file || attempt.size > self.limit {
+            return Err(IncomingError::Capacity);
+        }
+        let expected = attempt
+            .sha256
+            .ok_or_else(|| IncomingError::Storage(io::Error::other("incoming digest missing")))?;
+        let target = self.dir.join(id.to_string());
+        if tokio::fs::symlink_metadata(&target).await.is_ok() {
+            let dir = self.dir.clone();
+            let existing = tokio::task::spawn_blocking(move || inspect_file(&dir, id))
+                .await
+                .map_err(|_| {
+                    IncomingError::Storage(io::Error::other("incoming inspection failed"))
+                })??;
+            let expected_hex: String = expected.iter().map(|byte| format!("{byte:02x}")).collect();
+            if existing.bytes != attempt.size || existing.sha256 != expected_hex {
+                return Err(IncomingError::Storage(io::Error::other(
+                    "existing incoming file differs from S3 receipt",
+                )));
+            }
+            return Ok(existing);
+        }
+        let dir = self.dir.clone();
+        let (used, count, pending, available) = tokio::task::spawn_blocking(move || {
+            let mut used = 0u64;
+            let mut count = 0usize;
+            let mut pending = 0u64;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("invalid incoming name"))?;
+                if name == ".lock" {
+                    continue;
+                }
+                let part = name.strip_prefix("part-");
+                if uuid::Uuid::parse_str(part.unwrap_or(name)).is_err()
+                    || !entry.file_type()?.is_file()
+                {
+                    return Err(io::Error::other("unexpected incoming entry"));
+                }
+                let metadata = entry.metadata()?;
+                let length = metadata.len();
+                used = used
+                    .checked_add(length)
+                    .ok_or_else(|| io::Error::other("incoming size overflow"))?;
+                if part.is_some() {
+                    // Already allocated blocks are reflected in available
+                    // space; reserve only the remaining sparse portion.
+                    let unallocated = length.saturating_sub(metadata.blocks().saturating_mul(512));
+                    pending = pending
+                        .checked_add(unallocated)
+                        .ok_or_else(|| io::Error::other("incoming reserve overflow"))?;
+                }
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("incoming count overflow"))?;
+            }
+            Ok::<_, io::Error>((used, count, pending, fs2::available_space(dir)?))
+        })
+        .await
+        .map_err(|_| IncomingError::Storage(io::Error::other("incoming reserve check failed")))??;
+        if count >= self.max_files
+            || used
+                .checked_add(attempt.size)
+                .is_none_or(|value| value > self.limit)
+            || pending
+                .checked_add(attempt.size)
+                .and_then(|reserved| available.checked_sub(reserved))
+                .is_none_or(|value| value < self.reserve)
+        {
+            return Err(IncomingError::Capacity);
+        }
+        let partial_path = self.dir.join(format!("part-{id}"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial_path)?;
+        let _partial = Partial(partial_path.clone());
+        // Reserve the logical quota while holding the lock. Other lanes can
+        // then account for this file while its S3 stream is still in flight.
+        file.set_len(attempt.size)?;
+        drop(permit);
+        let mut file = tokio::fs::File::from_std(file);
+        hot.restore_to(id, &mut file)
+            .await
+            .map_err(|error| IncomingError::Storage(io::Error::other(error)))?;
+        file.sync_all().await?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))
+            .await?;
+        file.sync_all().await?;
+        match tokio::fs::hard_link(&partial_path, &target).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(IncomingError::Exists)
+            }
+            Err(error) => return Err(error.into()),
+        }
+        tokio::fs::remove_file(&partial_path).await?;
+        tokio::fs::File::open(&self.dir).await?.sync_all().await?;
+        Ok(receipt(id, attempt.size, &expected))
+    }
+
+    /// Drop the temporary local copy after processing; its S3 object remains
+    /// reserved and can be restored again until the job is fully reconciled.
+    pub async fn discard_hot_local(&self, id: uuid::Uuid) -> Result<(), IncomingError> {
+        let _permit = self
+            .operation
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IncomingError::Busy)?;
+        match tokio::fs::remove_file(self.dir.join(id.to_string())).await {
+            Ok(()) => tokio::fs::File::open(&self.dir).await?.sync_all().await?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
     /// Only the final immutable name can be submitted as a source. The
     /// temporary `part-*` path must never enter the durable job queue.
     pub async fn is_sealed_source(&self, source: &str) -> Result<bool, IncomingError> {
@@ -218,6 +408,7 @@ impl Incoming {
             move || {
                 let mut used = 0u64;
                 let mut count = 0usize;
+                let mut pending = 0u64;
                 for entry in fs::read_dir(dir)? {
                     let entry = entry?;
                     let name = entry.file_name();
@@ -227,17 +418,28 @@ impl Incoming {
                     if name == ".lock" {
                         continue;
                     }
-                    if uuid::Uuid::parse_str(name).is_err() || !entry.file_type()?.is_file() {
+                    if uuid::Uuid::parse_str(name.strip_prefix("part-").unwrap_or(name)).is_err()
+                        || !entry.file_type()?.is_file()
+                    {
                         return Err(io::Error::other("unexpected incoming entry"));
                     }
+                    let metadata = entry.metadata()?;
+                    let length = metadata.len();
                     used = used
-                        .checked_add(entry.metadata()?.len())
+                        .checked_add(length)
                         .ok_or_else(|| io::Error::other("incoming size overflow"))?;
+                    if name.starts_with("part-") {
+                        let unallocated =
+                            length.saturating_sub(metadata.blocks().saturating_mul(512));
+                        pending = pending
+                            .checked_add(unallocated)
+                            .ok_or_else(|| io::Error::other("incoming reserve overflow"))?;
+                    }
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| io::Error::other("incoming count overflow"))?;
                 }
-                Ok::<_, io::Error>((used, count))
+                Ok::<_, io::Error>((used, count, pending))
             }
         })
         .await
@@ -251,8 +453,10 @@ impl Incoming {
         })
         .await
         .map_err(|_| io::Error::other("incoming reserve check failed"))??;
-        if available
-            .checked_sub(expected)
+        if used
+            .2
+            .checked_add(expected)
+            .and_then(|reserved| available.checked_sub(reserved))
             .is_none_or(|v| v < self.reserve)
         {
             return Err(IncomingError::Capacity);
@@ -351,42 +555,47 @@ impl Incoming {
             .clone()
             .try_acquire_owned()
             .map_err(|_| IncomingError::Busy)?;
-        let path = self.dir.join(id.to_string());
+        let dir = self.dir.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() => meta,
-                Ok(_) => {
-                    return Err(IncomingError::Storage(io::Error::other(
-                        "invalid incoming file",
-                    )))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(IncomingError::Missing)
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let mut file = File::open(&path)?;
-            file.sync_all()?;
-            File::open(
-                path.parent()
-                    .ok_or_else(|| io::Error::other("incoming parent missing"))?,
-            )?
-            .sync_all()?;
-            let mut hash = Sha256::new();
-            let mut buffer = [0u8; 128 * 1024];
-            loop {
-                let n = file.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buffer[..n]);
-            }
-            Ok(receipt(id, metadata.len(), hash.finalize().as_slice()))
+            inspect_file(&dir, id)
         })
         .await
         .map_err(|_| IncomingError::Storage(io::Error::other("incoming inspection failed")))?
     }
+}
+
+fn inspect_file(dir: &Path, id: uuid::Uuid) -> Result<Receipt, IncomingError> {
+    let path = dir.join(id.to_string());
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o222 == 0 => meta,
+        Ok(_) => {
+            return Err(IncomingError::Storage(io::Error::other(
+                "invalid incoming file",
+            )))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(IncomingError::Missing)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut file = File::open(&path)?;
+    file.sync_all()?;
+    File::open(
+        path.parent()
+            .ok_or_else(|| io::Error::other("incoming parent missing"))?,
+    )?
+    .sync_all()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(receipt(id, metadata.len(), hash.finalize().as_slice()))
 }
 
 fn receipt(id: uuid::Uuid, bytes: u64, digest: &[u8]) -> Receipt {

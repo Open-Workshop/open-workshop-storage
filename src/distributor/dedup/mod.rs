@@ -1,6 +1,12 @@
 //! Read-only delivery of the versioned deduplicated storage format.
 pub(crate) mod blurhash;
 pub mod catalog;
+pub mod hot_cache;
+pub mod hot_events;
+pub mod hot_ledger;
+pub mod hot_pack;
+pub mod hot_popularity;
+pub mod hot_settings;
 pub mod http;
 pub mod plan;
 pub mod reader;

@@ -19,6 +19,72 @@ pub fn image_bytes_to_webp(data: &[u8], _quality: u8) -> Result<Vec<u8>, ImageEr
     Ok(out)
 }
 
+/// Convert an untrusted upload without allocating an unbounded decoded image.
+/// The legacy upload path is intentionally unchanged; the new Loader uses
+/// this bounded variant before publishing an image to object storage.
+pub fn image_bytes_to_webp_bounded(
+    data: &[u8],
+    max_pixels: u64,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, ImageError> {
+    let (width, height) = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    if width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || u64::from(width) * u64::from(height) > max_pixels
+    {
+        return Err(ImageError::Limits(image::error::LimitError::from_kind(
+            image::error::LimitErrorKind::DimensionError,
+        )));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode()?;
+    if decoded.dimensions() != (width, height) {
+        return Err(ImageError::Limits(image::error::LimitError::from_kind(
+            image::error::LimitErrorKind::DimensionError,
+        )));
+    }
+    let rgba = decoded.to_rgba8();
+    let mut out = LimitedImageOutput {
+        bytes: Vec::new(),
+        limit: max_output_bytes,
+    };
+    WebPEncoder::new_lossless(&mut out).encode(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        ColorType::Rgba8.into(),
+    )?;
+    Ok(out.bytes)
+}
+
+struct LimitedImageOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedImageOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("encoded image exceeds output limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn image_file_to_webp(
     src_path: impl AsRef<Path>,
     dst_path: impl AsRef<Path>,

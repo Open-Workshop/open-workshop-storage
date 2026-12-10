@@ -257,6 +257,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         max_range_bytes: 1024 * 1024,
         plan_budget_bytes: 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
+        hot: None,
     });
     let app_state = common::test_state_with_config(config);
     let app = build_dedup_distributor_router(app_state.clone(), reader.clone());
@@ -336,6 +337,119 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Exercise real HTTP request admission and hot reads against a separate
+    // in-memory hot S3 and this test's isolated MySQL database.
+    use open_workshop_storage::distributor::dedup::{
+        hot_cache::{HotCache, HotHandle},
+        hot_pack::SourceRange,
+        hot_settings::HotSettings,
+    };
+    let hot_settings = HotSettings {
+        cache_id: uuid::Uuid::new_v4(),
+        database_url: url.clone(),
+        database_name: database.clone(),
+        database_connections: 4,
+        endpoint: "http://127.0.0.1:3900".into(),
+        bucket: "dedicated-hot-test".into(),
+        prefix: ObjectPath::from("cache"),
+        region: "test".into(),
+        access_key: "test".into(),
+        secret_key: "test".into(),
+        max_bytes: 10 * 1024 * 1024,
+        max_pack_bytes: 1024 * 1024,
+        max_pack_entries: 100,
+        max_index_entries: 1000,
+        max_hits_per_range: 100,
+        promotion_threshold: 2,
+        popularity_window_seconds: 60,
+        max_candidates: 1000,
+        queue_capacity: 1000,
+        request_timeout_seconds: 5,
+        flush_interval_seconds: 1,
+        recovery_grace_seconds: 15,
+        recovery_batch_size: 100,
+    };
+    let hot_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let hot_cache = HotCache::start(hot_settings, db.clone(), store.clone(), hot_store).await?;
+    let hot_catalog = Catalog::connect(
+        &url,
+        &database,
+        "http://127.0.0.1:3900",
+        &bucket_identity,
+        &region,
+    )
+    .await?;
+    let credentials = s3::creds::Credentials::new(Some("test"), Some("test"), None, None, None)?;
+    let signing_bucket = s3::Bucket::new(
+        "dedup-test",
+        s3::Region::Custom {
+            endpoint: "http://127.0.0.1:3900".into(),
+            region: "test".into(),
+        },
+        credentials,
+    )?
+    .with_path_style();
+    let hot_reader = Arc::new(Reader {
+        catalog: hot_catalog,
+        store: store.clone(),
+        signed: Some(
+            open_workshop_storage::distributor::dedup::signed::SignedUrls::new(
+                signing_bucket,
+                "".into(),
+                60,
+            )?,
+        ),
+        requests: Arc::new(Semaphore::new(2)),
+        max_range_bytes: 1024 * 1024,
+        plan_budget_bytes: 1024 * 1024,
+        max_blurhash_bytes: 8 * 1024 * 1024,
+        hot: Some(HotHandle::from_cache(hot_cache.clone())),
+    });
+    let hot_app = build_dedup_distributor_router(app_state.clone(), hot_reader);
+    for _ in 0..2 {
+        let response = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(common::response_bytes(response).await, full);
+    }
+    anyhow::ensure!(
+        resolved.chunks.len() == 1,
+        "test archive must use a single chunk"
+    );
+    let chunk = resolved
+        .chunks
+        .values()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing chunk"))?;
+    let hot_source = SourceRange {
+        object_key: chunk.location.pack_key.clone(),
+        offset: chunk.location.offset,
+        length: u64::from(chunk.location.stored_size),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if hot_cache
+                .read_context()
+                .await
+                .index
+                .get(&hot_source)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    let cold_key = ObjectPath::from(hot_source.object_key.clone());
+    let cold_bytes = store.get(&cold_key).await?.bytes().await?;
+    store.delete(&cold_key).await?;
+    let response = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["etag"].to_str()?, tag);
+    assert_eq!(common::response_bytes(response).await, full);
+    store.put(&cold_key, cold_bytes.into()).await?;
+
     assert!(delete_archive_metadata(&mut worker, &key).await?);
     assert!(reader.catalog.archive(&key).await?.is_none());
     let compressed = stream::body(plan, store.clone())
@@ -538,6 +652,47 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     } else {
         assert_eq!(redirect.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+    for _ in 0..2 {
+        let response = common::call(&hot_app, Method::GET, &whole_uri, Body::empty()).await;
+        assert!(matches!(
+            response.status(),
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::OK
+        ));
+    }
+    let resource_source = SourceRange {
+        object_key: object.key.clone(),
+        offset: 0,
+        length: object.size,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if hot_cache
+                .read_context()
+                .await
+                .index
+                .get(&resource_source)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    store.delete(&physical).await?;
+    let response = common::call(&hot_app, Method::GET, &whole_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        common::response_bytes(response).await.as_ref(),
+        bytes.as_slice()
+    );
+    visible.store(false, Ordering::SeqCst);
+    let hidden_hot = common::call(&hot_app, Method::GET, &whole_uri, Body::empty()).await;
+    assert_eq!(hidden_hot.status(), StatusCode::FORBIDDEN);
+    visible.store(true, Ordering::SeqCst);
+    store
+        .put(&physical, bytes::Bytes::copy_from_slice(&bytes).into())
+        .await?;
     let delete_id = queue
         .enqueue_file(
             "delete_file",

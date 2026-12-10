@@ -58,61 +58,6 @@ pub struct BlurhashBatchResponseDoc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct UploadMultipartRequestDoc {
-    #[schema(value_type = String, format = Binary)]
-    pub file: Vec<u8>,
-    #[serde(rename = "type")]
-    pub storage_type: String,
-    pub path: String,
-    pub file_kind: String,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeleteRequestDoc {
-    #[serde(rename = "type")]
-    pub storage_type: String,
-    pub path: String,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferStartFormDoc {
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferStartResponseDoc {
-    pub job_id: String,
-    pub status: String,
-    pub ws_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferUploadResponseDoc {
-    pub job_id: String,
-    pub bytes: u64,
-    pub total: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferRepackFormDoc {
-    pub job_id: String,
-    #[serde(rename = "format")]
-    pub pack_format: Option<String>,
-    pub compression_level: Option<i64>,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferRepackResponseDoc {
-    pub job_id: String,
-    pub packed_bytes: Option<u64>,
-    pub packed_path: Option<String>,
-    pub unpacked_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TransferMoveFormDoc {
     pub job_id: String,
     #[serde(rename = "type")]
@@ -120,13 +65,6 @@ pub struct TransferMoveFormDoc {
     #[serde(rename = "path")]
     pub target_path: String,
     pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct TransferMoveResponseDoc {
-    pub job_id: String,
-    pub final_path: String,
-    pub final_bytes: u64,
 }
 
 #[allow(dead_code)]
@@ -191,138 +129,67 @@ async fn download_doc() {}
 )]
 async fn download_head_doc() {}
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TransferPrepareDoc {
+    pub size: u64,
+}
+
 #[utoipa::path(
-    post,
-    path = "/upload",
-    request_body(content = UploadMultipartRequestDoc, content_type = "multipart/form-data"),
+    post, path = "/transfer/prepare",
+    params(("Authorization" = String, Header, description = "Bearer transfer JWT")),
+    request_body(content = TransferPrepareDoc, content_type = "application/json"),
     responses(
-        (status = 201, description = "File uploaded", body = String),
-        (status = 400, description = "Invalid type, path, or file kind"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Invalid token or blocked path"),
-        (status = 423, description = "Path traversal blocked")
+        (status = 200, description = "Queue position or readiness"),
+        (status = 403, description = "Invalid transfer token"),
+        (status = 413, description = "File exceeds the configured limit")
     )
 )]
-async fn upload_doc() {}
+async fn transfer_prepare_doc() {}
 
-#[allow(dead_code)]
 #[utoipa::path(
-    delete,
-    path = "/delete",
-    request_body(content = DeleteRequestDoc, content_type = "application/x-www-form-urlencoded"),
-    responses(
-        (status = 200, description = "File deleted", body = String),
-        (status = 400, description = "Invalid type"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Invalid token or blocked path"),
-        (status = 404, description = "File not found")
-    )
-)]
-async fn delete_doc() {}
-
-#[allow(dead_code)]
-#[utoipa::path(
-    get,
-    path = "/transfer/start",
+    post, path = "/transfer/upload",
     params(
-        ("token" = String, Query, description = "Transfer JWT")
-    ),
-    responses(
-        (status = 200, description = "Transfer started or existing job returned", body = TransferStartResponseDoc),
-        (status = 400, description = "Invalid job id or download URL"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied")
-    )
-)]
-async fn transfer_start_get_doc() {}
-
-#[allow(dead_code)]
-#[utoipa::path(
-    post,
-    path = "/transfer/start",
-    request_body(content = TransferStartFormDoc, content_type = "application/x-www-form-urlencoded"),
-    responses(
-        (status = 200, description = "Transfer started or existing job returned", body = TransferStartResponseDoc),
-        (status = 400, description = "Invalid job id or download URL"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied")
-    )
-)]
-async fn transfer_start_post_doc() {}
-
-#[allow(dead_code)]
-#[utoipa::path(
-    post,
-    path = "/transfer/upload",
-    params(
-        ("token" = Option<String>, Query, description = "Transfer JWT query fallback"),
-        ("Authorization" = Option<String>, Header, description = "Bearer transfer JWT"),
-        ("filename" = Option<String>, Query, description = "Optional filename override"),
-        ("size" = Option<u64>, Query, description = "Optional upload size hint"),
-        ("X-File-Name" = Option<String>, Header, description = "Optional filename override"),
-        ("X-File-Size" = Option<u64>, Header, description = "Optional upload size hint"),
-        ("X-Upload-Size" = Option<u64>, Header, description = "Optional upload size hint")
+        ("Authorization" = String, Header, description = "Bearer transfer JWT"),
+        ("Content-Length" = u64, Header, description = "Actual size in bytes")
     ),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(
-        (status = 200, description = "Upload completed", body = TransferUploadResponseDoc),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied"),
-        (status = 413, description = "Upload exceeds size limits"),
-        (status = 408, description = "Upload timed out"),
-        (status = 429, description = "Storage busy")
+        (status = 202, description = "File received and queued for processing"),
+        (status = 403, description = "Invalid transfer token"),
+        (status = 409, description = "Queue reservation unavailable or conflicting"),
+        (status = 413, description = "File exceeds the configured limit")
     )
 )]
 async fn transfer_upload_doc() {}
 
-#[allow(dead_code)]
 #[utoipa::path(
-    post,
-    path = "/transfer/repack",
-    request_body(content = TransferRepackFormDoc, content_type = "application/x-www-form-urlencoded"),
-    responses(
-        (status = 200, description = "Archive repacked", body = TransferRepackResponseDoc),
-        (status = 400, description = "Invalid job id, unsupported format, or encrypted archive"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied"),
-        (status = 404, description = "Job or source file not found"),
-        (status = 413, description = "Archive too large"),
-        (status = 429, description = "Storage busy")
-    )
+    get, path = "/transfer/ws/{job_id}",
+    params(
+        ("job_id" = String, Path, description = "Transfer job identifier"),
+        ("token" = String, Query, description = "Transfer JWT")
+    ),
+    responses((status = 101, description = "Queue and processing status over WebSocket"))
 )]
-async fn transfer_repack_doc() {}
+async fn transfer_ws_doc() {}
 
-#[allow(dead_code)]
 #[utoipa::path(
-    post,
-    path = "/transfer/move",
+    post, path = "/transfer/move",
     request_body(content = TransferMoveFormDoc, content_type = "application/x-www-form-urlencoded"),
-    responses(
-        (status = 200, description = "Packed file moved", body = TransferMoveResponseDoc),
-        (status = 400, description = "Invalid job id or storage type"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied"),
-        (status = 404, description = "Job or packed file not found")
-    )
+    responses((status = 202, description = "Move queued"), (status = 200, description = "Move completed"))
 )]
 async fn transfer_move_doc() {}
 
-#[allow(dead_code)]
 #[utoipa::path(
-    get,
-    path = "/transfer/ws/{job_id}",
-    params(
-        ("job_id" = String, Path, description = "Transfer job id"),
-        ("token" = String, Query, description = "Transfer JWT")
-    ),
-    responses(
-        (status = 101, description = "WebSocket upgrade"),
-        (status = 401, description = "Token missing"),
-        (status = 403, description = "Access denied")
-    )
+    post, path = "/transfer/delete",
+    responses((status = 202, description = "Deletion queued"), (status = 200, description = "Deletion completed"))
 )]
-async fn transfer_ws_doc() {}
+async fn transfer_delete_doc() {}
+
+#[utoipa::path(
+    post, path = "/transfer/abandon",
+    responses((status = 204, description = "Expired upload retired"), (status = 409, description = "Upload still active"))
+)]
+async fn transfer_abandon_doc() {}
 
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -339,15 +206,12 @@ struct DistributorApiDoc;
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(
-        healthz_doc,
-        upload_doc,
-        delete_doc,
-        transfer_start_get_doc,
-        transfer_start_post_doc,
+        transfer_prepare_doc,
         transfer_upload_doc,
-        transfer_repack_doc,
+        transfer_ws_doc,
         transfer_move_doc,
-        transfer_ws_doc
+        transfer_delete_doc,
+        transfer_abandon_doc
     ),
     modifiers(&LoaderModifier)
 )]

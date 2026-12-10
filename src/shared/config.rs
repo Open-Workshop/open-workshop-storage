@@ -26,6 +26,9 @@ pub struct AppConfig {
     pub blurhash_cache_size: usize,
     pub blurhash_cache_max_bytes: usize,
     pub blurhash_cache_ttl_seconds: u64,
+    pub blurhash_components_x: Option<u32>,
+    pub blurhash_components_y: Option<u32>,
+    pub blurhash_max_dimension: Option<u32>,
     pub cleanup_interval_seconds: u64,
     pub job_ttl_seconds: u64,
     pub delete_file: Option<String>,
@@ -99,6 +102,12 @@ impl AppConfig {
             blurhash_cache_size,
             blurhash_cache_max_bytes,
             blurhash_cache_ttl_seconds,
+            blurhash_components_x: read_env_value("BLURHASH_COMPONENTS_X")
+                .and_then(|v| v.parse().ok()),
+            blurhash_components_y: read_env_value("BLURHASH_COMPONENTS_Y")
+                .and_then(|v| v.parse().ok()),
+            blurhash_max_dimension: read_env_value("BLURHASH_MAX_DIMENSION")
+                .and_then(|v| v.parse().ok()),
             cleanup_interval_seconds,
             job_ttl_seconds,
             delete_file,
@@ -113,6 +122,22 @@ impl AppConfig {
             "upload_file" => self.upload_file.as_deref(),
             "storage_manage_token" => self.storage_manage_token.as_deref(),
             _ => None,
+        }
+    }
+
+    pub fn blurhash_components(&self) -> anyhow::Result<(u32, u32)> {
+        match (self.blurhash_components_x, self.blurhash_components_y) {
+            (Some(x @ 1..=9), Some(y @ 1..=9)) => Ok((x, y)),
+            _ => anyhow::bail!("BLURHASH_COMPONENTS_X and BLURHASH_COMPONENTS_Y must be configured integers from 1 to 9"),
+        }
+    }
+
+    pub fn blurhash_image_dimension(&self) -> anyhow::Result<u32> {
+        match self.blurhash_max_dimension {
+            Some(size @ 1..=16384) => Ok(size),
+            _ => {
+                anyhow::bail!("BLURHASH_MAX_DIMENSION must be a configured integer from 1 to 16384")
+            }
         }
     }
 }

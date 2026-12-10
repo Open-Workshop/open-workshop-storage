@@ -1,6 +1,13 @@
 use super::*;
 
 #[derive(Clone)]
+pub struct ImageLimits {
+    pub source_bytes: u64,
+    pub output_bytes: usize,
+    pub pixels: u64,
+}
+
+#[derive(Clone)]
 pub struct Settings {
     pub socket: PathBuf,
     pub source_root: PathBuf,
@@ -15,15 +22,20 @@ pub struct Settings {
     pub s3_access_key: String,
     pub s3_secret_key: String,
     pub staging_limit: u64,
+    pub staging_budget: Arc<StagingBudget>,
     pub disk_reserve: u64,
     pub max_source: u64,
     pub max_unpacked: u64,
     pub pack_limit: usize,
+    pub chunk_params: ChunkParams,
+    pub compression_level: i32,
+    pub max_archive_entries: usize,
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
     pub s3_checksum_verified: bool,
     /// Opt-in capacity for incoming uploads; None keeps migration mode unchanged.
     pub incoming_limit: Option<u64>,
+    pub image_limits: Option<ImageLimits>,
 }
 
 impl Settings {
@@ -35,18 +47,13 @@ impl Settings {
             }
             Ok(v)
         }
-        fn number(key: &str, default: u64) -> anyhow::Result<u64> {
-            Ok(std::env::var(key)
-                .ok()
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(default))
+        fn number(key: &str) -> anyhow::Result<u64> {
+            required(key)?
+                .parse()
+                .map_err(|error| anyhow::anyhow!("{key} must be an unsigned integer: {error}"))
         }
         let source_root = std::fs::canonicalize(required("OW_DEDUP_SOURCE_ROOT")?)?;
-        let file_source_root = std::fs::canonicalize(
-            std::env::var("OW_DEDUP_FILE_SOURCE_ROOT")
-                .unwrap_or_else(|_| source_root.to_string_lossy().into_owned()),
-        )?;
+        let file_source_root = std::fs::canonicalize(required("OW_DEDUP_FILE_SOURCE_ROOT")?)?;
         let staging_root = std::fs::canonicalize(required("OW_DEDUP_STAGING_ROOT")?)?;
         if std::fs::metadata(&staging_root)?.permissions().mode() & 0o077 != 0 {
             anyhow::bail!("staging directory must be private");
@@ -60,6 +67,11 @@ impl Settings {
         {
             anyhow::bail!("both source roots and staging root must be separate");
         }
+        let staging_limit = number("OW_DEDUP_STAGING_LIMIT_BYTES")?;
+        let staging_total = number("OW_DEDUP_STAGING_TOTAL_BYTES")?;
+        if staging_total < staging_limit {
+            anyhow::bail!("shared staging limit must cover at least one per-job limit");
+        }
         let settings = Self {
             socket: required("OW_DEDUP_SOCKET")?.into(),
             source_root,
@@ -69,20 +81,29 @@ impl Settings {
             database_name: required("OW_DEDUP_DATABASE_NAME")?,
             s3_endpoint: required("OW_DEDUP_S3_ENDPOINT")?,
             s3_bucket: required("OW_DEDUP_S3_BUCKET")?,
-            s3_prefix: std::env::var("OW_DEDUP_S3_PREFIX").unwrap_or_default(),
+            // An empty prefix is permitted, but must be an explicit choice.
+            s3_prefix: std::env::var("OW_DEDUP_S3_PREFIX")?,
             s3_region: required("OW_DEDUP_S3_REGION")?,
             s3_access_key: required("OW_DEDUP_S3_ACCESS_KEY")?,
             s3_secret_key: required("OW_DEDUP_S3_SECRET_KEY")?,
-            staging_limit: number("OW_DEDUP_STAGING_LIMIT_BYTES", 16 * 1024 * 1024 * 1024)?,
-            disk_reserve: number("OW_DEDUP_DISK_RESERVE_BYTES", 50 * 1024 * 1024 * 1024)?,
-            max_source: number("OW_DEDUP_MAX_SOURCE_BYTES", 20 * 1024 * 1024 * 1024)?,
-            max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES", 50 * 1024 * 1024 * 1024)?,
-            pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES", 16 * 1024 * 1024)?)?,
-            read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND", 16 * 1024 * 1024)?,
-            s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS", 600)?,
+            staging_limit,
+            staging_budget: Arc::new(StagingBudget::new(staging_total)?),
+            disk_reserve: number("OW_DEDUP_DISK_RESERVE_BYTES")?,
+            max_source: number("OW_DEDUP_MAX_SOURCE_BYTES")?,
+            max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES")?,
+            pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES")?)?,
+            chunk_params: ChunkParams {
+                min: usize::try_from(number("OW_DEDUP_CHUNK_MIN_BYTES")?)?,
+                average: usize::try_from(number("OW_DEDUP_CHUNK_AVERAGE_BYTES")?)?,
+                max: usize::try_from(number("OW_DEDUP_CHUNK_MAX_BYTES")?)?,
+            },
+            compression_level: i32::try_from(number("OW_DEDUP_COMPRESSION_LEVEL")?)?,
+            max_archive_entries: usize::try_from(number("OW_DEDUP_MAX_ARCHIVE_ENTRIES")?)?,
+            read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND")?,
+            s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS")?,
             s3_checksum_verified: match std::env::var("OW_DEDUP_S3_VERIFY_MODE").as_deref() {
                 Ok("checksum") => true,
-                Ok("readback") | Err(std::env::VarError::NotPresent) => false,
+                Ok("readback") => false,
                 _ => anyhow::bail!("OW_DEDUP_S3_VERIFY_MODE must be readback or checksum"),
             },
             incoming_limit: match std::env::var("OW_DEDUP_INCOMING_LIMIT_BYTES") {
@@ -90,15 +111,37 @@ impl Settings {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(error) => return Err(error.into()),
             },
+            image_limits: if std::env::var("OW_DEDUP_PUBLIC_IMAGE_UPLOADS").as_deref() == Ok("1") {
+                Some(ImageLimits {
+                    source_bytes: number("OW_HOT_QUEUE_MAX_IMAGE_BYTES")?,
+                    output_bytes: usize::try_from(number("OW_DEDUP_IMAGE_MAX_OUTPUT_BYTES")?)?,
+                    pixels: number("OW_DEDUP_IMAGE_MAX_PIXELS")?,
+                })
+            } else {
+                None
+            },
         };
         if settings.s3_timeout_seconds == 0
             || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
             || settings.max_source == 0
             || settings.max_unpacked == 0
+            || settings.max_archive_entries == 0
             || settings.incoming_limit == Some(0)
         {
             anyhow::bail!("dedup limits must be nonzero");
+        }
+        if settings.image_limits.as_ref().is_some_and(|limits| {
+            limits.source_bytes == 0
+                || limits.source_bytes > settings.max_source
+                || limits.output_bytes == 0
+                || limits.pixels == 0
+        }) {
+            anyhow::bail!("image limits must be positive and fit within source limit");
+        }
+        settings.chunk_params.validate()?;
+        if !(1..=3).contains(&settings.compression_level) {
+            anyhow::bail!("OW_DEDUP_COMPRESSION_LEVEL must be between 1 and 3");
         }
         if settings.incoming_limit.is_some() && settings.source_root != settings.file_source_root {
             anyhow::bail!("incoming uploads require the same archive and file source root");
@@ -113,14 +156,20 @@ impl Settings {
             Ok("1") => anyhow::bail!(
                 "public archive uploads require incoming capacity and a transfer JWT secret"
             ),
-            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            Ok("0") => {}
             _ => anyhow::bail!("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS must be 0 or 1"),
         }
         match std::env::var("OW_DEDUP_MANAGER_CALLBACKS").as_deref() {
             Ok("1") if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref() == Ok("1") => {}
             Ok("1") => anyhow::bail!("manager callbacks require public archive uploads"),
-            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            Ok("0") => {}
             _ => anyhow::bail!("OW_DEDUP_MANAGER_CALLBACKS must be 0 or 1"),
+        }
+        match std::env::var("OW_DEDUP_PUBLIC_IMAGE_UPLOADS").as_deref() {
+            Ok("1") if std::env::var("OW_DEDUP_MANAGER_CALLBACKS").as_deref() == Ok("1") => {}
+            Ok("1") => anyhow::bail!("public image uploads require manager callbacks"),
+            Ok("0") => {}
+            _ => anyhow::bail!("OW_DEDUP_PUBLIC_IMAGE_UPLOADS must be 0 or 1"),
         }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");

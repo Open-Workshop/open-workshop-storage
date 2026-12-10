@@ -411,14 +411,23 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         s3_access_key: access,
         s3_secret_key: secret,
         staging_limit: 10 * 1024 * 1024,
+        staging_budget: Arc::new(StagingBudget::new(10 * 1024 * 1024)?),
         disk_reserve: 0,
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        chunk_params: ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        compression_level: 1,
+        max_archive_entries: 100_000,
         read_bytes_per_second: 100 * 1024 * 1024,
         s3_timeout_seconds: 30,
         s3_checksum_verified: false,
         incoming_limit: Some(1024 * 1024),
+        image_limits: None,
     };
     let incoming = Arc::new(incoming::Incoming::open(
         &sources,
@@ -433,6 +442,8 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         settings,
         store.clone(),
         bucket,
+        Some(incoming.clone()),
+        None,
     ));
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let content = format!("unique roundtrip {}", uuid::Uuid::new_v4());

@@ -45,7 +45,7 @@ cargo run --bin token_gen
 ```bash
 cargo check
 cargo test
-cargo build --release
+cargo build --release --features dedup-storage
 ```
 
 ## Run
@@ -53,16 +53,18 @@ cargo build --release
 Distributor:
 
 ```bash
-OPEN_WORKSHOP_PORT=8000 cargo run --bin distributor
+OPEN_WORKSHOP_HOST=127.0.0.1 OPEN_WORKSHOP_PORT=8000 OW_DISTRIBUTOR_DEDUP_ENABLED=1 cargo run --features dedup-storage --bin distributor
 ```
 
 Loader:
 
 ```bash
-OPEN_WORKSHOP_PORT=8001 cargo run --bin loader
+cargo run --features dedup-storage --bin loader
 ```
 
-The services also respect `OPEN_WORKSHOP_HOST`, which defaults to `0.0.0.0`.
+Both services require additional explicit configuration; see
+[Distributor](docs/DEDUP_DISTRIBUTOR.md) and [Loader](docs/DEDUP_LOADER.md).
+The new storage integration is not yet ready for deployment.
 
 For systemd deployment, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 

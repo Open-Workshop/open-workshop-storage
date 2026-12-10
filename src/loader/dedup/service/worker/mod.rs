@@ -13,6 +13,16 @@ struct StagedJob {
     prepared: Prepared,
 }
 
+struct PreparedWhole {
+    file: File,
+    size: u64,
+    hash: [u8; 32],
+    hash_ms: u64,
+    content_type: String,
+    // Keep converted scratch data alive until S3 has finished reading it.
+    _scratch: Option<Staging>,
+}
+
 mod batch;
 mod prepare;
 
@@ -27,7 +37,12 @@ pub(super) async fn worker_loop(
     settings: Settings,
     store: Arc<dyn ObjectStore>,
     bucket: Box<s3::Bucket>,
+    incoming: Option<Arc<incoming::Incoming>>,
+    hot: Option<Arc<hot_receive::HotReceiver>>,
 ) -> anyhow::Result<()> {
+    let lane = worker.lane();
+    let handles_archives = lane != crate::loader::dedup::queue::WorkerLane::Resources;
+    let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
     let mut next_cleanup = Instant::now() + Duration::from_secs(600);
     let mut next_recovery = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
@@ -36,7 +51,7 @@ pub(super) async fn worker_loop(
     loop {
         // Recovery precedes claiming work so a retried job never hides its
         // previous multipart upload by becoming running again.
-        if Instant::now() >= next_recovery {
+        if handles_resources && Instant::now() >= next_recovery {
             match recover_multiparts(&mut worker, &bucket, &settings.s3_prefix, 10).await {
                 Ok(_) => {}
                 Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {}
@@ -52,25 +67,39 @@ pub(super) async fn worker_loop(
         if Instant::now() >= next_cleanup {
             // Cleanup is part of recovering interrupted uploads, not pack
             // optimization. Leave the DB record intact on a timed-out delete.
-            match tokio::time::timeout(
-                Duration::from_secs(30),
-                cleanup_abandoned_packs(&mut worker, store.as_ref(), 86_400, 10),
-            )
-            .await
-            {
-                Ok(Ok(count)) if count > 0 => tracing::info!(count, "abandoned packs removed"),
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => tracing::warn!(error=%err, "abandoned pack cleanup deferred"),
-                Err(_) => tracing::warn!("abandoned pack cleanup timed out"),
+            if handles_archives {
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    cleanup_abandoned_packs(&mut worker, store.as_ref(), 86_400, 10),
+                )
+                .await
+                {
+                    Ok(Ok(count)) if count > 0 => tracing::info!(count, "abandoned packs removed"),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => tracing::warn!(error=%err, "abandoned pack cleanup deferred"),
+                    Err(_) => tracing::warn!("abandoned pack cleanup timed out"),
+                }
             }
             next_cleanup = Instant::now() + Duration::from_secs(600);
-            if let Err(error) =
-                cleanup_abandoned_files(&mut worker, store.as_ref(), 86_400, 10).await
-            {
-                tracing::warn!(%error, "abandoned whole-file cleanup deferred");
+            if handles_resources {
+                if let Err(error) =
+                    cleanup_abandoned_files(&mut worker, store.as_ref(), 86_400, 10).await
+                {
+                    tracing::warn!(%error, "abandoned whole-file cleanup deferred");
+                }
             }
         }
-        let Some(job) = worker.next().await? else {
+        let next = match worker.next_ordered(hot.is_some()).await {
+            Ok(next) => next,
+            Err(error) if is_transaction_conflict(&error) => {
+                // InnoDB rolled back the entire claim; no job was started.
+                tracing::warn!(%error, "queue claim conflicted; retrying");
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(job) = next else {
             if flush_staged(
                 &mut worker,
                 store.as_ref(),
@@ -87,6 +116,31 @@ pub(super) async fn worker_loop(
             continue;
         };
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
+        let local_hot = if matches!(
+            job.operation.as_str(),
+            "ingest" | "replace" | "put_file" | "replace_file"
+        ) {
+            match (
+                &incoming,
+                &hot,
+                crate::loader::dedup::queue::incoming_id(&job.source)?,
+            ) {
+                (Some(incoming), Some(hot), Some(id)) => {
+                    if let Err(error) = incoming.materialize_hot(hot, id).await {
+                        worker
+                            .defer(&job.id, &format!("hot source unavailable: {error:#}"))
+                            .await?;
+                        tokio::time::sleep(Duration::from_secs(settings.s3_timeout_seconds)).await;
+                        continue;
+                    }
+                    Some(id)
+                }
+                (_, Some(_), Some(_)) => anyhow::bail!("hot source requires local staging"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if matches!(
             job.operation.as_str(),
             "put_file" | "replace_file" | "delete_file"
@@ -101,6 +155,11 @@ pub(super) async fn worker_loop(
             pending_bytes = 0;
             pending_manifest_memory = 0;
             if deferred {
+                if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
+                    if let Err(error) = incoming.discard_hot_local(id).await {
+                        tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+                    }
+                }
                 worker
                     .defer(&job.id, "backend unavailable before whole-file operation")
                     .await?;
@@ -120,7 +179,15 @@ pub(super) async fn worker_loop(
                 .await?;
                 match prepared {
                     Err(error) => Err(error),
-                    Ok((file, size, hash, hash_ms, content_type)) => {
+                    Ok(prepared) => {
+                        let PreparedWhole {
+                            file,
+                            size,
+                            hash,
+                            hash_ms,
+                            content_type,
+                            _scratch,
+                        } = prepared;
                         let version = uuid::Uuid::new_v4();
                         match register_version(
                             &mut worker,
@@ -155,6 +222,11 @@ pub(super) async fn worker_loop(
                     }
                 }
             };
+            if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
+                if let Err(error) = incoming.discard_hot_local(id).await {
+                    tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+                }
+            }
             match result {
                 Ok(()) => tracing::info!(job_id=%job.id, "whole-file operation complete"),
                 Err(error) if is_backend_failure(&error) => {
@@ -218,6 +290,11 @@ pub(super) async fn worker_loop(
             pending_bytes = 0;
             pending_manifest_memory = 0;
             if deferred {
+                if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
+                    if let Err(error) = incoming.discard_hot_local(id).await {
+                        tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+                    }
+                }
                 worker
                     .defer(&job.id, "backend unavailable before replacement")
                     .await?;
@@ -236,6 +313,11 @@ pub(super) async fn worker_loop(
             prepare(&prep_settings, &prep_job, prep_pool, runtime)
         })
         .await?;
+        if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
+            if let Err(error) = incoming.discard_hot_local(id).await {
+                tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+            }
+        }
         match prepared {
             Ok(prepared) => {
                 let staged_bytes = prepared.spool.bytes();
@@ -307,6 +389,16 @@ pub(super) async fn worker_loop(
     }
 }
 
+fn is_transaction_conflict(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+            .is_some_and(|error| matches!(error.number(), 1213 | 1205))
+    })
+}
+
 pub(crate) fn is_backend_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<object_store::Error>()
@@ -318,5 +410,9 @@ pub(crate) fn is_backend_failure(err: &anyhow::Error) -> bool {
             // it as the io error's payload, so inspect that explicitly.
             || cause.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref())
                 .is_some_and(|inner| inner.is::<sqlx::Error>())
+            || cause.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref())
+                .is_some_and(|inner| inner.is::<crate::loader::dedup::staging::StagingBudgetExhausted>())
+            || cause.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref())
+                .is_some_and(|inner| inner.is::<crate::loader::dedup::staging::DiskReserveReached>())
     })
 }

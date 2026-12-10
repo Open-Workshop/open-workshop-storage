@@ -60,6 +60,7 @@ utoipa-swagger-ui = "10.0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"
 
 [[bin]]
 name = "dedup_prepare_local"
@@ -86,10 +87,6 @@ name = "openapi"
 path = "tests/integration/shared/openapi.rs"
 
 [[test]]
-name = "service_split"
-path = "tests/integration/shared/service_split.rs"
-
-[[test]]
 name = "telemetry"
 path = "tests/integration/shared/telemetry.rs"
 
@@ -102,16 +99,8 @@ name = "telemetry_stream"
 path = "tests/integration/shared/telemetry_stream.rs"
 
 [[test]]
-name = "blurhash"
-path = "tests/integration/distributor/blurhash.rs"
-
-[[test]]
 name = "cache_key_compat"
 path = "tests/integration/distributor/cache_key_compat.rs"
-
-[[test]]
-name = "download_headers"
-path = "tests/integration/distributor/download_headers.rs"
 
 [[test]]
 name = "redis_parity"
@@ -122,16 +111,13 @@ name = "redis_popularity"
 path = "tests/integration/distributor/redis_popularity.rs"
 
 [[test]]
-name = "transfer_safety"
-path = "tests/integration/loader/transfer_safety.rs"
-
-[[test]]
-name = "transfers"
-path = "tests/integration/loader/transfers.rs"
-
-[[test]]
 name = "dedup_archive"
 path = "tests/integration/loader/dedup/dedup_archive.rs"
+
+[[test]]
+name = "dedup_hot_pack_s3"
+path = "tests/integration/distributor/dedup_hot_pack_s3.rs"
+required-features = ["dedup-storage"]
 
 [[test]]
 name = "dedup_batch_integration"

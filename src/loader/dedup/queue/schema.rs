@@ -179,6 +179,10 @@ impl Queue {
             new_chunks BIGINT UNSIGNED NOT NULL, new_plain_bytes BIGINT UNSIGNED NOT NULL,\
             new_stored_bytes BIGINT UNSIGNED NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
             ) ENGINE=InnoDB").execute(&pool).await?;
+        // Assigned lazily when a guarded delete is requested. Replacements
+        // delete the archive row, cascading the generation automatically.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_archive_generation (object_key VARBINARY(512) PRIMARY KEY,generation BINARY(16) NOT NULL,FOREIGN KEY(object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE) ENGINE=InnoDB")
+            .execute(&pool).await?;
         // Whole resources use immutable S3 objects; metadata and the current
         // logical-key mapping remain in MySQL. Retired versions are retained
         // until a separate reader-safe reclamation protocol exists.

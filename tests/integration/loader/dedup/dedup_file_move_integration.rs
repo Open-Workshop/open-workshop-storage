@@ -124,7 +124,7 @@ async fn verified_file_move_is_atomic_and_keeps_old_s3_version() -> anyhow::Resu
     let avatar_version = put(&queue, &mut worker, &second, 35).await?;
     let request_id = uuid::Uuid::new_v4();
     queue
-        .enqueue_file_move(&second, &avatar, false, request_id)
+        .enqueue_file_upsert(&second, &avatar, request_id)
         .await?;
     let job = worker.next().await?.unwrap();
     commit_file_move(&mut worker, &job).await?;
@@ -136,6 +136,23 @@ async fn verified_file_move_is_atomic_and_keeps_old_s3_version() -> anyhow::Resu
         queue.result(&request_id.to_string()).await?.unwrap()["replaced"],
         false
     );
+    let third = format!("prepared/file/{}", uuid::Uuid::new_v4());
+    let replacement_version = put(&queue, &mut worker, &third, 61).await?;
+    let replace_id = uuid::Uuid::new_v4();
+    queue
+        .enqueue_file_upsert(&third, &avatar, replace_id)
+        .await?;
+    let job = worker.next().await?.unwrap();
+    commit_file_move(&mut worker, &job).await?;
+    let result = queue.result(&replace_id.to_string()).await?.unwrap();
+    assert_eq!(result["object_version"], replacement_version.to_string());
+    assert_eq!(result["replaced"], true);
+    let old_state: String =
+        sqlx::query_scalar("SELECT CAST(state AS CHAR) FROM ow_dedup_file_versions WHERE id=?")
+            .bind(avatar_version.as_bytes().to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(old_state, "retired");
     worker.shutdown().await?;
     Ok(())
 }

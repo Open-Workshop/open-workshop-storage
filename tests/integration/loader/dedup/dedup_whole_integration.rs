@@ -182,8 +182,30 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         old_id.as_bytes(),
         "old version stays visible while upload is unverified"
     );
+    let delete_request = uuid::Uuid::new_v4();
+    let stale_delete_id = queue
+        .enqueue_guarded_file_delete(&key, delete_request)
+        .await?;
+    assert_eq!(
+        queue.get(&stale_delete_id).await?.unwrap().attributes["expected_version"],
+        old_id.to_string()
+    );
     mark_verified(&mut worker, &replacement, new_id).await?;
     publish_version(&mut worker, &replacement, new_id).await?;
+    assert_eq!(
+        queue
+            .enqueue_guarded_file_delete(&key, delete_request)
+            .await?,
+        stale_delete_id
+    );
+    assert!(queue
+        .enqueue_guarded_file_delete(&format!("{key}-other"), delete_request)
+        .await
+        .is_err());
+    assert_eq!(
+        queue.get(&stale_delete_id).await?.unwrap().attributes["expected_version"],
+        old_id.to_string()
+    );
     assert_eq!(
         queue.result(&replacement.id).await?.unwrap()["size_bytes"],
         80
@@ -204,15 +226,29 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         "prior object is retained for existing readers"
     );
 
-    let delete_id = queue
-        .enqueue_file(
-            "delete_file",
-            &key,
-            "",
-            &serde_json::json!({}),
-            uuid::Uuid::new_v4(),
-        )
+    let stale_delete = worker.next().await?.unwrap();
+    assert_eq!(stale_delete.id, stale_delete_id);
+    assert!(
+        delete_file(&mut worker, &stale_delete).await.is_err(),
+        "an old delete must not remove a replacement"
+    );
+    let current: Vec<u8> =
+        sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=?")
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(current, new_id.as_bytes());
+    worker
+        .finish(&stale_delete.id, Some("version changed"))
         .await?;
+
+    let delete_id = queue
+        .enqueue_guarded_file_delete(&key, uuid::Uuid::new_v4())
+        .await?;
+    assert_eq!(
+        queue.get(&delete_id).await?.unwrap().attributes["expected_version"],
+        new_id.to_string()
+    );
     let delete = worker.next().await?.unwrap();
     assert_eq!(delete.id, delete_id);
     assert!(delete_file(&mut worker, &delete).await?);

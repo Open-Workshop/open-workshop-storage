@@ -1,0 +1,62 @@
+# Template only: replace every __PLACEHOLDER__ before validating the config.
+# Put the upstream in the http block, and the locations in the HTTPS server
+# serving STORAGE_URL. Match the configured loopback listener and port.
+upstream ow_dedup_loader {
+    server __LOADER_LOOPBACK_ADDRESS_AND_PORT__;
+}
+
+location = /transfer/prepare {
+    client_max_body_size __PREPARE_BODY_LIMIT__;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_pass http://ow_dedup_loader;
+}
+
+location = /transfer/upload {
+    client_max_body_size __UPLOAD_BODY_LIMIT__;
+    client_body_timeout __CLIENT_BODY_TIMEOUT__;
+    proxy_connect_timeout __CONNECT_TIMEOUT__;
+    proxy_read_timeout __UPSTREAM_TIMEOUT__;
+    proxy_send_timeout __UPSTREAM_TIMEOUT__;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_pass http://ow_dedup_loader;
+}
+
+location ^~ /transfer/ws/ {
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout __WEBSOCKET_TIMEOUT__;
+    proxy_buffering off;
+    proxy_pass http://ow_dedup_loader;
+}
+
+# These routes also require the management token. Restrict the network path to
+# the actual direct Manager peer; do not trust arbitrary X-Forwarded-For values.
+location = /transfer/move {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
+location = /transfer/abandon {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
+location = /transfer/delete {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
+# Never proxy the Loader's private /jobs, /incoming, /notifications or /stats.

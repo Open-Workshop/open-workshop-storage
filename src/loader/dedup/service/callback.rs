@@ -1,4 +1,4 @@
-//! Opt-in delivery of archive upload outcomes to Manager.
+//! Opt-in delivery of upload outcomes to Manager.
 use super::*;
 use crate::loader::dedup::queue::JobNotification;
 use crate::shared::{auth, config::AppConfig, http_client::build_hyper_client};
@@ -9,6 +9,7 @@ use http_body_util::Full;
 pub(super) struct Sender {
     queue: Queue,
     incoming: Arc<incoming::Incoming>,
+    hot: Option<Arc<hot_receive::HotReceiver>>,
     config: AppConfig,
     uri: Uri,
 }
@@ -17,6 +18,7 @@ impl Sender {
     pub fn new(
         queue: Queue,
         incoming: Arc<incoming::Incoming>,
+        hot: Option<Arc<hot_receive::HotReceiver>>,
         config: AppConfig,
     ) -> anyhow::Result<Self> {
         let target = config
@@ -48,6 +50,7 @@ impl Sender {
         Ok(Self {
             queue,
             incoming,
+            hot,
             config,
             uri,
         })
@@ -62,7 +65,7 @@ impl Sender {
         if !matches!(job.status.as_str(), "complete" | "failed")
             || job.status != event.status
             || job.attempts != event.attempt
-            || job.operation != "ingest"
+            || !matches!(job.operation.as_str(), "ingest" | "put_file")
             || job.object_key != event.object_key
         {
             anyhow::bail!("upload notification changed");
@@ -73,11 +76,21 @@ impl Sender {
             .get("job_id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("upload ID missing"))?;
+        let expected_key = if job.operation == "ingest" {
+            format!("prepared/archive/{internal_id}")
+        } else {
+            format!("prepared/file/{internal_id}")
+        };
         if uuid::Uuid::parse_str(external_id)? != internal_id
             || job.source != format!(".ow-incoming/{internal_id}")
-            || job.object_key != format!("prepared/archive/{internal_id}")
+            || job.object_key != expected_key
         {
             anyhow::bail!("upload binding mismatch");
+        }
+        if job.operation == "put_file" {
+            return self
+                .deliver_image(&job, event, upload, external_id, internal_id)
+                .await;
         }
         let mod_id = upload
             .get("mod_id")
@@ -115,6 +128,71 @@ impl Sender {
             serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"failed", "mod_id":mod_id,
                 "mode":mode,"pack_format":"zip","reason":"processing_failed","storage_layout":"dedup-v1"})
         };
+        self.send_callback(&value).await?;
+        self.finish_delivery(&job, event, internal_id).await
+    }
+
+    async fn deliver_image(
+        &self,
+        job: &Job,
+        event: &JobNotification,
+        upload: &serde_json::Value,
+        external_id: &str,
+        internal_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        let storage_type = upload
+            .get("storage_type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image storage type missing"))?;
+        let action = upload
+            .get("callback_action")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image callback action missing"))?;
+        let target = upload
+            .get("target_path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image target missing"))?;
+        let context = upload
+            .get("callback_context")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("image context missing"))?;
+        if upload
+            .get("image_conversion")
+            .and_then(serde_json::Value::as_str)
+            != Some("webp")
+            || !matches!(
+                (storage_type, action),
+                ("resource", "resource_add" | "resource_edit") | ("avatar", "avatar_set")
+            )
+        {
+            anyhow::bail!("image upload binding mismatch");
+        }
+        let mut value = serde_json::json!({"job_id":external_id,"transfer_kind":"img",
+            "storage_type":storage_type,"file_kind":"img","callback_action":action,
+            "callback_context":context,"target_path":target,"resource_sort_order":upload.get("resource_sort_order"),
+            "storage_layout":"dedup-v1"});
+        if job.status == "complete" {
+            let result = event
+                .result
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("image result missing"))?;
+            if result["kind"] != "file"
+                || result["operation"] != "put_file"
+                || result["object_key"] != job.object_key
+                || result["size_bytes"].as_u64().is_none()
+            {
+                anyhow::bail!("image result mismatch");
+            }
+            value["status"] = "success".into();
+        } else {
+            value["status"] = "failed".into();
+            value["reason"] = "processing_failed".into();
+        }
+        self.send_callback(&value).await?;
+        self.finish_delivery(job, event, internal_id).await
+    }
+
+    async fn send_callback(&self, value: &serde_json::Value) -> anyhow::Result<()> {
         let payload = value
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("invalid callback payload"))?;
@@ -128,7 +206,7 @@ impl Sender {
         let request = Request::post(self.uri.clone())
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?;
+            .body(Full::new(Bytes::from(serde_json::to_vec(value)?)))?;
         let timeout = self
             .config
             .transfer_callback_timeout_seconds
@@ -142,10 +220,24 @@ impl Sender {
         if !response.status().is_success() {
             anyhow::bail!("manager callback returned {}", response.status());
         }
+        Ok(())
+    }
+
+    async fn finish_delivery(
+        &self,
+        job: &Job,
+        event: &JobNotification,
+        internal_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
         // If a crash occurs between these steps, Manager returns success for
         // the repeated callback and release is idempotent on its tombstone.
         if job.status == "complete" {
-            self.incoming.release(&self.queue, internal_id).await?;
+            if let Some(hot) = &self.hot {
+                hot.release_stored(internal_id).await?;
+                self.incoming.discard_hot_local(internal_id).await?;
+            } else {
+                self.incoming.release(&self.queue, internal_id).await?;
+            }
         }
         match self
             .queue
@@ -160,7 +252,7 @@ impl Sender {
     pub async fn run(self) {
         let mut cursor = String::new();
         loop {
-            match self.queue.pending_archive_uploads(20, &cursor).await {
+            match self.queue.pending_manager_uploads(20, &cursor).await {
                 Ok(events) if events.is_empty() => {
                     cursor.clear();
                     tokio::time::sleep(Duration::from_secs(5)).await;

@@ -2,9 +2,9 @@
 //! the other routes on the private socket are trusted internal operations.
 use super::*;
 use crate::shared::{auth, config::AppConfig};
+#[cfg(test)]
+use axum::{body::Body, extract::Request};
 use axum::{
-    body::Body,
-    extract::Request,
     http::{header, HeaderMap},
     response::Response,
 };
@@ -12,8 +12,11 @@ use axum::{
 #[derive(Clone)]
 struct UploadApi {
     queue: Queue,
+    #[cfg(test)]
     incoming: Arc<incoming::Incoming>,
     config: AppConfig,
+    image_enabled: bool,
+    poll_interval_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -23,11 +26,12 @@ struct Query {
 }
 
 #[derive(Debug)]
-struct Claims {
-    id: uuid::Uuid,
-    external_id: String,
-    mod_id: u64,
-    mode: String,
+pub(super) struct Claims {
+    pub(super) id: uuid::Uuid,
+    pub(super) external_id: String,
+    pub(super) object_key: String,
+    pub(super) operation: &'static str,
+    pub(super) attributes: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +42,85 @@ struct MoveForm {
     #[serde(rename = "path")]
     path: String,
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteForm {
+    request_id: String,
+    #[serde(rename = "type")]
+    storage_type: String,
+    path: String,
+    token: String,
+}
+
+async fn delete_resource(
+    State(api): State<UploadApi>,
+    axum::Form(form): axum::Form<DeleteForm>,
+) -> Response {
+    let config = api.config.clone();
+    let token = form.token.clone();
+    let authorized = tokio::task::spawn_blocking(move || {
+        auth::check_token(&config, "storage_manage_token", &token)
+    })
+    .await;
+    if !matches!(authorized, Ok(true)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !matches!(
+        form.storage_type.as_str(),
+        "archive" | "resource" | "avatar"
+    ) || !safe_relative(&form.path)
+        || form.path.contains('\\')
+        || form.path.split('/').any(str::is_empty)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(request_id) = uuid::Uuid::parse_str(&form.request_id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let key = format!("{}/{}", form.storage_type, form.path);
+    if key.len() > 512 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let is_archive = form.storage_type == "archive";
+    let queued = if is_archive {
+        api.queue
+            .enqueue_guarded_archive_delete(&key, request_id)
+            .await
+    } else {
+        api.queue
+            .enqueue_guarded_file_delete(&key, request_id)
+            .await
+    };
+    let id = match queued {
+        Ok(id) => id,
+        Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    };
+    match api.queue.get(&id).await {
+        Ok(Some(job)) if matches!(job.status.as_str(), "queued" | "running") => {
+            let retry_seconds = api.poll_interval_ms.div_ceil(1000).to_string();
+            (
+                StatusCode::ACCEPTED,
+                [(header::RETRY_AFTER, retry_seconds)],
+                Json(serde_json::json!({"request_id": id, "status": job.status})),
+            )
+                .into_response()
+        }
+        Ok(Some(job)) if job.status == "complete" => match api.queue.result(&id).await {
+            Ok(Some(result))
+                if result["operation"] == (if is_archive { "delete" } else { "delete_file" })
+                    && result["object_key"] == key =>
+            {
+                (StatusCode::OK, Json(result)).into_response()
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        Ok(Some(job)) if job.status == "failed" => StatusCode::CONFLICT.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 fn move_id(upload: uuid::Uuid) -> uuid::Uuid {
@@ -57,7 +140,7 @@ async fn move_archive(
     State(api): State<UploadApi>,
     axum::Form(form): axum::Form<MoveForm>,
 ) -> Response {
-    let Some(token) = form.token else {
+    let Some(token) = form.token.clone() else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let config = api.config.clone();
@@ -68,7 +151,10 @@ async fn move_archive(
     if !matches!(authorized, Ok(true)) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if form.storage_type != "archive" {
+    if !matches!(
+        form.storage_type.as_str(),
+        "archive" | "resource" | "avatar"
+    ) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let Ok(upload_id) = uuid::Uuid::parse_str(&form.job_id) else {
@@ -83,6 +169,9 @@ async fn move_archive(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let data = &upload.attributes["upload"];
+    if upload.operation == "put_file" {
+        return move_image(&api, &form, &upload, upload_id).await;
+    }
     let Some(mod_id) = data
         .get("mod_id")
         .and_then(serde_json::Value::as_u64)
@@ -150,10 +239,84 @@ async fn move_archive(
     }
 }
 
-fn claims(
+async fn move_image(
+    api: &UploadApi,
+    form: &MoveForm,
+    upload: &Job,
+    upload_id: uuid::Uuid,
+) -> Response {
+    let data = &upload.attributes["upload"];
+    let kind = data.get("storage_type").and_then(serde_json::Value::as_str);
+    let action = data
+        .get("callback_action")
+        .and_then(serde_json::Value::as_str);
+    if !api.image_enabled
+        || upload.status != "complete"
+        || upload.object_key != format!("prepared/file/{upload_id}")
+        || data
+            .get("image_conversion")
+            .and_then(serde_json::Value::as_str)
+            != Some("webp")
+        || data.get("job_id").and_then(serde_json::Value::as_str) != Some(form.job_id.as_str())
+        || kind != Some(form.storage_type.as_str())
+        || data.get("target_path").and_then(serde_json::Value::as_str) != Some(form.path.as_str())
+        || !matches!(
+            (kind, action),
+            (Some("resource"), Some("resource_add" | "resource_edit"))
+                | (Some("avatar"), Some("avatar_set"))
+        )
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match api.queue.result(&upload.id).await {
+        Ok(Some(result))
+            if result["kind"] == "file"
+                && result["operation"] == "put_file"
+                && result["object_key"] == upload.object_key => {}
+        Ok(_) => return StatusCode::CONFLICT.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    let destination = format!("{}/{}", form.storage_type, form.path);
+    let request_id = move_id(upload_id);
+    let queued = if kind == Some("avatar") || action == Some("resource_edit") {
+        api.queue
+            .enqueue_file_upsert(&upload.object_key, &destination, request_id)
+            .await
+    } else {
+        api.queue
+            .enqueue_file_move(&upload.object_key, &destination, false, request_id)
+            .await
+    };
+    let id = match queued {
+        Ok(id) => id,
+        Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    };
+    let job = match api.queue.get(&id).await {
+        Ok(Some(job)) => job,
+        _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match job.status.as_str() {
+        "queued" | "running" => (StatusCode::ACCEPTED, Json(serde_json::json!({"job_id":form.job_id,"status":"pending"}))).into_response(),
+        "complete" => match api.queue.result(&id).await {
+            Ok(Some(result)) if result["operation"] == "move_file" && result["object_key"] == destination => match result["size_bytes"].as_u64() {
+                Some(size) => (StatusCode::OK, Json(serde_json::json!({"job_id":form.job_id,"final_path":destination,"final_bytes":size}))).into_response(),
+                None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        "failed" => StatusCode::CONFLICT.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(super) fn claims(
     config: &AppConfig,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
+    image_enabled: bool,
 ) -> Result<Claims, StatusCode> {
     let query: Query = serde_urlencoded::from_str(uri.query().unwrap_or(""))
         .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -166,14 +329,7 @@ fn claims(
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let payload =
         auth::decode_transfer_jwt(config, token, "storage").ok_or(StatusCode::FORBIDDEN)?;
-    if payload.get("iss").and_then(|v| v.as_str()) != Some("manager")
-        || payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("archive")
-        || payload
-            .get("pack_format")
-            .and_then(|v| v.as_str())
-            .unwrap_or("zip")
-            != "zip"
-    {
+    if payload.get("iss").and_then(|v| v.as_str()) != Some("manager") {
         return Err(StatusCode::FORBIDDEN);
     }
     let external_id = payload
@@ -185,6 +341,21 @@ fn claims(
         return Err(StatusCode::BAD_REQUEST);
     }
     if query.job_id.as_deref().is_some_and(|id| id != external_id) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if payload.get("transfer_kind").and_then(|v| v.as_str()) == Some("img") {
+        if !image_enabled {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return image_claims(&payload, id, external_id);
+    }
+    if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("archive")
+        || payload
+            .get("pack_format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("zip")
+            != "zip"
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let mod_id = payload
@@ -201,11 +372,116 @@ fn claims(
     Ok(Claims {
         id,
         external_id: external_id.to_owned(),
-        mod_id,
-        mode,
+        object_key: format!("prepared/archive/{id}"),
+        operation: "ingest",
+        attributes: serde_json::json!({"upload":{"job_id":external_id,"mod_id":mod_id,"mode":mode}}),
     })
 }
 
+fn image_claims(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    id: uuid::Uuid,
+    external_id: &str,
+) -> Result<Claims, StatusCode> {
+    // Priority is a Manager-signed claim; request headers or query parameters
+    // never select it. Only server-to-server avatar imports receive it.
+    let service_priority = match payload.get("queue_priority") {
+        None => false,
+        Some(value) if value.as_str() == Some("service") => true,
+        Some(_) => return Err(StatusCode::FORBIDDEN),
+    };
+    let reservation_max = match payload.get("reservation_max_bytes") {
+        None => None,
+        Some(value) if service_priority => Some(
+            value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(StatusCode::FORBIDDEN)?,
+        ),
+        Some(_) => return Err(StatusCode::FORBIDDEN),
+    };
+    let storage_type = payload
+        .get("storage_type")
+        .and_then(|v| v.as_str())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let action = payload
+        .get("callback_action")
+        .and_then(|v| v.as_str())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let target = payload
+        .get("target_path")
+        .and_then(|v| v.as_str())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let context = payload
+        .get("callback_context")
+        .and_then(|v| v.as_object())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if payload.get("file_kind").and_then(|v| v.as_str()) != Some("img") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match (storage_type, action) {
+        ("resource", "resource_add" | "resource_edit") => {
+            let resource_id = context
+                .get("resource_id")
+                .and_then(|v| v.as_u64())
+                .filter(|v| *v > 0)
+                .ok_or(StatusCode::FORBIDDEN)?;
+            let parts: Vec<_> = target.split('/').collect();
+            if parts.len() != 3
+                || !matches!(parts[0], "mods" | "modpacks" | "games")
+                || parts[1]
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .is_none_or(|v| parts[1] != v.to_string())
+                || parts[2] != format!("{resource_id}.webp")
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        ("avatar", "avatar_set") => {
+            let user_id = context
+                .get("user_id")
+                .and_then(|v| v.as_u64())
+                .filter(|v| *v > 0)
+                .ok_or(StatusCode::FORBIDDEN)?;
+            if target != format!("{user_id}.webp") {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        _ => return Err(StatusCode::FORBIDDEN),
+    }
+    if service_priority && (storage_type != "avatar" || action != "avatar_set") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let sort_order = payload
+        .get("resource_sort_order")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if !sort_order.is_null() && sort_order.as_i64().is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut attributes = serde_json::json!({"upload":{
+        "job_id": external_id, "image_conversion":"webp", "storage_type":storage_type,
+        "callback_action":action, "callback_context":context, "target_path":target,
+        "resource_sort_order":sort_order
+    }});
+    if service_priority {
+        attributes["queue_priority"] = "service".into();
+    }
+    if let Some(maximum) = reservation_max {
+        attributes["reservation_max_bytes"] = maximum.into();
+    }
+    Ok(Claims {
+        id,
+        external_id: external_id.to_owned(),
+        object_key: format!("prepared/file/{id}"),
+        operation: "put_file",
+        attributes,
+    })
+}
+
+#[cfg(test)]
 fn error(error: incoming::IncomingError) -> Response {
     let status = match error {
         incoming::IncomingError::Busy | incoming::IncomingError::Storage(_) => {
@@ -227,21 +503,27 @@ fn error(error: incoming::IncomingError) -> Response {
     status.into_response()
 }
 
+#[cfg(test)]
 async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Response {
-    let claims = match claims(&api.config, request.headers(), request.uri()) {
+    let claims = match claims(
+        &api.config,
+        request.headers(),
+        request.uri(),
+        api.image_enabled,
+    ) {
         Ok(claims) => claims,
         Err(status) => return status.into_response(),
     };
     let source = format!(".ow-incoming/{}", claims.id);
-    let object_key = format!("prepared/archive/{}", claims.id);
-    let attributes = serde_json::json!({"upload":{"job_id":claims.external_id,"mod_id":claims.mod_id,"mode":claims.mode}});
+    let object_key = &claims.object_key;
+    let attributes = &claims.attributes;
     let id = claims.id.to_string();
     match api.queue.get(&id).await {
         Ok(Some(job))
-            if job.object_key == object_key
+            if job.object_key == *object_key
                 && job.source == source
-                && job.attributes == attributes
-                && job.operation == "ingest" =>
+                && job.attributes == *attributes
+                && job.operation == claims.operation =>
         {
             if api.queue.subscribe_notifications(&id).await.is_err() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -265,6 +547,9 @@ async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Respons
         Some(size) => size,
         None => return StatusCode::LENGTH_REQUIRED.into_response(),
     };
+    if claims.operation == "put_file" && size > 32 * 1024 * 1024 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
     if api
         .config
         .transfer_max_bytes
@@ -303,11 +588,16 @@ async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Respons
         Ok(Err(e)) => return error(e),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     }
-    match api
-        .queue
-        .enqueue_with_id(&object_key, &source, &attributes, claims.id)
-        .await
-    {
+    let queued = if claims.operation == "ingest" {
+        api.queue
+            .enqueue_with_id(object_key, &source, attributes, claims.id)
+            .await
+    } else {
+        api.queue
+            .enqueue_file("put_file", object_key, &source, attributes, claims.id)
+            .await
+    };
+    match queued {
         Ok(_) => {}
         Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => {
             return StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -324,14 +614,45 @@ async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Respons
         .into_response()
 }
 
-pub(super) fn router(queue: Queue, incoming: Arc<incoming::Incoming>, config: AppConfig) -> Router {
+#[cfg(test)]
+pub(super) fn router(
+    queue: Queue,
+    incoming: Arc<incoming::Incoming>,
+    config: AppConfig,
+    image_enabled: bool,
+) -> Router {
     Router::new()
         .route("/transfer/upload", post(upload))
         .route("/transfer/move", post(move_archive))
+        .route("/transfer/delete", post(delete_resource))
         .with_state(UploadApi {
             queue,
             incoming,
             config,
+            image_enabled,
+            poll_interval_ms: 1000,
+        })
+}
+
+pub(super) fn move_router(
+    queue: Queue,
+    incoming: Arc<incoming::Incoming>,
+    config: AppConfig,
+    image_enabled: bool,
+    poll_interval_ms: u64,
+) -> Router {
+    #[cfg(not(test))]
+    let _ = incoming;
+    Router::new()
+        .route("/transfer/move", post(move_archive))
+        .route("/transfer/delete", post(delete_resource))
+        .with_state(UploadApi {
+            queue,
+            #[cfg(test)]
+            incoming,
+            config,
+            image_enabled,
+            poll_interval_ms,
         })
 }
 

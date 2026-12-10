@@ -2,7 +2,7 @@
 
 use object_store::memory::InMemory;
 use open_workshop_storage::loader::dedup::commit::{
-    commit_archive, commit_archive_move, IngestMetrics,
+    commit_archive, commit_archive_move, commit_delete, IngestMetrics,
 };
 use open_workshop_storage::loader::dedup::experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
@@ -151,6 +151,13 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
     let job = worker.next().await?.unwrap();
     // Fail after the source and destination mappings have been modified inside
     // the transaction, before commit, to exercise rollback of every change.
+    let delete_request = uuid::Uuid::new_v4();
+    let guarded_delete = queue
+        .enqueue_guarded_archive_delete(&destination, delete_request)
+        .await?;
+    let old_generation =
+        queue.get(&guarded_delete).await?.unwrap().attributes["expected_generation"].clone();
+    assert!(old_generation.is_string());
     sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,JSON_OBJECT())")
         .bind(&job.id)
         .execute(&db)
@@ -169,6 +176,23 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
         .execute(&db)
         .await?;
     commit_archive_move(&mut worker, &job).await?;
+    assert_eq!(
+        queue
+            .enqueue_guarded_archive_delete(&destination, delete_request)
+            .await?,
+        guarded_delete
+    );
+    assert_eq!(
+        queue.get(&guarded_delete).await?.unwrap().attributes["expected_generation"],
+        old_generation
+    );
+    let stale = worker.next().await?.unwrap();
+    assert_eq!(stale.id, guarded_delete);
+    assert!(
+        commit_delete(&mut worker, &stale).await.is_err(),
+        "queued delete must not remove a replacement"
+    );
+    worker.finish(&stale.id, Some("generation changed")).await?;
     assert_eq!(count(digest.clone()).await?, 1);
     let source_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
@@ -221,7 +245,20 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
         .enqueue_archive_move(&prepared_new, &destination_new, false, new_id)
         .await?;
     let job = worker.next().await?.unwrap();
+    let absent_guard = queue
+        .enqueue_guarded_archive_delete(&destination_new, uuid::Uuid::new_v4())
+        .await?;
+    assert!(queue.get(&absent_guard).await?.unwrap().attributes["expected_generation"].is_null());
     commit_archive_move(&mut worker, &job).await?;
+    let stale = worker.next().await?.unwrap();
+    assert_eq!(stale.id, absent_guard);
+    assert!(
+        commit_delete(&mut worker, &stale).await.is_err(),
+        "delete of an absent key must not remove a later creation"
+    );
+    worker
+        .finish(&stale.id, Some("archive created after request"))
+        .await?;
     assert_eq!(
         queue.result(&new_id.to_string()).await?.unwrap()["replaced"],
         false

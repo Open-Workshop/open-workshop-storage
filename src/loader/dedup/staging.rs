@@ -7,6 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -186,6 +187,93 @@ pub struct Staging {
     bytes: u64,
     limit: u64,
     minimum_free: u64,
+    budget: Option<Arc<StagingBudget>>,
+    reserved: u64,
+    pending: u64,
+}
+
+/// Shared by the archive and resource preparation lanes in one Loader.
+pub struct StagingBudget {
+    limit: u64,
+    usage: Mutex<BudgetUsage>,
+}
+
+#[derive(Default)]
+struct BudgetUsage {
+    used: u64,
+    pending: u64,
+}
+
+#[derive(Debug)]
+pub struct StagingBudgetExhausted;
+
+#[derive(Debug)]
+pub struct DiskReserveReached;
+
+impl std::fmt::Display for DiskReserveReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "disk reserve reached")
+    }
+}
+impl std::error::Error for DiskReserveReached {}
+
+impl std::fmt::Display for StagingBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shared staging budget exhausted")
+    }
+}
+impl std::error::Error for StagingBudgetExhausted {}
+
+impl StagingBudget {
+    pub fn new(limit: u64) -> io::Result<Self> {
+        if limit == 0 {
+            return Err(io::Error::other("shared staging budget is zero"));
+        }
+        Ok(Self {
+            limit,
+            usage: Mutex::new(BudgetUsage::default()),
+        })
+    }
+
+    fn reserve(&self, path: &Path, minimum_free: u64, bytes: u64) -> io::Result<()> {
+        let mut usage = self
+            .usage
+            .lock()
+            .map_err(|_| io::Error::other("staging budget poisoned"))?;
+        let next = usage
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| io::Error::other(StagingBudgetExhausted))?;
+        if next > self.limit {
+            return Err(io::Error::other(StagingBudgetExhausted));
+        }
+        if fs2::available_space(path)?
+            < minimum_free
+                .saturating_add(usage.pending)
+                .saturating_add(bytes)
+        {
+            return Err(io::Error::other(DiskReserveReached));
+        }
+        usage.used = next;
+        usage.pending = usage
+            .pending
+            .checked_add(bytes)
+            .ok_or_else(|| io::Error::other(StagingBudgetExhausted))?;
+        Ok(())
+    }
+
+    fn finish_write(&self, bytes: u64) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.pending = usage.pending.saturating_sub(bytes);
+        }
+    }
+
+    fn release(&self, bytes: u64, pending: u64) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.used = usage.used.saturating_sub(bytes);
+            usage.pending = usage.pending.saturating_sub(pending);
+        }
+    }
 }
 
 impl Staging {
@@ -207,7 +295,7 @@ impl Staging {
             ));
         }
         if fs2::available_space(directory)? <= minimum_free {
-            return Err(io::Error::other("disk reserve reached"));
+            return Err(io::Error::other(DiskReserveReached));
         }
         let path = directory.join(format!("ow-dedup-{}.spool", uuid::Uuid::new_v4()));
         let file = OpenOptions::new()
@@ -222,7 +310,45 @@ impl Staging {
             bytes: 0,
             limit,
             minimum_free,
+            budget: None,
+            reserved: 0,
+            pending: 0,
         })
+    }
+
+    pub fn create_with_budget(
+        directory: &Path,
+        limit: u64,
+        minimum_free: u64,
+        budget: Arc<StagingBudget>,
+    ) -> io::Result<Self> {
+        let mut staging = Self::create_with_reserve(directory, limit, minimum_free)?;
+        staging.budget = Some(budget);
+        Ok(staging)
+    }
+
+    fn reserve_write(&mut self, length: u64) -> io::Result<()> {
+        if let Some(budget) = &self.budget {
+            budget.reserve(&self.path, self.minimum_free, length)?;
+            self.reserved = self
+                .reserved
+                .checked_add(length)
+                .ok_or_else(|| io::Error::other("staging reservation overflow"))?;
+            self.pending = self
+                .pending
+                .checked_add(length)
+                .ok_or_else(|| io::Error::other("staging reservation overflow"))?;
+            Ok(())
+        } else {
+            self.check_reserve(length)
+        }
+    }
+
+    fn finish_write(&mut self, length: u64) {
+        if let Some(budget) = &self.budget {
+            budget.finish_write(length);
+            self.pending = self.pending.saturating_sub(length);
+        }
     }
 
     pub fn chunks(&self) -> &HashMap<ChunkId, StagedChunk> {
@@ -234,9 +360,36 @@ impl Staging {
 
     pub fn check_reserve(&self, additional: u64) -> io::Result<()> {
         if fs2::available_space(&self.path)? < self.minimum_free.saturating_add(additional) {
-            return Err(io::Error::other("disk reserve reached"));
+            return Err(io::Error::other(DiskReserveReached));
         }
         Ok(())
+    }
+
+    /// Stage a single converted file with the same disk limits and cleanup
+    /// guarantees as an archive spool. The returned descriptor is for reading;
+    /// keep this Staging value alive until the upload has finished.
+    pub fn write_whole_file(&mut self, data: &[u8]) -> io::Result<File> {
+        if self.bytes != 0 || !self.chunks.is_empty() || data.is_empty() {
+            return Err(io::Error::other("whole-file staging must be empty"));
+        }
+        let length = u64::try_from(data.len()).map_err(io::Error::other)?;
+        if length > self.limit {
+            return Err(io::Error::other("staging limit exceeded"));
+        }
+        self.reserve_write(length)?;
+        let result = (|| {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("staging file closed"))?;
+            file.write_all(data)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.try_clone()
+        })();
+        self.finish_write(length);
+        let file = result?;
+        self.bytes = length;
+        Ok(file)
     }
 
     /// Reads one frame by validated in-memory location; frame buffers stay
@@ -275,10 +428,14 @@ impl ChunkSink for Staging {
         if stored_bytes == 0 || plain_bytes == 0 || end > self.limit {
             return Err(io::Error::other("staging limit exceeded or empty chunk"));
         }
-        self.check_reserve(frame.len() as u64)?;
-        let file = self.file.as_mut().expect("staging file is open");
-        file.seek(SeekFrom::Start(self.bytes))?;
-        file.write_all(frame)?;
+        self.reserve_write(frame.len() as u64)?;
+        let result = (|| {
+            let file = self.file.as_mut().expect("staging file is open");
+            file.seek(SeekFrom::Start(self.bytes))?;
+            file.write_all(frame)
+        })();
+        self.finish_write(frame.len() as u64);
+        result?;
         self.chunks.insert(
             id,
             StagedChunk {
@@ -295,7 +452,21 @@ impl ChunkSink for Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         drop(self.file.take());
-        let _ = std::fs::remove_file(&self.path);
+        let removed = std::fs::remove_file(&self.path);
+        let gone = match removed {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => {
+                tracing::error!(path=%self.path.display(), %error,
+                    reserved_bytes=self.reserved, "staging cleanup failed; space remains charged");
+                false
+            }
+        };
+        if gone {
+            if let Some(budget) = &self.budget {
+                budget.release(self.reserved, self.pending);
+            }
+        }
     }
 }
 

@@ -1,6 +1,134 @@
 use super::*;
 
 impl Queue {
+    /// Protect archive deletion against a later replacement or recreation.
+    pub async fn enqueue_guarded_archive_delete(
+        &self,
+        object_key: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
+            anyhow::bail!("invalid archive key");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = existing {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let source: Vec<u8> = row.try_get("source")?;
+            let operation: Option<String> = row.try_get("operation")?;
+            let attrs: serde_json::Value =
+                serde_json::from_str(&row.try_get::<String, _>("attributes")?)?;
+            if key != object_key.as_bytes()
+                || !source.is_empty()
+                || operation.as_deref() != Some("delete")
+                || !attrs
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("expected_generation"))
+            {
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            let exists: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT object_key FROM ow_dedup_archives WHERE object_key=? FOR UPDATE",
+            )
+            .bind(object_key.as_bytes())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let expected = if exists.is_some() {
+                let generation = uuid::Uuid::new_v4();
+                sqlx::query("INSERT INTO ow_dedup_archive_generation(object_key,generation) VALUES (?,?) ON DUPLICATE KEY UPDATE object_key=object_key")
+                    .bind(object_key.as_bytes()).bind(generation.as_bytes().as_slice()).execute(&mut *tx).await?;
+                let stored: Vec<u8> = sqlx::query_scalar(
+                    "SELECT generation FROM ow_dedup_archive_generation WHERE object_key=?",
+                )
+                .bind(object_key.as_bytes())
+                .fetch_one(&mut *tx)
+                .await?;
+                Some(uuid::Uuid::from_slice(&stored)?.to_string())
+            } else {
+                None
+            };
+            let attrs = serde_json::json!({"expected_generation": expected});
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(&b""[..])
+            .bind(attrs.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete')")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Capture the current immutable whole-file version with the request ID.
+    /// Retrying that ID must never recapture a later replacement.
+    pub async fn enqueue_guarded_file_delete(
+        &self,
+        object_key: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
+            anyhow::bail!("invalid whole-file key");
+        }
+        let id = request_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+            .bind(&id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = existing {
+            let key: Vec<u8> = row.try_get("object_key")?;
+            let source: Vec<u8> = row.try_get("source")?;
+            let operation: Option<String> = row.try_get("operation")?;
+            let attrs: serde_json::Value =
+                serde_json::from_str(&row.try_get::<String, _>("attributes")?)?;
+            if key != object_key.as_bytes()
+                || !source.is_empty()
+                || operation.as_deref() != Some("delete_file")
+                || !attrs
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("expected_version"))
+            {
+                anyhow::bail!("request ID already belongs to a different job");
+            }
+        } else {
+            let version: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT version_id FROM ow_dedup_files WHERE object_key=? FOR UPDATE",
+            )
+            .bind(object_key.as_bytes())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let expected = version
+                .map(|v| uuid::Uuid::from_slice(&v).map(|id| id.to_string()))
+                .transpose()?;
+            let attrs = serde_json::json!({"expected_version": expected});
+            sqlx::query(
+                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(object_key.as_bytes())
+            .bind(&b""[..])
+            .bind(attrs.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete_file')",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// An absent result includes jobs created before result tracking existed.
     pub async fn result(&self, id: &str) -> anyhow::Result<Option<serde_json::Value>> {
         let value: Option<String> = sqlx::query_scalar(
@@ -268,8 +396,14 @@ impl Queue {
         replace: bool,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
-        self.enqueue_move("move_archive", source, destination, replace, request_id)
-            .await
+        self.enqueue_move(
+            "move_archive",
+            source,
+            destination,
+            Some(replace),
+            request_id,
+        )
+        .await
     }
 
     pub async fn enqueue_file_move(
@@ -279,7 +413,22 @@ impl Queue {
         replace: bool,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
-        self.enqueue_move("move_file", source, destination, replace, request_id)
+        self.enqueue_move("move_file", source, destination, Some(replace), request_id)
+            .await
+    }
+
+    /// An avatar or previously external resource may require either creation
+    /// or replacement. The decision is made atomically by the queue worker.
+    pub async fn enqueue_file_upsert(
+        &self,
+        source: &str,
+        destination: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if !destination.starts_with("avatar/") && !destination.starts_with("resource/") {
+            anyhow::bail!("resource or avatar destination required");
+        }
+        self.enqueue_move("move_file", source, destination, None, request_id)
             .await
     }
 
@@ -288,7 +437,7 @@ impl Queue {
         kind: &str,
         source: &str,
         destination: &str,
-        replace: bool,
+        replace: Option<bool>,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
         if !super::valid_move_keys(kind, source, destination) {

@@ -1,4 +1,4 @@
-//! Opt-in reader configuration for the new storage backend.
+//! Reader configuration for the deduplicated storage backend.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +9,9 @@ use object_store::{
 };
 use tokio::sync::Semaphore;
 
-use crate::distributor::dedup::{catalog::Catalog, signed::SignedUrls};
+use crate::distributor::dedup::{
+    catalog::Catalog, hot_cache::HotHandle, hot_settings::HotSettings, signed::SignedUrls,
+};
 
 pub struct Reader {
     pub catalog: Catalog,
@@ -19,10 +21,10 @@ pub struct Reader {
     pub max_range_bytes: u64,
     pub plan_budget_bytes: usize,
     pub max_blurhash_bytes: u64,
+    pub hot: Option<Arc<HotHandle>>,
 }
 
 impl Reader {
-    /// Nothing changes for existing deployments unless explicitly enabled.
     pub async fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
         match std::env::var("OW_DISTRIBUTOR_DEDUP_ENABLED").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(None),
@@ -36,22 +38,29 @@ impl Reader {
             }
             Ok(value)
         }
-        fn limit(name: &str, default: usize, max: usize) -> anyhow::Result<usize> {
-            let value = std::env::var(name)
-                .ok()
-                .map(|v| v.parse())
-                .transpose()?
-                .unwrap_or(default);
+        fn limit(name: &str, max: usize) -> anyhow::Result<usize> {
+            let value = required(name)?.parse()?;
             if value == 0 || value > max {
                 anyhow::bail!("{name} is outside allowed bounds");
             }
             Ok(value)
         }
+        // Validate every bound before opening the database or S3. The second
+        // argument is a safety ceiling, never a fallback for missing config.
+        let concurrency = limit("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 64)?;
+        let max_range_bytes = limit("OW_DISTRIBUTOR_MAX_RANGE_BYTES", 16 * 1024 * 1024)? as u64;
+        let plan_budget_bytes = limit("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
+        let max_blurhash_bytes =
+            limit("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", 32 * 1024 * 1024)? as u64;
+        let signed_url_seconds = limit("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 300)? as u32;
+        let s3_timeout_seconds = limit("OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS", 3600)? as u64;
         let database_url = required("OW_DISTRIBUTOR_DATABASE_URL")?;
         let database_name = required("OW_DISTRIBUTOR_DATABASE_NAME")?;
         let endpoint = required("OW_DISTRIBUTOR_S3_ENDPOINT")?;
         let bucket = required("OW_DISTRIBUTOR_S3_BUCKET")?;
-        let prefix = std::env::var("OW_DISTRIBUTOR_S3_PREFIX").unwrap_or_default();
+        let hot_settings = HotSettings::from_env(&bucket)?;
+        // Empty means the bucket root, but must be explicitly configured.
+        let prefix = std::env::var("OW_DISTRIBUTOR_S3_PREFIX")?;
         let region = required("OW_DISTRIBUTOR_S3_REGION")?;
         let access = required("OW_DISTRIBUTOR_S3_ACCESS_KEY")?;
         let secret = required("OW_DISTRIBUTOR_S3_SECRET_KEY")?;
@@ -97,7 +106,7 @@ impl Reader {
         let signed = SignedUrls::new(
             signer_bucket,
             prefix.clone(),
-            limit("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 60, 300)? as u32,
+            signed_url_seconds,
         )?;
         let store = AmazonS3Builder::new()
             .with_endpoint(endpoint)
@@ -105,7 +114,9 @@ impl Reader {
             .with_region(region)
             .with_access_key_id(access)
             .with_secret_access_key(secret)
-            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(60)))
+            .with_client_options(
+                ClientOptions::new().with_timeout(Duration::from_secs(s3_timeout_seconds)),
+            )
             .with_allow_http(allow_http)
             .with_virtual_hosted_style_request(false)
             .build()?;
@@ -114,22 +125,7 @@ impl Reader {
         } else {
             Arc::new(PrefixStore::new(store, prefix))
         };
-        let concurrency = limit("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 4, 64)?;
-        let max_range_bytes = limit(
-            "OW_DISTRIBUTOR_MAX_RANGE_BYTES",
-            4 * 1024 * 1024,
-            16 * 1024 * 1024,
-        )? as u64;
-        let plan_budget_bytes = limit(
-            "OW_DISTRIBUTOR_PLAN_BYTES",
-            16 * 1024 * 1024,
-            128 * 1024 * 1024,
-        )?;
-        let max_blurhash_bytes = limit(
-            "OW_DISTRIBUTOR_BLURHASH_MAX_BYTES",
-            8 * 1024 * 1024,
-            32 * 1024 * 1024,
-        )? as u64;
+        let hot = hot_settings.map(|settings| HotHandle::start(settings, store.clone()));
         Ok(Some(Arc::new(Self {
             catalog,
             store,
@@ -138,6 +134,7 @@ impl Reader {
             max_range_bytes,
             plan_budget_bytes,
             max_blurhash_bytes,
+            hot,
         })))
     }
 }

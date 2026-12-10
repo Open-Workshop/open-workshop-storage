@@ -37,6 +37,26 @@ fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
     }
     Ok(hasher.finalize().into())
 }
+
+fn bounded_file_hash(file: &mut impl ReadSeek, max_bytes: u64) -> anyhow::Result<[u8; 32]> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > max_bytes {
+            anyhow::bail!("image source exceeds size limit");
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
 pub(in crate::loader::dedup::service) fn same_source(
     a: &std::fs::Metadata,
     b: &std::fs::Metadata,
@@ -124,24 +144,26 @@ pub(super) fn prepare(
     }
     verify_incoming_receipt(job, metadata.len(), before, &pool, &runtime)?;
     input.seek(SeekFrom::Start(0))?;
-    let staging = Staging::create_with_reserve(
+    let staging = Staging::create_with_budget(
         &settings.staging_root,
         settings.staging_limit,
         settings.disk_reserve,
+        settings.staging_budget.clone(),
     )?;
     let mut spool = BufferedStaging::new(staging, pool, runtime);
-    let params = ChunkParams {
-        min: 32768,
-        average: 131072,
-        max: 524288,
-    };
     let limits = ArchiveLimits {
-        max_entries: 100_000,
+        max_entries: settings.max_archive_entries,
         max_file_bytes: settings.max_unpacked,
         max_unpacked_bytes: settings.max_unpacked,
     };
     let started = Instant::now();
-    let manifest = prepare_zip(&mut input, params, 1, limits, &mut spool)?;
+    let manifest = prepare_zip(
+        &mut input,
+        settings.chunk_params,
+        settings.compression_level,
+        limits,
+        &mut spool,
+    )?;
     let prepare_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (spool, lookup) = spool.into_parts();
     if !same_source(&metadata, &input.inner.metadata()?) {
@@ -169,7 +191,32 @@ pub(super) fn prepare_whole(
     job: &Job,
     pool: sqlx::MySqlPool,
     runtime: tokio::runtime::Handle,
-) -> anyhow::Result<(File, u64, [u8; 32], u64, String)> {
+) -> anyhow::Result<PreparedWhole> {
+    let convert_image = job
+        .attributes
+        .pointer("/upload/image_conversion")
+        .and_then(|v| v.as_str())
+        == Some("webp");
+    let image_limits = if convert_image {
+        Some(
+            settings
+                .image_limits
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("image limits are not configured"))?,
+        )
+    } else {
+        None
+    };
+    if job.attributes.pointer("/upload/image_conversion").is_some() && !convert_image {
+        anyhow::bail!("unsupported image conversion");
+    }
+    if convert_image
+        && (job.operation != "put_file"
+            || job.object_key != format!("prepared/file/{}", job.id)
+            || crate::loader::dedup::queue::incoming_id(&job.source)?.is_none())
+    {
+        anyhow::bail!("image conversion requires a private incoming upload");
+    }
     if !safe_relative(&job.source) {
         anyhow::bail!("invalid whole-file source path");
     }
@@ -181,6 +228,9 @@ pub(super) fn prepare_whole(
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > settings.max_source {
         anyhow::bail!("invalid whole-file source or size limit");
+    }
+    if image_limits.is_some_and(|limits| metadata.len() > limits.source_bytes) {
+        anyhow::bail!("image source exceeds size limit");
     }
     if let Some(expected) = job.attributes.get("source_size_bytes") {
         if expected.as_u64() != Some(metadata.len()) {
@@ -204,12 +254,59 @@ pub(super) fn prepare_whole(
         seek_calls: 0,
     };
     let started = Instant::now();
-    let hash = file_hash(&mut reader)?;
+    let hash = if convert_image {
+        bounded_file_hash(
+            &mut reader,
+            image_limits.expect("image limits checked").source_bytes,
+        )?
+    } else {
+        file_hash(&mut reader)?
+    };
     if !same_source(&metadata, &reader.inner.metadata()?) {
         anyhow::bail!("whole-file source changed during hashing");
     }
     verify_incoming_receipt(job, metadata.len(), hash, &pool, &runtime)?;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if convert_image {
+        reader.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
+        reader
+            .by_ref()
+            .take(
+                image_limits
+                    .expect("image limits checked")
+                    .source_bytes
+                    .saturating_add(1),
+            )
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != metadata.len()
+            || !same_source(&metadata, &reader.inner.metadata()?)
+        {
+            anyhow::bail!("image source changed during processing");
+        }
+        let image = crate::shared::images::image_bytes_to_webp_bounded(
+            &bytes,
+            image_limits.expect("image limits checked").pixels,
+            image_limits.expect("image limits checked").output_bytes,
+        )?;
+        let size = u64::try_from(image.len())?;
+        let image_hash: [u8; 32] = Sha256::digest(&image).into();
+        let mut scratch = Staging::create_with_budget(
+            &settings.staging_root,
+            settings.staging_limit,
+            settings.disk_reserve,
+            settings.staging_budget.clone(),
+        )?;
+        let file = scratch.write_whole_file(&image)?;
+        return Ok(PreparedWhole {
+            file,
+            size,
+            hash: image_hash,
+            hash_ms: elapsed,
+            content_type: "image/webp".to_owned(),
+            _scratch: Some(scratch),
+        });
+    }
     let content_type = match job.attributes.get("content_type") {
         None => "application/octet-stream",
         Some(value) => value
@@ -217,5 +314,16 @@ pub(super) fn prepare_whole(
             .ok_or_else(|| anyhow::anyhow!("content_type must be a string"))?,
     }
     .to_owned();
-    Ok((reader.inner, metadata.len(), hash, elapsed, content_type))
+    Ok(PreparedWhole {
+        file: reader.inner,
+        size: metadata.len(),
+        hash,
+        hash_ms: elapsed,
+        content_type,
+        _scratch: None,
+    })
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/loader/dedup_prepare_image.rs"]
+mod image_tests;

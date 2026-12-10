@@ -23,7 +23,7 @@ use crate::distributor::{
     blurhash_cache::build_blurhash_cache_key,
     blurhash_service::{lookup_cache, store_cache, BlurhashOutcome},
     dedup::{catalog::WholeObject, reader::Reader, whole},
-    handlers::files::{
+    requests::{
         normalize_blurhash_target, BlurhashBatchRequest, BlurhashBatchResponse, BlurhashItemRead,
     },
 };
@@ -38,9 +38,21 @@ async fn compute(
     reader: Arc<Reader>,
     object: WholeObject,
 ) -> BlurhashOutcome {
+    let Ok((components_x, components_y)) = state.config.blurhash_components() else {
+        return BlurhashOutcome::default();
+    };
+    let Ok(max_dimension) = state.config.blurhash_image_dimension() else {
+        return BlurhashOutcome::default();
+    };
     let digest: String = object.sha256.iter().map(|b| format!("{b:02x}")).collect();
-    let cache_key =
-        build_blurhash_cache_key(&format!("s3-sha256:{digest}"), 0, object.size, 4, 3, 64);
+    let cache_key = build_blurhash_cache_key(
+        &format!("s3-sha256:{digest}"),
+        0,
+        object.size,
+        components_x,
+        components_y,
+        max_dimension,
+    );
     let mut outcome = lookup_cache(&state, &cache_key).await;
     if outcome.value.is_some() {
         return outcome;
@@ -72,9 +84,9 @@ async fn compute(
         let result = if Sha256::digest(&bytes).as_slice() == object.sha256 {
             crate::shared::images::image_bytes_to_blurhash_bounded(
                 &bytes,
-                4,
-                3,
-                64,
+                components_x,
+                components_y,
+                max_dimension,
                 MAX_DECODED_PIXELS,
             )
             .ok()

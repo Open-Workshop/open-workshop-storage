@@ -26,6 +26,15 @@ pub struct Job {
 pub struct Worker {
     pub(crate) connection: PoolConnection<MySql>,
     lock_name: String,
+    secondary_lock: Option<String>,
+    lane: WorkerLane,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerLane {
+    Combined,
+    Archives,
+    Resources,
 }
 
 #[derive(Debug, thiserror::Error)]

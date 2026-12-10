@@ -1,0 +1,244 @@
+use super::*;
+use axum::{body::to_bytes, http::Request};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use futures_util::StreamExt;
+use hmac::{Hmac, KeyInit, Mac};
+use tower::ServiceExt;
+
+fn token(id: uuid::Uuid, mod_id: u64) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({"job_id":id.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":mod_id,"mode":"create","pack_format":"zip"})).unwrap());
+    let input = format!("{header}.{payload}");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(b"test-only-secret").unwrap();
+    mac.update(input.as_bytes());
+    format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local MySQL and Garage test bucket"]
+async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
+    let url = std::env::var("OW_DEDUP_TEST_DATABASE_URL")?;
+    let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
+    let bucket = std::env::var("OW_HOT_TEST_BUCKET")?;
+    anyhow::ensure!(
+        db.ends_with("_test")
+            && endpoint == "http://127.0.0.1:3900"
+            && bucket.starts_with("ow-hot-cache-test-"),
+        "isolated local test stores required"
+    );
+    let config = super::super::hot_queue_config::HotQueueConfig {
+        public_listen: "127.0.0.1:18081".parse()?,
+        endpoint,
+        bucket,
+        region: std::env::var("OW_HOT_TEST_REGION")?,
+        access_key: std::env::var("OW_HOT_TEST_ACCESS_KEY")?,
+        secret_key: std::env::var("OW_HOT_TEST_SECRET_KEY")?,
+        max_files: 1,
+        max_bytes: 10,
+        part_bytes: 5 * 1024 * 1024,
+        timeout_seconds: 30,
+        upload_idle_seconds: 30,
+        max_concurrent_uploads: 1,
+        ticket_ttl_seconds: 120,
+        notify_interval_ms: 20,
+        max_image_bytes: 10,
+        recovery_batch_size: 10,
+        recovery_grace_seconds: 60,
+    };
+    let queue = Queue::open(&url, &db).await?;
+    let pool = queue.read_pool();
+    let admission = HotAdmission::open(
+        pool.clone(),
+        config.max_files,
+        config.max_bytes,
+        config.ticket_ttl_seconds,
+        &config.storage_identity()?,
+    )
+    .await?;
+    let uploads = super::super::hot_uploads::HotUploads::open(pool.clone()).await?;
+    let receiver = Arc::new(HotReceiver::new(uploads, &config).await?);
+    let mut app_config = AppConfig::load();
+    app_config.transfer_jwt_secret = Some("test-only-secret".into());
+    app_config.transfer_max_bytes = Some(100);
+    app_config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
+    let public = HotPublic {
+        queue: queue.clone(),
+        admission: admission.clone(),
+        receiver: receiver.clone(),
+        config: app_config,
+        image_enabled: true,
+        max_source_bytes: 100,
+        max_image_bytes: 10,
+        max_queue_bytes: 10,
+        notify_interval_ms: 20,
+        recovery_batch_size: 10,
+        recovery_grace_seconds: 60,
+    };
+    let app = router(public.clone());
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::get("/jobs").body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let private = super::super::api::router(queue.clone(), None);
+    assert_eq!(
+        private
+            .oneshot(Request::post("/transfer/prepare").body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for path in ["/transfer/prepare", "/transfer/upload"] {
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri(path)
+                    .header("origin", "https://openworkshop.miskler.ru")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+        assert!(preflight.headers()["access-control-allow-methods"]
+            .to_str()?
+            .contains("POST"));
+        assert!(preflight.headers()["access-control-allow-headers"]
+            .to_str()?
+            .contains("Content-Type"));
+    }
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    let tok_a = token(a, 1);
+    let tok_b = token(b, 2);
+    let prepare = |token: &str| {
+        Request::post("/transfer/prepare")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"size":4}"#))
+            .unwrap()
+    };
+    let first = app.clone().oneshot(prepare(&tok_a)).await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["access-control-allow-origin"], "*");
+    let first: serde_json::Value =
+        serde_json::from_slice(&to_bytes(first.into_body(), 4096).await?)?;
+    assert_eq!(first["status"], "ready");
+    assert_eq!(first["retry_interval_ms"], config.notify_interval_ms);
+    let cancel = |id: uuid::Uuid, secret: &str| {
+        Request::post("/transfer/abandon")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("job_id={id}&token={secret}")))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(cancel(a, "wrong")).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(cancel(a, "manage-secret"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let abandoned = uuid::Uuid::new_v4();
+    assert_eq!(
+        app.clone()
+            .oneshot(cancel(abandoned, "manage-secret"))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(prepare(&token(abandoned, 3)))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let second = app.clone().oneshot(prepare(&tok_b)).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(second.into_body(), 4096).await?)?
+            ["status"],
+        "waiting"
+    );
+    assert_eq!(
+        app.clone().oneshot(prepare(&token(a, 99))).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/transfer/ws/{}?token={tok_b}",
+        b.simple()
+    ))
+    .await?;
+    let first = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("websocket closed"))??;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(first.to_text()?)?["status"],
+        "waiting"
+    );
+    let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("websocket closed before heartbeat"))??;
+    assert!(heartbeat.is_ping());
+    drop(socket);
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/transfer/ws/{}?token={tok_b}",
+        b.simple()
+    ))
+    .await?;
+    let reconnected = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("reconnected websocket closed"))??;
+    let reconnected: serde_json::Value = serde_json::from_str(reconnected.to_text()?)?;
+    assert_eq!(reconnected["status"], "waiting");
+    assert_eq!(reconnected["position"], 1);
+    admission.release_after_cleanup(a).await?;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("websocket closed"))??;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(next.to_text()?)?["status"],
+        "ready"
+    );
+    drop(socket);
+    server.abort();
+    let request = Request::post("/transfer/upload")
+        .header("authorization", format!("Bearer {tok_b}"))
+        .header("content-length", 4)
+        .body(Body::from("data"))?;
+    let result = router(public.clone()).oneshot(request).await?;
+    assert_eq!(result.status(), StatusCode::ACCEPTED);
+    assert!(queue.get(&b.to_string()).await?.is_some());
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(b.to_string())
+        .execute(&pool)
+        .await?;
+    assert_eq!(public.recover_jobs().await?, 1);
+    assert!(queue.get(&b.to_string()).await?.is_some());
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(b.to_string())
+        .execute(&pool)
+        .await?;
+    receiver.release_stored(b).await?;
+    Ok(())
+}

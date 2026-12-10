@@ -3,9 +3,8 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{header::LOCATION, Method, StatusCode};
-use common::{call, response_bytes, response_text, temp_dir, test_state};
-use open_workshop_storage::distributor::routes::build_distributor_router;
-use open_workshop_storage::loader::routes::build_loader_router;
+use common::{call, response_bytes, response_text};
+use open_workshop_storage::shared::openapi_docs::{distributor_docs_router, loader_docs_router};
 use serde_json::Value;
 
 async fn json_from_response(response: axum::response::Response) -> Value {
@@ -14,9 +13,7 @@ async fn json_from_response(response: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn distributor_swagger_ui_and_openapi_are_exposed() {
-    let dir = temp_dir("openapi-distributor");
-    let state = test_state(dir.path());
-    let app = build_distributor_router(state);
+    let app = distributor_docs_router();
 
     let docs = call(&app, Method::GET, "/", Body::empty()).await;
     assert_eq!(docs.status(), StatusCode::OK);
@@ -50,9 +47,7 @@ async fn distributor_swagger_ui_and_openapi_are_exposed() {
 
 #[tokio::test]
 async fn loader_swagger_ui_and_openapi_are_exposed() {
-    let dir = temp_dir("openapi-loader");
-    let state = test_state(dir.path());
-    let app = build_loader_router(state);
+    let app = loader_docs_router();
 
     let docs = call(&app, Method::GET, "/", Body::empty()).await;
     assert_eq!(docs.status(), StatusCode::OK);
@@ -78,11 +73,14 @@ async fn loader_swagger_ui_and_openapi_are_exposed() {
     let openapi =
         json_from_response(call(&app, Method::GET, "/openapi.json", Body::empty()).await).await;
     let paths = openapi["paths"].as_object().expect("paths object");
-    assert!(paths.contains_key("/healthz"));
-    assert!(paths.contains_key("/upload"));
-    assert!(paths.contains_key("/delete"));
-    assert!(paths.contains_key("/transfer/start"));
+    assert!(!paths.contains_key("/upload"));
+    assert!(!paths.contains_key("/delete"));
+    assert!(!paths.contains_key("/transfer/start"));
+    assert!(paths.contains_key("/transfer/prepare"));
     assert!(paths.contains_key("/transfer/upload"));
+    assert!(paths.contains_key("/transfer/move"));
+    assert!(paths.contains_key("/transfer/delete"));
+    assert!(paths.contains_key("/transfer/abandon"));
     assert!(paths.contains_key("/transfer/ws/{job_id}"));
     assert_eq!(openapi["servers"][0]["url"], "./");
 }

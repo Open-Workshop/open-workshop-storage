@@ -1,0 +1,466 @@
+use super::*;
+use crate::loader::dedup::service::hot_admission::{test_spec, AdmissionStatus, HotAdmission};
+use object_store::aws::AmazonS3Builder;
+
+/// This test requires a freshly created, disposable Garage bucket and DB.
+#[tokio::test]
+#[ignore = "requires isolated local MySQL and Garage test bucket"]
+async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::Result<()> {
+    let url = std::env::var("OW_DEDUP_TEST_DATABASE_URL")?;
+    let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(db.ends_with("_test"), "isolated test database required");
+    let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
+    let bucket_name = std::env::var("OW_HOT_TEST_BUCKET")?;
+    anyhow::ensure!(
+        endpoint == "http://127.0.0.1:3900" && bucket_name.starts_with("ow-hot-cache-test-"),
+        "isolated local bucket required"
+    );
+    let region = std::env::var("OW_HOT_TEST_REGION")?;
+    let key = std::env::var("OW_HOT_TEST_ACCESS_KEY")?;
+    let secret = std::env::var("OW_HOT_TEST_SECRET_KEY")?;
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &db).await?;
+    let pool = queue.read_pool();
+    let config = HotQueueConfig {
+        public_listen: "127.0.0.1:18081".parse()?,
+        endpoint: endpoint.clone(),
+        bucket: bucket_name.clone(),
+        region: region.clone(),
+        access_key: key.clone(),
+        secret_key: secret.clone(),
+        max_files: 2,
+        max_bytes: 20 * 1024 * 1024,
+        part_bytes: 5 * 1024 * 1024,
+        timeout_seconds: 30,
+        upload_idle_seconds: 1,
+        max_concurrent_uploads: 2,
+        ticket_ttl_seconds: 120,
+        notify_interval_ms: 2000,
+        max_image_bytes: 1024 * 1024,
+        recovery_batch_size: 50,
+        recovery_grace_seconds: 60,
+    };
+    let admission = HotAdmission::open(
+        pool.clone(),
+        2,
+        20 * 1024 * 1024,
+        120,
+        &config.storage_identity()?,
+    )
+    .await?;
+    let uploads = HotUploads::open(pool.clone()).await?;
+    let creds = s3::creds::Credentials::new(Some(&key), Some(&secret), None, None, None)?;
+    let bucket = s3::Bucket::new(
+        &bucket_name,
+        s3::Region::Custom {
+            region: region.clone(),
+            endpoint: endpoint.clone(),
+        },
+        creds,
+    )?
+    .with_path_style();
+    let store: Arc<dyn ObjectStore> = Arc::new(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name(bucket_name)
+            .with_region(region)
+            .with_access_key_id(key)
+            .with_secret_access_key(secret)
+            .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .build()?,
+    );
+    let receiver = HotReceiver::new(uploads.clone(), &config).await?;
+    let mut other_config = config.clone();
+    other_config.bucket.push_str("-different");
+    assert!(HotReceiver::new(uploads.clone(), &other_config)
+        .await
+        .is_err());
+    let id = uuid::Uuid::new_v4();
+    let payload = vec![0x5a; 5 * 1024 * 1024 + 7];
+    admission
+        .register(id, payload.len() as u64, [1; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    let result = receiver
+        .receive(
+            id,
+            [1; 32],
+            payload.len() as u64,
+            Body::from(payload.clone()),
+        )
+        .await?;
+    assert_eq!(result.state, "stored");
+    assert_eq!(result.sha256, Some(Sha256::digest(&payload).into()));
+    assert_eq!(
+        admission.status(id, [1; 32]).await?,
+        Some(AdmissionStatus::Stored)
+    );
+    assert_eq!(
+        store
+            .get(&Path::from(result.object_key.clone()))
+            .await?
+            .bytes()
+            .await?
+            .as_ref(),
+        payload
+    );
+    use tokio::io::AsyncReadExt;
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    receiver.restore_to(id, &mut writer).await?;
+    drop(writer);
+    let restored_bytes = task.await??;
+    assert_eq!(restored_bytes, payload);
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("ow-hot-restore-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let incoming = crate::loader::dedup::service::incoming::Incoming::open(
+        &root,
+        20 * 1024 * 1024,
+        20 * 1024 * 1024,
+        0,
+    )?;
+    let reserved_partial = root
+        .join(".ow-incoming")
+        .join(format!("part-{}", uuid::Uuid::new_v4()));
+    std::fs::File::create(&reserved_partial)?.set_len(15 * 1024 * 1024)?;
+    assert!(
+        matches!(
+            incoming.materialize_hot(&receiver, id).await,
+            Err(crate::loader::dedup::service::incoming::IncomingError::Capacity)
+        ),
+        "an in-flight reservation counts against local capacity"
+    );
+    std::fs::remove_file(reserved_partial)?;
+    let receipt = incoming.materialize_hot(&receiver, id).await?;
+    assert_eq!(receipt.bytes, payload.len() as u64);
+    let local = root.join(".ow-incoming").join(id.to_string());
+    assert_eq!(std::fs::read(&local)?, payload);
+    assert_eq!(std::fs::metadata(&local)?.permissions().mode() & 0o222, 0);
+    incoming.materialize_hot(&receiver, id).await?;
+    let unrelated = root
+        .join(".ow-incoming")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&unrelated, b"private source")?;
+    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o400))?;
+    drop(incoming);
+    let incoming = crate::loader::dedup::service::incoming::Incoming::open(
+        &root,
+        20 * 1024 * 1024,
+        20 * 1024 * 1024,
+        0,
+    )?;
+    assert_eq!(incoming.cleanup_hot_after_restart(&pool).await?, 1);
+    assert!(!local.exists());
+    assert_eq!(std::fs::read(&unrelated)?, b"private source");
+    std::fs::remove_file(unrelated)?;
+    incoming.materialize_hot(&receiver, id).await?;
+    assert_eq!(std::fs::read(&local)?, payload);
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(&local, b"corrupt")?;
+    assert!(incoming.materialize_hot(&receiver, id).await.is_err());
+    drop(incoming);
+    std::fs::remove_dir_all(&root)?;
+    let held = receiver.hold(id)?;
+    assert!(
+        receiver.release_stored(id).await.is_err(),
+        "active operation cannot race cleanup"
+    );
+    drop(held);
+    receiver.release_stored(id).await?;
+    receiver.release_stored(id).await?;
+    assert_eq!(
+        admission.status(id, [1; 32]).await?,
+        Some(AdmissionStatus::Released)
+    );
+    // S3 completed but the Loader lost the response before publishing the
+    // receipt. A fresh reader must verify the object before committing it.
+    let ambiguous = uuid::Uuid::new_v4();
+    admission
+        .register(ambiguous, 4, [3; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    let attempt = uploads.begin(ambiguous, [3; 32], 4).await?;
+    let initialized = bucket
+        .initiate_multipart_upload(&attempt.object_key, "application/octet-stream")
+        .await?;
+    uploads
+        .set_multipart(&attempt, &initialized.upload_id)
+        .await?;
+    let part = bucket
+        .put_multipart_chunk(
+            b"data".to_vec(),
+            &attempt.object_key,
+            1,
+            &initialized.upload_id,
+            "application/octet-stream",
+        )
+        .await?;
+    uploads
+        .completing(&attempt, Sha256::digest(b"data").into())
+        .await?;
+    assert!(
+        !receiver.reconcile_completed(ambiguous).await?,
+        "uncompleted object cannot be published"
+    );
+    bucket
+        .complete_multipart_upload(&attempt.object_key, &initialized.upload_id, vec![part])
+        .await?;
+    store
+        .put(
+            &Path::from(attempt.object_key.clone()),
+            bytes::Bytes::from_static(b"evil").into(),
+        )
+        .await?;
+    assert!(
+        receiver.reconcile_completed(ambiguous).await.is_err(),
+        "digest mismatch cannot be published"
+    );
+    assert_eq!(
+        admission.status(ambiguous, [3; 32]).await?,
+        Some(AdmissionStatus::Reserved)
+    );
+    store
+        .put(
+            &Path::from(attempt.object_key.clone()),
+            bytes::Bytes::from_static(b"data").into(),
+        )
+        .await?;
+    assert!(receiver.reconcile_completed(ambiguous).await?);
+    assert_eq!(
+        admission.status(ambiguous, [3; 32]).await?,
+        Some(AdmissionStatus::Stored)
+    );
+    receiver.release_stored(ambiguous).await?;
+    let truncated = uuid::Uuid::new_v4();
+    admission
+        .register(truncated, 100, [2; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    assert!(receiver
+        .receive(truncated, [2; 32], 100, Body::from("short"))
+        .await
+        .is_err());
+    let failed = uploads
+        .get(truncated)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
+    assert_eq!(failed.state, "receiving");
+    assert!(admission.release_after_cleanup(truncated).await.is_err());
+    assert!(uploads.pending(0, 10).await?.contains(&truncated));
+    let active = receiver.hold(truncated)?;
+    assert!(receiver.recover_pending(truncated).await.is_err());
+    drop(active);
+    receiver.recover_pending(truncated).await?;
+    assert!(uploads.get(truncated).await?.is_none());
+    assert_eq!(
+        admission.status(truncated, [2; 32]).await?,
+        Some(AdmissionStatus::Reserved)
+    );
+    admission.release_after_cleanup(truncated).await?;
+    let stalled = uuid::Uuid::new_v4();
+    admission
+        .register(stalled, 10, [4; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    let body = Body::from_stream(futures_util::stream::pending::<
+        Result<bytes::Bytes, std::io::Error>,
+    >());
+    let error = receiver
+        .receive(stalled, [4; 32], 10, body)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stalled"));
+    receiver.recover_pending(stalled).await?;
+    admission.release_after_cleanup(stalled).await?;
+
+    // Exercise the actual worker with a ZIP received through the hot bucket.
+    // The main bucket is a separate local Garage bucket under a unique prefix.
+    use object_store::prefix::PrefixStore;
+    use std::io::{Cursor, Read, Write};
+    let main_bucket = std::env::var("GARAGE_DEFAULT_BUCKET")?;
+    anyhow::ensure!(
+        main_bucket == "ow-storage-dev",
+        "local main bucket required"
+    );
+    let prefix = format!("__ow_hot_worker_test/{}", uuid::Uuid::new_v4());
+    let main_store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(
+        AmazonS3Builder::new()
+            .with_endpoint(&config.endpoint)
+            .with_bucket_name(&main_bucket)
+            .with_region(&config.region)
+            .with_access_key_id(&config.access_key)
+            .with_secret_access_key(&config.secret_key)
+            .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .build()?,
+        prefix.as_str(),
+    ));
+    let main_s3 = s3::Bucket::new(
+        &main_bucket,
+        s3::Region::Custom {
+            region: config.region.clone(),
+            endpoint: config.endpoint.clone(),
+        },
+        s3::creds::Credentials::new(
+            Some(&config.access_key),
+            Some(&config.secret_key),
+            None,
+            None,
+            None,
+        )?,
+    )?
+    .with_path_style();
+    let root = std::env::temp_dir().join(format!("ow-hot-worker-{}", uuid::Uuid::new_v4()));
+    let source = root.join("sources");
+    let staging = root.join("staging");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&source)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let incoming = Arc::new(crate::loader::dedup::service::incoming::Incoming::open(
+        &source,
+        1024 * 1024,
+        1024 * 1024,
+        0,
+    )?);
+    let settings = crate::loader::dedup::service::Settings {
+        socket: root.join("unused.sock"),
+        source_root: source.clone(),
+        file_source_root: source.clone(),
+        staging_root: staging,
+        database_url: url.clone(),
+        database_name: db.clone(),
+        s3_endpoint: config.endpoint.clone(),
+        s3_bucket: main_bucket.clone(),
+        s3_prefix: prefix.clone(),
+        s3_region: config.region.clone(),
+        s3_access_key: config.access_key.clone(),
+        s3_secret_key: config.secret_key.clone(),
+        staging_limit: 10 * 1024 * 1024,
+        staging_budget: Arc::new(crate::loader::dedup::staging::StagingBudget::new(
+            10 * 1024 * 1024,
+        )?),
+        disk_reserve: 0,
+        max_source: 1024 * 1024,
+        max_unpacked: 1024 * 1024,
+        pack_limit: 1024 * 1024,
+        chunk_params: crate::loader::dedup::service::ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        compression_level: 1,
+        max_archive_entries: 100_000,
+        read_bytes_per_second: 100 * 1024 * 1024,
+        s3_timeout_seconds: 30,
+        s3_checksum_verified: false,
+        incoming_limit: Some(1024 * 1024),
+        image_limits: None,
+    };
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let worker = queue
+        .worker_for_storage(
+            &config.endpoint,
+            &format!("{main_bucket}/{prefix}"),
+            &config.region,
+        )
+        .await?;
+    let receiver = Arc::new(receiver);
+    let background = tokio::spawn(crate::loader::dedup::service::worker::worker_loop(
+        worker,
+        queue.read_pool(),
+        settings,
+        main_store.clone(),
+        main_s3,
+        Some(incoming),
+        Some(receiver.clone()),
+    ));
+    let content = format!("hot worker roundtrip {}", uuid::Uuid::new_v4());
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("file.txt", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(content.as_bytes())?;
+    let bytes = zip.finish()?.into_inner();
+    let upload = uuid::Uuid::new_v4();
+    admission
+        .register(upload, bytes.len() as u64, [5; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    receiver
+        .receive(upload, [5; 32], bytes.len() as u64, Body::from(bytes))
+        .await?;
+    let object_key = format!("prepared/archive/{upload}");
+    queue
+        .enqueue_with_id(
+            &object_key,
+            &format!(".ow-incoming/{upload}"),
+            &serde_json::json!({}),
+            upload,
+        )
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&upload.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job missing"))?;
+            if job.status == "complete" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "failed" {
+                anyhow::bail!("worker failed: {:?}", job.error);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(!source
+        .join(".ow-incoming")
+        .join(upload.to_string())
+        .exists());
+    let catalog = crate::distributor::dedup::catalog::Catalog::connect(
+        &url,
+        &db,
+        &config.endpoint,
+        &format!("{main_bucket}/{prefix}"),
+        &config.region,
+    )
+    .await?;
+    let archive = catalog
+        .archive(&object_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("archive missing"))?;
+    let plan = crate::distributor::dedup::plan::build(
+        &archive.manifest,
+        &archive.chunks,
+        1024 * 1024,
+        1024 * 1024,
+    )?;
+    let compressed = crate::distributor::dedup::stream::body(plan, main_store.clone())
+        .collect()
+        .await?
+        .to_bytes();
+    let mut tar = tar::Archive::new(Cursor::new(zstd::stream::decode_all(Cursor::new(
+        compressed,
+    ))?));
+    let mut entry = tar
+        .entries()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty archive"))??;
+    let mut decoded = String::new();
+    entry.read_to_string(&mut decoded)?;
+    assert_eq!(decoded, content);
+    receiver.release_stored(upload).await?;
+    background.abort();
+    while let Some(item) = main_store.list(None).try_next().await? {
+        main_store.delete(&item.location).await?;
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

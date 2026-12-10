@@ -66,8 +66,9 @@ from this mapping; the logical key is not a filesystem path. The private
 Unix-socket API accepts `POST /jobs/files/put` and `/jobs/files/replace` with
 `object_key`, a relative `source`, `attributes`, and optional UUID
 `request_id`; `POST /jobs/files/delete` accepts `object_key` and `request_id`.
-Whole-file sources are resolved below `OW_DEDUP_FILE_SOURCE_ROOT`; when it is
-unset, `OW_DEDUP_SOURCE_ROOT` is used. Both source roots must be separate from
+Whole-file sources are resolved below the explicitly configured
+`OW_DEDUP_FILE_SOURCE_ROOT`. Set it equal to `OW_DEDUP_SOURCE_ROOT` when
+the same directory is intended. Both source roots must be separate from
 the private staging directory. This permits resource migration without
 changing the root used by archive jobs that are already in the queue.
 Put requires the key not to exist; replace requires it to exist. An accepted

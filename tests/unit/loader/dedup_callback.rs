@@ -8,6 +8,109 @@ use axum::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
+async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    let root = std::env::temp_dir().join(format!("ow-image-callback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
+    let id = uuid::Uuid::new_v4();
+    let receipt = incoming
+        .put_registered(&queue, id, 3, Body::from("img"))
+        .await?;
+    let key = format!("prepared/file/{id}");
+    let attrs = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"image_conversion":"webp",
+        "storage_type":"avatar","callback_action":"avatar_set","callback_context":{"user_id":7},"target_path":"7.webp","resource_sort_order":null}});
+    queue
+        .enqueue_file("put_file", &key, &receipt.source, &attrs, id)
+        .await?;
+    queue.subscribe_notifications(&id.to_string()).await?;
+    sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(id.to_string())
+        .bind(serde_json::json!({"kind":"file","operation":"put_file","object_key":key,"size_bytes":3}).to_string()).execute(&db).await?;
+    let mut config = AppConfig::load();
+    config.transfer_jwt_secret = Some("callback-test-secret".into());
+    let checked = config.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new().route(
+        "/callback",
+        post(move |headers: HeaderMap| {
+            let config = checked.clone();
+            let calls = calls.clone();
+            async move {
+                let token = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                let Some(payload) =
+                    token.and_then(|t| auth::decode_transfer_jwt(&config, t, "manager"))
+                else {
+                    return StatusCode::FORBIDDEN;
+                };
+                if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("img")
+                    || payload.get("target_path").and_then(|v| v.as_str()) != Some("7.webp")
+                    || payload
+                        .get("callback_context")
+                        .and_then(|v| v.get("user_id"))
+                        .and_then(|v| v.as_u64())
+                        != Some(7)
+                {
+                    return StatusCode::FORBIDDEN;
+                }
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    config.manager_transfer_callback_url = Some(format!("http://{address}/callback"));
+    let sender = Sender::new(queue.clone(), incoming.clone(), None, config)?;
+    let events = queue.pending_manager_uploads(20, "").await?;
+    let event = events
+        .iter()
+        .find(|e| e.id == id.to_string())
+        .ok_or_else(|| anyhow::anyhow!("image event missing"))?;
+    assert!(sender.deliver(event).await.is_err());
+    assert!(root.join(&receipt.source).exists());
+    sender.deliver(event).await?;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(!root.join(&receipt.source).exists());
+    assert!(!queue
+        .pending_manager_uploads(20, "")
+        .await?
+        .iter()
+        .any(|e| e.id == id.to_string()));
+    server.abort();
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    drop(sender);
+    drop(incoming);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");
@@ -92,8 +195,8 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     config.manager_transfer_callback_url = Some(format!("http://{address}/callback"));
-    let sender = Sender::new(queue.clone(), incoming.clone(), config)?;
-    let events = queue.pending_archive_uploads(20, "").await?;
+    let sender = Sender::new(queue.clone(), incoming.clone(), None, config)?;
+    let events = queue.pending_manager_uploads(20, "").await?;
     let event = events
         .iter()
         .find(|e| e.id == id.to_string())
@@ -101,7 +204,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
     assert!(sender.deliver(event).await.is_err());
     assert!(root.join(&receipt.source).exists());
     assert!(queue
-        .pending_archive_uploads(20, "")
+        .pending_manager_uploads(20, "")
         .await?
         .iter()
         .any(|e| e.id == event.id));
@@ -109,7 +212,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
     assert_eq!(received.load(Ordering::SeqCst), 2);
     assert!(!root.join(&receipt.source).exists());
     assert!(!queue
-        .pending_archive_uploads(20, "")
+        .pending_manager_uploads(20, "")
         .await?
         .iter()
         .any(|e| e.id == event.id));
@@ -125,7 +228,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .await?;
     queue.subscribe_notifications(&failed.to_string()).await?;
     sqlx::query("UPDATE ow_dedup_jobs SET status='failed',attempts=1,error='private diagnostic',finished_at=CURRENT_TIMESTAMP(6) WHERE id=?").bind(failed.to_string()).execute(&db).await?;
-    let events = queue.pending_archive_uploads(20, "").await?;
+    let events = queue.pending_manager_uploads(20, "").await?;
     let failure = events
         .iter()
         .find(|e| e.id == failed.to_string())
@@ -144,7 +247,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         "failed source remains available for review"
     );
     assert!(!queue
-        .pending_archive_uploads(20, "")
+        .pending_manager_uploads(20, "")
         .await?
         .iter()
         .any(|e| e.id == failure.id));

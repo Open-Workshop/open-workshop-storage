@@ -42,7 +42,7 @@ pub async fn delete_archive_metadata(
     worker: &mut Worker,
     object_key: &str,
 ) -> anyhow::Result<bool> {
-    delete_archive_transaction(worker, object_key, None).await
+    delete_archive_transaction(worker, object_key, None, None).await
 }
 
 /// Delete and complete the claimed durable job in the same transaction.
@@ -50,13 +50,20 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
     if job.operation != "delete" || job.status != "running" {
         anyhow::bail!("expected a running delete job");
     }
-    delete_archive_transaction(worker, &job.object_key, Some(&job.id)).await
+    delete_archive_transaction(
+        worker,
+        &job.object_key,
+        Some(&job.id),
+        job.attributes.get("expected_generation"),
+    )
+    .await
 }
 
 async fn delete_archive_transaction(
     worker: &mut Worker,
     object_key: &str,
     job_id: Option<&str>,
+    expected_generation: Option<&serde_json::Value>,
 ) -> anyhow::Result<bool> {
     if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
         anyhow::bail!("invalid object key");
@@ -69,6 +76,21 @@ async fn delete_archive_transaction(
             .bind(object_key.as_bytes())
             .fetch_optional(&mut *tx)
             .await?;
+    if let Some(expected) = expected_generation {
+        match expected {
+            serde_json::Value::Null if blob.is_none() => {}
+            serde_json::Value::String(value) if blob.is_some() => {
+                let expected = uuid::Uuid::parse_str(value)?;
+                let generation: Option<Vec<u8>> = sqlx::query_scalar("SELECT generation FROM ow_dedup_archive_generation WHERE object_key=?")
+                    .bind(object_key.as_bytes()).fetch_optional(&mut *tx).await?;
+                if generation.as_deref() != Some(expected.as_bytes().as_slice()) {
+                    anyhow::bail!("archive generation changed before deletion");
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::String(_) => anyhow::bail!("archive generation changed before deletion"),
+            _ => anyhow::bail!("invalid expected archive generation"),
+        }
+    }
     let removed = if let Some(blob) = blob {
     decrement_manifest_refs(&mut tx, &blob).await?;
     let deleted = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")

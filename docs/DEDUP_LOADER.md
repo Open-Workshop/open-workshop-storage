@@ -1,15 +1,14 @@
 # Isolated deduplicating Loader
 
-This isolated mode is used for the S3 migration. It has its own database and
-bucket prefix; it is not a public replacement for the legacy upload service.
-The legacy Distributor continues reading the original storage. The migration
-adapters are separate clients, not part of Loader. The original files remain
-in place while migration and verification run.
+This mode stores deduplicated archives and whole resources in S3 with their
+catalog in MySQL. Migration adapters are separate clients, not part of Loader.
+The public upload integration is under development and must not be deployed
+until end-to-end verification and reverse-proxy configuration are complete.
 
 Build with `cargo build --release --locked --features dedup-storage --bin loader`
-and run `loader --dedup`. This option requires the feature and Unix; it cannot
-fall back to the old HTTP listener when configuration is missing. The new mode
-exposes only a mode-0600 Unix socket (no TCP listener): `POST /jobs` accepts
+and run `loader` (the `--dedup` argument is also accepted). The service requires
+the feature and Unix; it cannot fall back to the old HTTP listener. The mode
+exposes a mode-0600 Unix socket for the private API: `POST /jobs` accepts
 `object_key`, `source` relative to `OW_DEDUP_SOURCE_ROOT`, and a JSON object
 `attributes`; `GET /jobs/{id}` reports status and `GET /stats` returns totals.
 An optional UUID `request_id` makes job submission idempotent. `/stats/games`
@@ -22,7 +21,7 @@ can reconcile a lost response after a restart, replacement or deletion. Archive
 results distinguish original `source_bytes` from unpacked `logical_bytes`;
 neither is the size of the generated download. Older jobs may have no result,
 and a missing result must not be interpreted as a successful publication.
-This is an internal building block, not yet the Manager upload integration.
+Manager upload callbacks build on this outcome.
 
 For a trusted integration client, `POST /jobs/{id}/notification` idempotently
 subscribes an existing job, even if it already finished. `GET /notifications`
@@ -37,8 +36,8 @@ acknowledged before retry. For a Manager upload, a failure acknowledged by
 Manager is terminal and a new upload job is required. While the job remains in the
 same terminal state it is returned until acknowledged, so the consumer must be
 idempotent and only acknowledge after its own durable commit.
-This opt-in feed is for one trusted consumer on the private socket; it does not
-send callbacks, register jobs automatically, or change Manager yet.
+This opt-in feed is for one trusted consumer on the private socket. When
+Manager callbacks are enabled, Loader registers and delivers outcomes.
 
 For a future two-step Manager upload, a prepared archive can be ingested under
 `prepared/archive/{uuid}` and then promoted with `POST /jobs/archive/move` on
@@ -50,8 +49,8 @@ the manifest and analysis metadata, updates references for a replaced archive,
 and records the result. It never rewrites or removes S3 packs; previously
 resolved readers can continue. A failed operation leaves both mappings intact.
 The result reports original ZIP and uncompressed sizes, not the generated
-`.tar.zst` download size. This primitive is not yet a public upload endpoint or
-an acknowledgement from Manager.
+`.tar.zst` download size. Manager requests promotion through an authenticated
+transfer endpoint and acknowledges the result after committing its own state.
 
 Whole resources use the same two-step flow under `prepared/file/{uuid}` and
 `POST /jobs/files/move`, with `resource/` or `avatar/` as destination. Promotion
@@ -62,18 +61,77 @@ same explicit destination preconditions as archive promotion.
 
 ## Incoming files (experimental)
 
-`OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS=1` additionally enables the experimental
-`POST /transfer/upload` archive receiver on the same private Unix socket.
-Only that exact path may be exposed by a separately configured reverse proxy;
-all other socket routes must remain private. It requires a valid Manager-signed
-transfer JWT, a UUID job ID, archive/create-or-replace claims and Content-Length.
-The archive is staged under a private key, the bound job is queued and opted
-into terminal notifications. A retry of the same job recovers an interrupted
-seal or subscription, without accepting a different signed mod or mode. It
-returns 202 after queuing; it does not by itself convert images, expose progress,
-or promote the result. It is not a drop-in replacement
-for the legacy upload endpoint. Do not enable it until those pieces and the
-proxy configuration are verified together.
+`OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS=1` enables the in-development transfer routes
+on the separately configured loopback listener `OW_HOT_PUBLIC_LISTEN`; the
+private Unix socket keeps only the internal API. `POST /transfer/prepare` registers the signed job
+and its size; `GET /transfer/ws/{id}` reports its queue position and readiness;
+`POST /transfer/upload` streams a reserved file to the incoming S3 bucket.
+The prepare response includes `retry_interval_ms`, derived from the required
+queue notification interval; clients use it when reconnecting the WebSocket or
+retrying a temporarily unavailable credential renewal. Reconnection uses the
+same signed job and does not itself reserve a second place.
+The Manager-signed token binds the upload to its operation and target. A queued
+promotion retains the original upload's position, allowing it to complete and
+free incoming capacity while later uploads wait. `POST /transfer/move` is a
+Manager-authenticated endpoint. `POST /transfer/abandon` is also restricted to
+Manager: it retires only an inactive job with no queued work, receiving attempt
+or live receipt. Its durable tombstone prevents a delayed request from starting
+the same upload after Manager removes it. Active or uncertain jobs stay intact.
+`POST /transfer/delete` accepts a Manager-authenticated type, path and stable
+request ID. It queues deletion in the corresponding archive or resource lane,
+returns `202` with `Retry-After` until finished and replays the durable result.
+The job binds the current file version or archive generation; a replacement
+or creation after admission causes a conflict instead of deleting newer data.
+Archive generations are assigned lazily in a separate MySQL table and cascade
+away when the archive mapping is replaced or deleted. Packs remain untouched.
+All other socket routes remain private. The
+reverse proxy must support WebSocket upgrades and expose only intended routes.
+The non-deploying template in `config/nginx-dedup-loader.conf.example` shows
+the required loopback routing, streaming and separate Manager routes. Set
+all placeholders and test the complete nginx configuration before any rollout.
+Remove the old broad `/loader/` proxy rather than pointing it at the new socket:
+it would expose the unauthenticated private job and incoming-file API. Configure
+Manager's `STORAGE_URL` without an old `/loader` suffix. WebSocket pings use the queue's
+configured notification interval so an idle queue stays visible to the proxy.
+
+All incoming-queue settings are mandatory; see `config/hot-queue.env.example`.
+Archive writes and whole-resource writes use separate sequential workers, so
+one lane can progress while the other is waiting or processing. Admission
+maintains FIFO inside each lane and a shared file-count and byte limit across
+both; the head of one lane may use remaining capacity when the other head does
+not fit. Local materialization reserves its expected size against the shared
+incoming limit while both lanes download in parallel. The disk reserve is still
+checked independently and is not a guaranteed bandwidth reservation.
+The incoming bucket must have a different name from the primary bucket, though
+both can use the same S3 endpoint. `OW_HOT_QUEUE_UPLOAD_IDLE_SECONDS` bounds an
+interval without upload data, rather than the total duration of a slow active
+upload. Interrupted attempts are reconciled before their reserved space is
+reused. The queue database is bound to its incoming bucket identity to prevent
+cleanup against the wrong bucket.
+
+`OW_DEDUP_PUBLIC_IMAGE_UPLOADS=1` additionally enables signed `img` uploads;
+it requires `OW_DEDUP_MANAGER_CALLBACKS=1` as well as the archive upload
+prerequisites. Signed claims bind the job to its resource/avatar and target
+path. Loader enforces the configured image input limit, verifies its incoming
+receipt, converts it to lossless WebP subject to the required
+`OW_DEDUP_IMAGE_MAX_PIXELS` and `OW_DEDUP_IMAGE_MAX_OUTPUT_BYTES` limits,
+and stores the result as an immutable S3 whole-file version. A
+separate queued move publishes the prepared version at the signed key.
+Resource creation refuses an existing destination; editing a resource or
+assigning an avatar can create or replace it atomically. Replaced S3 versions
+remain available to existing readers. The input bound is
+`OW_HOT_QUEUE_MAX_IMAGE_BYTES`; all three limits must be set explicitly.
+
+Manager can also submit a provider avatar itself, without forwarding file bytes
+through the browser. The Loader image switch, callback and private
+`/transfer/move` route are required. Manager sends its credential in the
+Authorization header and waits for Loader's callback before marking the avatar
+as available. An accepted `202` means queued, not published. Browser progress
+and full end-to-end behaviour are still being tested; do not deploy yet.
+The provider-avatar ticket carries a signed service-priority claim. Manager's
+queued publication and deletion operations also receive priority in the worker.
+Admitted uploads keep their reservations, while a later operation cannot pass
+an earlier operation for the same object.
 
 `OW_DEDUP_MANAGER_CALLBACKS=1` separately enables a retrying sender for
 subscribed archive upload outcomes. It signs each notification for Manager,
@@ -125,18 +183,26 @@ If the process stopped after sealing a file but before recording its receipt,
 client submits or releases it.
 
 Required environment variables: `OW_DEDUP_SOCKET`, `OW_DEDUP_SOURCE_ROOT`,
+`OW_DEDUP_FILE_SOURCE_ROOT`,
 `OW_DEDUP_STAGING_ROOT`, `OW_DEDUP_DATABASE_URL`, `OW_DEDUP_DATABASE_NAME`,
 `OW_DEDUP_S3_ENDPOINT`, `OW_DEDUP_S3_BUCKET`, `OW_DEDUP_S3_REGION`,
 `OW_DEDUP_S3_ACCESS_KEY`, `OW_DEDUP_S3_SECRET_KEY`. The database name must start
 with `ow_dedup_`, and the database must be new or contain this schema. Use
 dedicated credentials with access only to that database and dedicated bucket.
 The socket parent must be private (0700), especially for stale socket recovery.
+`OW_DEDUP_S3_PREFIX` is required as well; explicitly set it to an empty string
+to use the bucket root. Set `OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS`,
+`OW_DEDUP_PUBLIC_IMAGE_UPLOADS`, and `OW_DEDUP_MANAGER_CALLBACKS` to `0` or `1`.
 
-Limits: `OW_DEDUP_DISK_RESERVE_BYTES` defaults to 50 GiB,
-`OW_DEDUP_STAGING_LIMIT_BYTES` to 16 GiB, `OW_DEDUP_MAX_SOURCE_BYTES` to
-20 GiB, `OW_DEDUP_MAX_UNPACKED_BYTES` to 50 GiB, `OW_DEDUP_PACK_BYTES` to
-16 MiB, `OW_DEDUP_READ_BYTES_PER_SECOND` to 16 MiB/s, and
-`OW_DEDUP_S3_TIMEOUT_SECONDS` to 600 seconds. Host cgroup bandwidth
+Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
+`OW_DEDUP_STAGING_LIMIT_BYTES` (per file), `OW_DEDUP_STAGING_TOTAL_BYTES`
+(shared by archive and resource preparation), `OW_DEDUP_MAX_SOURCE_BYTES`,
+`OW_DEDUP_MAX_UNPACKED_BYTES`, `OW_DEDUP_PACK_BYTES`,
+`OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
+`OW_DEDUP_CHUNK_MAX_BYTES`, `OW_DEDUP_COMPRESSION_LEVEL` (1–3),
+`OW_DEDUP_MAX_ARCHIVE_ENTRIES`,
+`OW_DEDUP_READ_BYTES_PER_SECOND`, and `OW_DEDUP_S3_TIMEOUT_SECONDS`.
+The service refuses to start if a limit is missing. Host cgroup bandwidth
 limits may apply on top of the source read ceiling. These safeguards do not replace a filesystem quota, external monitoring,
 or a test under real traffic. A separate S3 service must have its own I/O and
 memory limits. Reserve checks operate on the staging filesystem, so local S3
@@ -146,11 +212,13 @@ at least every 90 seconds; a stale heartbeat or `disk_paused=1` pauses work.
 On storage, an exclusive staging lock lets the Loader remove its own stale
 `ow-dedup-<uuid>.spool` files after a crash.
 
-The original file is only opened for reading; its hash is calculated once and
+The original file is only opened for reading; it is hashed and then read again
+for archive preparation, and
 its inode, size and nanosecond modification/change times are checked throughout
 ingestion. Chunks are individually compressed; metadata is in MySQL,
 frame packs are in S3. Uploads are registered as pending before transmission.
-By default every pack is read back and hashed. `OW_DEDUP_S3_VERIFY_MODE=checksum`
+Set `OW_DEDUP_S3_VERIFY_MODE=readback` to read back and hash every pack.
+`OW_DEDUP_S3_VERIFY_MODE=checksum`
 enables the provider's SHA-256 validation for successful PUTs, with independent
 full readback for approximately one randomly selected pack in 16; a failed or
 ambiguous PUT is always read back and compared before recovery. Enable this

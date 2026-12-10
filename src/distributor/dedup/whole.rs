@@ -1,5 +1,6 @@
 //! Authorized direct delivery of immutable whole-file objects.
 
+use std::io;
 use std::sync::Arc;
 
 use axum::{
@@ -7,11 +8,17 @@ use axum::{
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use object_store::{path::Path, ObjectStoreExt};
 
+use crate::distributor::dedup::{
+    hot_events::Event,
+    hot_pack::{self, ReadResult, SourceRange},
+};
 use crate::distributor::{
     dedup::reader::Reader,
-    handlers::files::{DownloadPath, DownloadQuery},
+    requests::{DownloadPath, DownloadQuery},
 };
 use crate::shared::{
     access_client::{self, ResourceOwner},
@@ -127,6 +134,81 @@ pub(super) async fn download(
         return response
             .body(Body::empty())
             .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid response"));
+    }
+    // Hot resources are local to the Distributor, so return the bytes rather
+    // than redirecting a client to a private S3 endpoint. Conditional and
+    // range requests keep using the authoritative S3's HTTP implementation.
+    if method == Method::GET
+        && !headers.contains_key(header::RANGE)
+        && !headers.contains_key(header::IF_NONE_MATCH)
+        && !headers.contains_key(header::IF_MODIFIED_SINCE)
+        && !headers.contains_key(header::IF_MATCH)
+        && !headers.contains_key(header::IF_UNMODIFIED_SINCE)
+    {
+        if let Some(handle) = &reader.hot {
+            if let Some(cache) = handle.current().await {
+                let source = SourceRange {
+                    object_key: object.key.clone(),
+                    offset: 0,
+                    length: object.size,
+                };
+                cache.observe(source.clone());
+                let context = cache.read_context().await;
+                if let Some(hit) = context.index.get(&source) {
+                    if hit.entry.sha256 != object.sha256 {
+                        if let Some(events) = &context.events {
+                            let _ = events.try_send(Event::Invalid(hit.pack_id));
+                        }
+                    } else if let Ok(permit) = reader.requests.clone().try_acquire_owned() {
+                        match tokio::time::timeout(
+                            context.timeout,
+                            hot_pack::read_checked(
+                                context.store.as_ref(),
+                                &hit.pack_key,
+                                &hit.entry,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(ReadResult::Hit(bytes)) => {
+                                if let Some(events) = &context.events {
+                                    let _ = events.try_send(Event::Hit(hit.pack_id));
+                                }
+                                let body = stream::once(
+                                    async move { Ok::<Bytes, io::Error>(bytes) },
+                                )
+                                .map(move |value| {
+                                    let _keep = &permit;
+                                    value
+                                });
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(
+                                        header::CONTENT_TYPE,
+                                        object
+                                            .content_type
+                                            .as_deref()
+                                            .unwrap_or("application/octet-stream"),
+                                    )
+                                    .header(header::CONTENT_LENGTH, object.size.to_string())
+                                    .header(header::CACHE_CONTROL, "private, no-store")
+                                    .header(header::ACCEPT_RANGES, "bytes")
+                                    .body(Body::from_stream(body))
+                                    .unwrap_or_else(|_| {
+                                        error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid response")
+                                    });
+                            }
+                            Ok(ReadResult::Invalid) => {
+                                if let Some(events) = &context.events {
+                                    let _ = events.try_send(Event::Invalid(hit.pack_id));
+                                }
+                            }
+                            Ok(ReadResult::Unavailable) | Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
     }
     let Some(signer) = &reader.signed else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable");

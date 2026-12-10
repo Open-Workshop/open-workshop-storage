@@ -20,6 +20,291 @@ fn token(secret: &str, payload: serde_json::Value) -> String {
     )
 }
 
+#[test]
+fn image_upload_claims_bind_signed_owner_and_target() {
+    let mut config = AppConfig::load();
+    config.transfer_jwt_secret = Some("test-only-secret".into());
+    let id = uuid::Uuid::new_v4();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let mut payload = serde_json::json!({"job_id":id.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,
+        "transfer_kind":"img","storage_type":"resource","file_kind":"img","callback_action":"resource_add",
+        "callback_context":{"resource_id":12},"target_path":"mods/42/12.webp","resource_sort_order":3});
+    let check = |payload: &serde_json::Value, enabled| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token("test-only-secret", payload.clone()))
+                .parse()
+                .unwrap(),
+        );
+        claims(
+            &config,
+            &headers,
+            &"/transfer/upload".parse().unwrap(),
+            enabled,
+        )
+    };
+    assert!(check(&payload, false).is_err());
+    let valid = check(&payload, true).unwrap();
+    assert_eq!(valid.object_key, format!("prepared/file/{id}"));
+    assert_eq!(valid.operation, "put_file");
+    assert_eq!(valid.attributes["upload"]["target_path"], "mods/42/12.webp");
+    payload["queue_priority"] = "service".into();
+    assert!(
+        check(&payload, true).is_err(),
+        "resource tokens cannot claim the provider-avatar priority"
+    );
+    payload.as_object_mut().unwrap().remove("queue_priority");
+    payload["target_path"] = "mods/42/13.webp".into();
+    assert!(check(&payload, true).is_err());
+    payload["target_path"] = "mods/../12.webp".into();
+    assert!(check(&payload, true).is_err());
+    payload["storage_type"] = "avatar".into();
+    payload["callback_action"] = "avatar_set".into();
+    payload["callback_context"] = serde_json::json!({"user_id":7});
+    payload["target_path"] = "7.webp".into();
+    assert!(check(&payload, true).is_ok());
+    payload["queue_priority"] = "service".into();
+    assert_eq!(
+        check(&payload, true).unwrap().attributes["queue_priority"],
+        "service"
+    );
+    payload["reservation_max_bytes"] = 4096.into();
+    assert_eq!(
+        check(&payload, true).unwrap().attributes["reservation_max_bytes"],
+        4096
+    );
+    payload["reservation_max_bytes"] = 0.into();
+    assert!(check(&payload, true).is_err());
+    payload.as_object_mut().unwrap().remove("queue_priority");
+    payload["reservation_max_bytes"] = 4096.into();
+    assert!(check(&payload, true).is_err());
+    payload
+        .as_object_mut()
+        .unwrap()
+        .remove("reservation_max_bytes");
+    payload["queue_priority"] = "service".into();
+    payload["queue_priority"] = "unknown".into();
+    assert!(check(&payload, true).is_err());
+    payload.as_object_mut().unwrap().remove("queue_priority");
+    payload["target_path"] = "8.webp".into();
+    assert!(check(&payload, true).is_err());
+}
+
+#[tokio::test]
+async fn authenticated_file_delete_replays_the_same_queued_outcome() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(
+        database.ends_with("_test"),
+        "dedicated test database required"
+    );
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-delete-route-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
+    let mut config = AppConfig::load();
+    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
+    let app = router(queue.clone(), incoming.clone(), config, true);
+    let id = uuid::Uuid::new_v4();
+    let request = |path: &str, secret: &str| {
+        Request::post("/transfer/delete")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "request_id={id}&type=resource&path={path}&token={secret}"
+            )))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request("mods/1/2.webp", "wrong"))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request("../escape", "manage-secret"))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let pending = app
+        .clone()
+        .oneshot(request("mods/1/2.webp", "manage-secret"))
+        .await?;
+    assert_eq!(pending.status(), StatusCode::ACCEPTED);
+    assert_eq!(pending.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        app.clone()
+            .oneshot(request("mods/1/other.webp", "manage-secret"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.unwrap();
+    assert_eq!(job.id, id.to_string());
+    assert!(!crate::loader::dedup::whole::delete_file(&mut worker, &job).await?);
+    let result = app
+        .clone()
+        .oneshot(request("mods/1/2.webp", "manage-secret"))
+        .await?;
+    assert_eq!(result.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(result.into_body(), 4096).await?)?;
+    assert_eq!(value["object_key"], "resource/mods/1/2.webp");
+    let archive_id = uuid::Uuid::new_v4();
+    let archive = || {
+        Request::post("/transfer/delete")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "request_id={archive_id}&type=archive&path=mods/1/main.zip&token=manage-secret"
+            )))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(archive()).await?.status(),
+        StatusCode::ACCEPTED
+    );
+    let job = worker.next().await?.unwrap();
+    assert_eq!(job.id, archive_id.to_string());
+    assert!(!crate::loader::dedup::commit::commit_delete(&mut worker, &job).await?);
+    let result = app.clone().oneshot(archive()).await?;
+    assert_eq!(result.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(result.into_body(), 4096).await?)?;
+    assert_eq!(value["object_key"], "archive/mods/1/main.zip");
+    worker.shutdown().await?;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(archive_id.to_string())
+        .execute(&db)
+        .await?;
+    drop(app);
+    drop(incoming);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_image_upload_and_move_are_bound_to_the_same_target() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(
+        database.ends_with("_test"),
+        "dedicated test database required"
+    );
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    let root = std::env::temp_dir().join(format!("ow-image-upload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
+    let mut config = AppConfig::load();
+    config.transfer_jwt_secret = Some("test-only-secret".into());
+    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
+    let app = router(queue.clone(), incoming.clone(), config, true);
+    let id = uuid::Uuid::new_v4();
+    let external = id.simple().to_string();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 300;
+    let signed = token(
+        "test-only-secret",
+        serde_json::json!({"job_id":external,"aud":"storage","iss":"manager","exp":exp,
+        "transfer_kind":"img","storage_type":"resource","file_kind":"img","callback_action":"resource_edit",
+        "callback_context":{"resource_id":12},"target_path":"mods/42/12.webp"}),
+    );
+    let request = || {
+        Request::post("/transfer/upload")
+            .header("authorization", format!("Bearer {signed}"))
+            .header("content-length", 3)
+            .body(Body::from("img"))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(request()).await?.status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        app.clone().oneshot(request()).await?.status(),
+        StatusCode::ACCEPTED
+    );
+    let job = queue.get(&id.to_string()).await?.unwrap();
+    assert_eq!(job.operation, "put_file");
+    assert_eq!(job.attributes["upload"]["image_conversion"], "webp");
+    let move_request = |path: &str| {
+        Request::post("/transfer/move")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "job_id={external}&type=resource&path={path}&token=manage-secret"
+            )))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(move_request("mods/42/12.webp"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(id.to_string())
+        .bind(serde_json::json!({"kind":"file","operation":"put_file","object_key":job.object_key,"size_bytes":3}).to_string()).execute(&db).await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(move_request("mods/42/13.webp"))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(move_request("mods/42/12.webp"))
+            .await?
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let moved_id = move_id(id).to_string();
+    let moved = queue.get(&moved_id).await?.unwrap();
+    assert_eq!(moved.operation, "move_file");
+    assert!(moved.attributes["replace"].is_null());
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id IN (?,?)")
+        .bind(id.to_string())
+        .bind(moved_id)
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    drop(incoming);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
@@ -40,7 +325,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     config.transfer_jwt_secret = Some("test-only-secret".into());
     config.transfer_max_bytes = Some(10);
     config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
-    let app = router(queue.clone(), incoming.clone(), config);
+    let app = router(queue.clone(), incoming.clone(), config, false);
     let id = uuid::Uuid::new_v4();
     let job_id = id.simple().to_string();
     let exp = std::time::SystemTime::now()

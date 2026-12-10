@@ -1,26 +1,48 @@
 use super::*;
 
 impl Queue {
-    async fn acquire_worker(&self) -> anyhow::Result<Worker> {
+    async fn acquire_worker(&self, lane: WorkerLane) -> anyhow::Result<Worker> {
         let mut connection = self.pool.acquire().await?;
         // Advisory locks belong to the connection. Never return this connection
         // to the pool with a lock held, even on an error or dropped worker.
         connection.close_on_drop();
+        // The archive lane retains the existing global lock, preventing an
+        // older combined worker and a new pair of workers from running together.
+        let lock_name = if lane == WorkerLane::Resources {
+            self.lock_name.replacen("ow_dedup_worker:", "ow_dr:", 1)
+        } else {
+            self.lock_name.clone()
+        };
         let result: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
-            .bind(&self.lock_name)
+            .bind(&lock_name)
             .fetch_one(&mut *connection)
             .await?;
         if result != Some(1) {
             anyhow::bail!("another dedup worker already owns the queue");
         }
+        let secondary_lock = if lane == WorkerLane::Combined {
+            let resource_name = self.lock_name.replacen("ow_dedup_worker:", "ow_dr:", 1);
+            let result: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+                .bind(&resource_name)
+                .fetch_one(&mut *connection)
+                .await?;
+            if result != Some(1) {
+                anyhow::bail!("a resource worker already owns its queue");
+            }
+            Some(resource_name)
+        } else {
+            None
+        };
         Ok(Worker {
             connection,
-            lock_name: self.lock_name.clone(),
+            lock_name,
+            secondary_lock,
+            lane,
         })
     }
 
     pub async fn worker(&self) -> anyhow::Result<Worker> {
-        let mut worker = self.acquire_worker().await?;
+        let mut worker = self.acquire_worker(WorkerLane::Combined).await?;
         worker.recover_interrupted().await?;
         Ok(worker)
     }
@@ -32,24 +54,55 @@ impl Queue {
         bucket: &str,
         region: &str,
     ) -> anyhow::Result<Worker> {
-        let mut worker = self.acquire_worker().await?;
+        let mut worker = self.acquire_worker(WorkerLane::Combined).await?;
         worker.bind_storage(endpoint, bucket, region).await?;
         worker.recover_interrupted().await?;
         Ok(worker)
     }
+
+    /// Acquire both serialization domains before recovering either one.
+    pub(crate) async fn workers_for_storage(
+        &self,
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+    ) -> anyhow::Result<(Worker, Worker)> {
+        let mut archives = self.acquire_worker(WorkerLane::Archives).await?;
+        let mut resources = self.acquire_worker(WorkerLane::Resources).await?;
+        archives.bind_storage(endpoint, bucket, region).await?;
+        resources.bind_storage(endpoint, bucket, region).await?;
+        archives.recover_interrupted().await?;
+        resources.recover_interrupted().await?;
+        Ok((archives, resources))
+    }
 }
 
 impl Worker {
-    async fn recover_interrupted(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn lane(&self) -> WorkerLane {
+        self.lane
+    }
+
+    pub(crate) async fn recover_interrupted(&mut self) -> anyhow::Result<()> {
+        let lane = self.lane_name();
         let mut tx = self.connection.begin().await?;
-        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='interrupted',a.finished_at=CURRENT_TIMESTAMP(6),a.error='worker interrupted' WHERE j.status='running' AND a.status='running'")
+        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id SET a.status='interrupted',a.finished_at=CURRENT_TIMESTAMP(6),a.error='worker interrupted' WHERE j.status='running' AND a.status='running' AND (?='combined' OR (?='resources' AND o.kind IN ('put_file','replace_file','delete_file','move_file')) OR (?='archives' AND (o.kind IS NULL OR o.kind NOT IN ('put_file','replace_file','delete_file','move_file'))))")
+            .bind(lane).bind(lane).bind(lane)
             .execute(&mut *tx).await?;
         // Transient S3 failures also increment attempts. Only consecutive
         // worker interruptions indicate a repeatedly crashing job.
-        sqlx::query("UPDATE ow_dedup_jobs j SET status=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'failed','queued'), error=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'interrupted repeatedly; manual review required',error), started_at=NULL WHERE j.status='running'")
+        sqlx::query("UPDATE ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id SET j.status=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'failed','queued'), j.error=IF(j.attempts>=3 AND (SELECT COUNT(*) FROM ow_dedup_job_attempts a WHERE a.job_id=j.id AND a.attempt>=GREATEST(CAST(j.attempts AS SIGNED)-2,1) AND a.status='interrupted')=3,'interrupted repeatedly; manual review required',j.error), j.started_at=NULL WHERE j.status='running' AND (?='combined' OR (?='resources' AND o.kind IN ('put_file','replace_file','delete_file','move_file')) OR (?='archives' AND (o.kind IS NULL OR o.kind NOT IN ('put_file','replace_file','delete_file','move_file'))))")
+            .bind(lane).bind(lane).bind(lane)
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    fn lane_name(&self) -> &'static str {
+        match self.lane {
+            WorkerLane::Combined => "combined",
+            WorkerLane::Archives => "archives",
+            WorkerLane::Resources => "resources",
+        }
     }
 
     async fn bind_storage(
@@ -109,12 +162,14 @@ impl Worker {
     }
 
     pub(crate) async fn assert_lock(&mut self) -> anyhow::Result<()> {
-        let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = CONNECTION_ID()")
-            .bind(&self.lock_name)
-            .fetch_one(&mut *self.connection)
-            .await?;
-        if owns != Some(1) {
-            anyhow::bail!("dedup worker lost its database lock");
+        for lock in std::iter::once(&self.lock_name).chain(self.secondary_lock.iter()) {
+            let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = CONNECTION_ID()")
+                .bind(lock)
+                .fetch_one(&mut *self.connection)
+                .await?;
+            if owns != Some(1) {
+                anyhow::bail!("dedup worker lost its database lock");
+            }
         }
         if self.disk_paused().await? {
             return Err(StoragePaused.into());
@@ -122,17 +177,59 @@ impl Worker {
         Ok(())
     }
     pub async fn next(&mut self) -> anyhow::Result<Option<Job>> {
+        self.next_ordered(false).await
+    }
+
+    /// In public hot-queue mode, registration time defines the job's place,
+    /// including while its file is still being sent or waiting for capacity.
+    pub(crate) async fn next_ordered(&mut self, hot_queue: bool) -> anyhow::Result<Option<Job>> {
         if self.disk_paused().await? {
             return Ok(None);
         }
+        let lane = self.lane_name();
+        let worker_lane = self.lane;
         let mut tx = self.connection.begin().await?;
-        let row = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE")
-            .fetch_optional(&mut *tx).await?;
+        if hot_queue {
+            // Serialize registration and expiry with the ordering decision;
+            // a not-yet-committed earlier ticket must not be overtaken.
+            sqlx::query("SELECT id FROM ow_hot_admission_lock WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *tx)
+                .await?;
+        }
+        let query = if hot_queue {
+            "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id LEFT JOIN ow_hot_admission a ON a.upload_id=j.id LEFT JOIN ow_hot_admission parent ON parent.upload_id=CAST(SUBSTRING_INDEX(j.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((o.kind='move_archive' AND j.source=CONCAT('prepared/archive/',parent.upload_id)) OR (o.kind='move_file' AND j.source=CONCAT('prepared/file/',parent.upload_id))) WHERE j.status='queued' ORDER BY ((COALESCE(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.queue_priority')))='service',0) OR COALESCE(o.kind IN ('move_archive','move_file','delete','delete_file'),0)) AND NOT EXISTS (SELECT 1 FROM ow_hot_admission prior WHERE prior.state IN ('waiting','reserved','stored') AND prior.upload_id<>COALESCE(a.upload_id,parent.upload_id,j.id) AND (prior.created_at<COALESCE(a.created_at,parent.created_at,j.created_at) OR (prior.created_at=COALESCE(a.created_at,parent.created_at,j.created_at) AND prior.upload_id<j.id)) AND (COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(j.object_key USING utf8mb4)))) AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs predecessor LEFT JOIN ow_dedup_job_operations predecessor_op ON predecessor_op.job_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_own ON predecessor_own.upload_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_parent ON predecessor_parent.upload_id=CAST(SUBSTRING_INDEX(predecessor.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((predecessor_op.kind='move_archive' AND predecessor.source=CONCAT('prepared/archive/',predecessor_parent.upload_id)) OR (predecessor_op.kind='move_file' AND predecessor.source=CONCAT('prepared/file/',predecessor_parent.upload_id))) WHERE predecessor.status='queued' AND predecessor.id<>j.id AND predecessor.object_key=j.object_key AND (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)<COALESCE(a.created_at,parent.created_at,j.created_at) OR (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)=COALESCE(a.created_at,parent.created_at,j.created_at) AND predecessor.id<j.id)))) DESC, COALESCE(a.created_at,parent.created_at,j.created_at),j.id LIMIT 1 FOR UPDATE"
+        } else {
+            "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY (COALESCE(o.kind IN ('move_archive','move_file','delete','delete_file'),0) AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs predecessor WHERE predecessor.status='queued' AND predecessor.id<>j.id AND predecessor.object_key=j.object_key AND (predecessor.created_at<j.created_at OR (predecessor.created_at=j.created_at AND predecessor.id<j.id)))) DESC,j.created_at,j.id LIMIT 1 FOR UPDATE"
+        };
+        let lane_filter = match worker_lane {
+            WorkerLane::Combined => "",
+            WorkerLane::Archives => " AND (o.kind IS NULL OR o.kind NOT IN ('put_file','replace_file','delete_file','move_file'))",
+            WorkerLane::Resources => " AND o.kind IN ('put_file','replace_file','delete_file','move_file')",
+        };
+        let query = query.replacen(
+            " WHERE j.status='queued'",
+            &format!(" WHERE j.status='queued'{lane_filter}"),
+            1,
+        );
+        let row = sqlx::query(&query).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
         };
         let mut job = row_to_job(row)?;
+        if hot_queue {
+            // A registered upload without a job is an earlier queue entry,
+            // not permission to let later mutations overtake it.
+            // A promotion is the final step of its original upload. Giving it
+            // a new place behind uploads waiting for capacity can deadlock:
+            // capacity is only released after that promotion completes.
+            let earlier: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_hot_admission waiting LEFT JOIN ow_dedup_jobs existing ON existing.id=waiting.upload_id JOIN ow_dedup_jobs selected ON selected.id=? LEFT JOIN ow_dedup_job_operations op ON op.job_id=selected.id LEFT JOIN ow_hot_admission own ON own.upload_id=selected.id LEFT JOIN ow_hot_admission parent ON parent.upload_id=CAST(SUBSTRING_INDEX(selected.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((op.kind='move_archive' AND selected.source=CONCAT('prepared/archive/',parent.upload_id)) OR (op.kind='move_file' AND selected.source=CONCAT('prepared/file/',parent.upload_id))) WHERE waiting.state IN ('waiting','reserved','stored') AND (existing.id IS NULL OR ((COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(selected.object_key USING utf8mb4))) AND existing.status='queued')) AND (?='combined' OR (?='archives' AND JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='ingest') OR (?='resources' AND JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='put_file')) AND ((COALESCE(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.queue_priority'))='service',0)>=(COALESCE(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.queue_priority')))='service',0) OR COALESCE(op.kind IN ('move_archive','move_file','delete','delete_file'),0)) OR (COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(selected.object_key USING utf8mb4)))) AND (waiting.created_at<COALESCE(own.created_at,parent.created_at,selected.created_at) OR (waiting.created_at=COALESCE(own.created_at,parent.created_at,selected.created_at) AND waiting.upload_id<selected.id)))")
+                .bind(&job.id).bind(lane).bind(lane).bind(lane).fetch_one(&mut *tx).await?;
+            if earlier != 0 {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         sqlx::query("UPDATE ow_dedup_jobs SET status='running', attempts=attempts+1, started_at=CURRENT_TIMESTAMP(6), error=NULL WHERE id=?")
             .bind(&job.id).execute(&mut *tx).await?;
         sqlx::query(
@@ -199,6 +296,15 @@ impl Worker {
     }
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        if let Some(lock) = &self.secondary_lock {
+            let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+                .bind(lock)
+                .fetch_one(&mut *self.connection)
+                .await?;
+            if released != Some(1) {
+                anyhow::bail!("resource worker lock was not held");
+            }
+        }
         let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
             .bind(&self.lock_name)
             .fetch_one(&mut *self.connection)
