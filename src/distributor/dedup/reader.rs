@@ -32,28 +32,35 @@ impl Reader {
             _ => anyhow::bail!("OW_DISTRIBUTOR_DEDUP_ENABLED must be 0 or 1"),
         }
         fn required(name: &str) -> anyhow::Result<String> {
-            let value = std::env::var(name)?;
+            let value =
+                std::env::var(name).map_err(|_| anyhow::anyhow!("{name} must be configured"))?;
             if value.is_empty() {
                 anyhow::bail!("{name} must not be empty");
             }
             Ok(value)
         }
-        fn limit(name: &str, max: usize) -> anyhow::Result<usize> {
-            let value = required(name)?.parse()?;
-            if value == 0 || value > max {
-                anyhow::bail!("{name} is outside allowed bounds");
+        fn required_bounded_setting(name: &str, maximum: usize) -> anyhow::Result<usize> {
+            let value = required(name)?
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{name} must be an integer"))?;
+            if value == 0 || value > maximum {
+                anyhow::bail!("{name} must be between 1 and {maximum}");
             }
             Ok(value)
         }
         // Validate every bound before opening the database or S3. The second
         // argument is a safety ceiling, never a fallback for missing config.
-        let concurrency = limit("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 64)?;
-        let max_range_bytes = limit("OW_DISTRIBUTOR_MAX_RANGE_BYTES", 16 * 1024 * 1024)? as u64;
-        let plan_budget_bytes = limit("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
+        let concurrency = required_bounded_setting("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 64)?;
+        let max_range_bytes =
+            required_bounded_setting("OW_DISTRIBUTOR_MAX_RANGE_BYTES", 16 * 1024 * 1024)? as u64;
+        let plan_budget_bytes =
+            required_bounded_setting("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
         let max_blurhash_bytes =
-            limit("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", 32 * 1024 * 1024)? as u64;
-        let signed_url_seconds = limit("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 300)? as u32;
-        let s3_timeout_seconds = limit("OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS", 3600)? as u64;
+            required_bounded_setting("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", 32 * 1024 * 1024)? as u64;
+        let signed_url_seconds =
+            required_bounded_setting("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 300)? as u32;
+        let s3_timeout_seconds =
+            required_bounded_setting("OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS", 3600)? as u64;
         let database_url = required("OW_DISTRIBUTOR_DATABASE_URL")?;
         let database_name = required("OW_DISTRIBUTOR_DATABASE_NAME")?;
         let endpoint = required("OW_DISTRIBUTOR_S3_ENDPOINT")?;
@@ -103,11 +110,7 @@ impl Reader {
             credentials,
         )?
         .with_path_style();
-        let signed = SignedUrls::new(
-            signer_bucket,
-            prefix.clone(),
-            signed_url_seconds,
-        )?;
+        let signed = SignedUrls::new(signer_bucket, prefix.clone(), signed_url_seconds)?;
         let store = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(bucket)

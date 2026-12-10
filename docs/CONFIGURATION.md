@@ -5,38 +5,34 @@ anymore.
 
 ## Core Settings
 
+The shared settings must be specified explicitly. Start with
+`config/common.env.example`, then add the applicable service-specific examples.
+Values in example files are deployment choices, not compiled-in defaults.
+
 | Env var | Required | Description |
 | --- | --- | --- |
-| `MAIN_DIR` | yes | Root directory for permanent and temporary storage |
-| `MANAGER_URL` | yes | Base Manager API URL used for fallback transfer callback URL, without a path suffix |
-| `ACCESS_SERVICE_URL` | yes | Base access service URL used for protected mod download checks |
-| `BLURHASH_COMPONENTS_X`, `BLURHASH_COMPONENTS_Y` | yes, Distributor | BlurHash horizontal and vertical component counts, integers 1–9. Both are required at startup; the example configuration sets `6` and `4`. Different dimensions use separate cache keys. |
-| `BLURHASH_MAX_DIMENSION` | yes, Distributor | Maximum image dimension used when generating a BlurHash, integer 1–16384. Required at startup. |
-| `MANAGER_TRANSFER_CALLBACK_URL` | no | Explicit callback endpoint; if empty, fallback is `<MANAGER_URL>/internal/storage/transfer-completions` |
-| `TRANSFER_JWT_SECRET` | yes | Shared secret for transfer JWT validation and Manager callback signing |
-| `REDIS_URL` | no | Redis connection URL used for shared job state, metadata, and websocket fan-out; leave empty for local in-memory fallback |
-| `BLURHASH_REDIS_URL` | no | Optional separate Redis for BlurHash values; defaults to `REDIS_URL` if omitted. |
-| `REDIS_PREFIX` | no | Key prefix used for Redis job keys and pub/sub channels; default `open-workshop-storage` |
-| `TRANSFER_CALLBACK_TTL_SECONDS` | no | Lifetime of outgoing callback JWTs; default `600` |
-| `TRANSFER_MAX_BYTES` | no | Global maximum transfer size; `0` disables the limit |
-| `TRANSFER_MAX_UNPACKED_BYTES` | no | Global maximum unpacked archive size; `0` disables the limit |
-| `TRANSFER_UPLOAD_CONCURRENCY` | no | Maximum raw transfer uploads processed at once; default `8`, `0` disables the limiter |
-| `TRANSFER_DOWNLOAD_CONCURRENCY` | no | Maximum URL transfer downloads processed at once; default `16`, `0` disables the limiter |
-| `TRANSFER_REPACK_CONCURRENCY` | no | Maximum archive repack operations processed at once; default `8`, `0` disables the limiter |
-| `TRANSFER_UPLOAD_TIMEOUT_SECONDS` | no | Total timeout for raw transfer uploads, including processing; default `3600`, `0` disables it |
-| `TRANSFER_DOWNLOAD_TIMEOUT_SECONDS` | no | Total timeout for URL transfer downloads; default `3600`, `0` disables it |
-| `TRANSFER_CALLBACK_TIMEOUT_SECONDS` | no | Total timeout for Manager transfer callbacks; default `30`, `0` disables it |
-| `SEVEN_ZIP_TIMEOUT_SECONDS` | no | Total timeout for each `7z` command; default `3600`, `0` disables it |
-| `SEVEN_ZIP_IDLE_TIMEOUT_SECONDS` | no | Idle timeout while waiting for the next `7z` output chunk; default `60`, `0` disables it |
-| `ACCESS_SERVICE_TIMEOUT_SECONDS` | yes | Timeout for access-service download checks |
-| `BLURHASH_CACHE_SIZE` | no | Approximate upper bound on in-memory BlurHash entries, default `4096`; `0` disables the local cache. Moka uses TinyLFU admission with LRU eviction. |
-| `BLURHASH_CACHE_MAX_BYTES` | no | Estimated local cache memory budget, default `5242880` (5 MiB); `0` disables the cache. Conservative entry weights include an allowance for cache metadata. Moka maintains capacity asynchronously; this is not a hard RSS limit. |
-| `BLURHASH_CACHE_TTL_SECONDS` | no | Redis TTL for shared BlurHash cache entries when `REDIS_URL` is configured; default `604800`, `0` disables expiry |
+| `RUST_LOG` | yes | Logging filter for the service. |
+| `MAIN_DIR`, `MANAGER_URL`, `ACCESS_SERVICE_URL` | yes | State directory and service addresses. |
+| `REDIS_PREFIX` | yes | Redis key prefix. |
+| `TRANSFER_CALLBACK_TTL_SECONDS`, `TRANSFER_CALLBACK_TIMEOUT_SECONDS` | yes when callbacks are enabled | Token lifetime and callback timeout in seconds. The timeout must be 1–60 seconds. |
+| `TRANSFER_UPLOAD_CONCURRENCY`, `TRANSFER_DOWNLOAD_CONCURRENCY`, `TRANSFER_REPACK_CONCURRENCY` | yes | Positive transfer concurrency settings. |
+| `ACCESS_SERVICE_TIMEOUT_SECONDS` | yes | Positive access-service timeout. |
+| `BLURHASH_COMPUTE_CONCURRENCY` | yes | Maximum concurrent BlurHash computations. |
+| `BLURHASH_METADATA_CONCURRENCY`, `BLURHASH_MAX_IMAGES`, `BLURHASH_MAX_DECODED_PIXELS` | yes | Metadata concurrency, batch size and decoded image limit. |
+| `BLURHASH_CACHE_SIZE`, `BLURHASH_CACHE_MAX_BYTES` | yes | Local cache limits; zero disables the cache. |
+| `BLURHASH_CACHE_TTL_SECONDS` | yes | Positive Redis cache expiry in seconds. |
+| `CLEANUP_INTERVAL_SECONDS`, `JOB_TTL_SECONDS` | yes | Positive cleanup settings. |
+| `BLURHASH_COMPONENTS_X`, `BLURHASH_COMPONENTS_Y` | yes, Distributor | Horizontal and vertical component counts, 1–9. |
+| `BLURHASH_MAX_DIMENSION` | yes, Distributor | Maximum decoded image dimension, 1–16384. |
+| `TRANSFER_JWT_SECRET` | yes for public uploads or callbacks | Shared secret for transfer JWTs. |
+| `REDIS_URL`, `BLURHASH_REDIS_URL` | optional | Redis endpoints; when absent, the local BlurHash cache can still operate. |
+| `MANAGER_TRANSFER_CALLBACK_URL` | optional | If omitted, the callback path is derived from the configured `MANAGER_URL`. |
 
-Local BlurHash hits are reported to Redis in bounded background batches every
-10 seconds. Redis updates LFU frequency, restores a missing value, and renews
+Local BlurHash hits are reported to Redis in bounded background batches.
+The reporting queue, batching, hit cap, interval and timeout are explicitly
+set by the `BLURHASH_REPORT_*` variables in `config/common.env.example`. Redis updates LFU frequency, restores a missing value, and renews
 its TTL when less than half remains. Reporting is best-effort: full queues,
-per-key bursts beyond 16 hits per batch, and Redis failures drop notifications
+per-key bursts beyond the configured hit cap, and Redis failures drop notifications
 instead of delaying requests. With no Redis configured the local cache works
 independently. Request spans contain aggregated reporting counters.
 

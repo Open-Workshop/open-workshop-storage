@@ -22,7 +22,7 @@ fn token(secret: &str, payload: serde_json::Value) -> String {
 
 #[test]
 fn image_upload_claims_bind_signed_owner_and_target() {
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("test-only-secret".into());
     let id = uuid::Uuid::new_v4();
     let exp = std::time::SystemTime::now()
@@ -115,7 +115,7 @@ async fn authenticated_file_delete_replays_the_same_queued_outcome() -> anyhow::
     let root = std::env::temp_dir().join(format!("ow-delete-route-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let app = router(queue.clone(), incoming.clone(), config, true);
     let id = uuid::Uuid::new_v4();
@@ -218,7 +218,7 @@ async fn signed_image_upload_and_move_are_bound_to_the_same_target() -> anyhow::
     let root = std::env::temp_dir().join(format!("ow-image-upload-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("test-only-secret".into());
     config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let app = router(queue.clone(), incoming.clone(), config, true);
@@ -321,7 +321,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     let root = std::env::temp_dir().join(format!("ow-public-upload-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("test-only-secret".into());
     config.transfer_max_bytes = Some(10);
     config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);

@@ -12,6 +12,8 @@ pub(super) struct Sender {
     hot: Option<Arc<hot_receive::HotReceiver>>,
     config: AppConfig,
     uri: Uri,
+    poll_seconds: u64,
+    batch_size: u32,
 }
 
 impl Sender {
@@ -20,6 +22,8 @@ impl Sender {
         incoming: Arc<incoming::Incoming>,
         hot: Option<Arc<hot_receive::HotReceiver>>,
         config: AppConfig,
+        poll_seconds: u64,
+        batch_size: u32,
     ) -> anyhow::Result<Self> {
         let target = config
             .manager_transfer_callback_url
@@ -36,7 +40,9 @@ impl Sender {
         let secure = uri.scheme_str() == Some("https")
             || (uri.scheme_str() == Some("http")
                 && matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]")));
-        if !secure
+        if poll_seconds == 0
+            || batch_size == 0
+            || !secure
             || uri.host().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || uri.query().is_some()
@@ -44,6 +50,9 @@ impl Sender {
                 .transfer_jwt_secret
                 .as_deref()
                 .is_none_or(str::is_empty)
+            || !config
+                .transfer_callback_timeout_seconds
+                .is_some_and(|timeout| (1.0..=60.0).contains(&timeout))
         {
             anyhow::bail!("invalid manager callback configuration");
         }
@@ -53,6 +62,8 @@ impl Sender {
             hot,
             config,
             uri,
+            poll_seconds,
+            batch_size,
         })
     }
 
@@ -210,8 +221,7 @@ impl Sender {
         let timeout = self
             .config
             .transfer_callback_timeout_seconds
-            .unwrap_or(30.0)
-            .clamp(1.0, 60.0);
+            .ok_or_else(|| anyhow::anyhow!("TRANSFER_CALLBACK_TIMEOUT_SECONDS is required"))?;
         let response = tokio::time::timeout(
             Duration::from_secs_f64(timeout),
             build_hyper_client().request(request),
@@ -252,10 +262,14 @@ impl Sender {
     pub async fn run(self) {
         let mut cursor = String::new();
         loop {
-            match self.queue.pending_manager_uploads(20, &cursor).await {
+            match self
+                .queue
+                .pending_manager_uploads(self.batch_size, &cursor)
+                .await
+            {
                 Ok(events) if events.is_empty() => {
                     cursor.clear();
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(self.poll_seconds)).await;
                 }
                 Ok(events) => {
                     for event in events {
@@ -267,7 +281,7 @@ impl Sender {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "manager notification query failed");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(self.poll_seconds)).await;
                 }
             }
         }

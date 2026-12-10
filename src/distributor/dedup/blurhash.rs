@@ -29,10 +29,6 @@ use crate::distributor::{
 };
 use crate::shared::{access_client, runtime::AppState};
 
-const MAX_IMAGES: usize = 1024;
-const PARALLEL_METADATA: usize = 8;
-const MAX_DECODED_PIXELS: u64 = 8_388_608;
-
 async fn compute(
     state: Arc<AppState>,
     reader: Arc<Reader>,
@@ -44,6 +40,7 @@ async fn compute(
     let Ok(max_dimension) = state.config.blurhash_image_dimension() else {
         return BlurhashOutcome::default();
     };
+    let max_decoded_pixels = state.config.blurhash_max_decoded_pixels;
     let digest: String = object.sha256.iter().map(|b| format!("{b:02x}")).collect();
     let cache_key = build_blurhash_cache_key(
         &format!("s3-sha256:{digest}"),
@@ -87,7 +84,7 @@ async fn compute(
                 components_x,
                 components_y,
                 max_dimension,
-                MAX_DECODED_PIXELS,
+                max_decoded_pixels,
             )
             .ok()
         } else {
@@ -115,7 +112,7 @@ pub async fn blurhashes(
     headers: HeaderMap,
     Json(payload): Json<BlurhashBatchRequest>,
 ) -> Response {
-    if payload.paths.len() > MAX_IMAGES {
+    if payload.paths.len() > state.config.blurhash_max_images {
         return (StatusCode::PAYLOAD_TOO_LARGE, "Too many images").into_response();
     }
     let root = Context::current();
@@ -214,7 +211,7 @@ pub async fn blurhashes(
                 (digest, compute(state, reader, object).await)
             }
         })
-        .buffer_unordered(PARALLEL_METADATA)
+        .buffer_unordered(state.config.blurhash_metadata_concurrency)
         .collect::<Vec<_>>()
         .with_context(context.clone())
         .await;

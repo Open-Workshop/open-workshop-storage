@@ -32,6 +32,15 @@ pub struct Settings {
     pub max_archive_entries: usize,
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
+    pub worker_retry_seconds: u64,
+    pub worker_idle_seconds: u64,
+    pub recovery_interval_seconds: u64,
+    pub cleanup_interval_seconds: u64,
+    pub cleanup_timeout_seconds: u64,
+    pub cleanup_grace_seconds: u64,
+    pub cleanup_batch_size: u32,
+    pub callback_poll_seconds: u64,
+    pub callback_batch_size: u32,
     pub s3_checksum_verified: bool,
     /// Opt-in capacity for incoming uploads; None keeps migration mode unchanged.
     pub incoming_limit: Option<u64>,
@@ -101,6 +110,15 @@ impl Settings {
             max_archive_entries: usize::try_from(number("OW_DEDUP_MAX_ARCHIVE_ENTRIES")?)?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND")?,
             s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS")?,
+            worker_retry_seconds: number("OW_DEDUP_WORKER_RETRY_SECONDS")?,
+            worker_idle_seconds: number("OW_DEDUP_WORKER_IDLE_SECONDS")?,
+            recovery_interval_seconds: number("OW_DEDUP_RECOVERY_INTERVAL_SECONDS")?,
+            cleanup_interval_seconds: number("OW_DEDUP_CLEANUP_INTERVAL_SECONDS")?,
+            cleanup_timeout_seconds: number("OW_DEDUP_CLEANUP_TIMEOUT_SECONDS")?,
+            cleanup_grace_seconds: number("OW_DEDUP_CLEANUP_GRACE_SECONDS")?,
+            cleanup_batch_size: u32::try_from(number("OW_DEDUP_CLEANUP_BATCH_SIZE")?)?,
+            callback_poll_seconds: number("OW_DEDUP_CALLBACK_POLL_SECONDS")?,
+            callback_batch_size: u32::try_from(number("OW_DEDUP_CALLBACK_BATCH_SIZE")?)?,
             s3_checksum_verified: match std::env::var("OW_DEDUP_S3_VERIFY_MODE").as_deref() {
                 Ok("checksum") => true,
                 Ok("readback") => false,
@@ -121,7 +139,16 @@ impl Settings {
                 None
             },
         };
-        if settings.s3_timeout_seconds == 0
+        if settings.worker_retry_seconds == 0
+            || settings.callback_poll_seconds == 0
+            || settings.callback_batch_size == 0
+            || settings.worker_idle_seconds == 0
+            || settings.recovery_interval_seconds == 0
+            || settings.cleanup_interval_seconds == 0
+            || settings.cleanup_timeout_seconds == 0
+            || settings.cleanup_grace_seconds < 86_400
+            || !(1..=100).contains(&settings.cleanup_batch_size)
+            || settings.s3_timeout_seconds == 0
             || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
             || settings.max_source == 0
@@ -149,10 +176,7 @@ impl Settings {
         match std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref() {
             Ok("1")
                 if settings.incoming_limit.is_some()
-                    && crate::shared::config::AppConfig::load()
-                        .transfer_jwt_secret
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty()) => {}
+                    && std::env::var("TRANSFER_JWT_SECRET").is_ok_and(|s| !s.is_empty()) => {}
             Ok("1") => anyhow::bail!(
                 "public archive uploads require incoming capacity and a transfer JWT secret"
             ),

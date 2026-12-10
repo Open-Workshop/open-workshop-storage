@@ -90,11 +90,10 @@ impl AppState {
             Ok(request) => request,
             Err(_) => return,
         };
-        let timeout = Duration::from_secs(
-            self.config
-                .transfer_callback_timeout_seconds
-                .unwrap_or(30.0) as u64,
-        );
+        let Some(timeout) = self.config.transfer_callback_timeout_seconds else {
+            return;
+        };
+        let timeout = Duration::from_secs_f64(timeout);
         let tracer = global::tracer("open-workshop-storage.manager");
         let mut attributes = crate::shared::telemetry::client_http_attributes(&uri);
         attributes.push(KeyValue::new("http.request.method", "POST"));

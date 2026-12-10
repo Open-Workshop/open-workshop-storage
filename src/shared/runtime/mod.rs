@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::distributor::blurhash_popularity::PopularityReporter;
+use crate::distributor::blurhash_popularity::{PopularityConfig, PopularityReporter};
 use crate::shared::auth;
 use crate::shared::config::AppConfig;
 use crate::shared::fs_utils::safe_path;
@@ -99,9 +99,20 @@ impl AppState {
             _ => redis_backend.clone(),
         };
         let blurhash_popularity = match (&blurhash_redis_backend, &blurhash_cache) {
-            (Some(redis), Some(_)) if tokio::runtime::Handle::try_current().is_ok() => Some(
-                PopularityReporter::start(redis.clone(), config.blurhash_cache_ttl_seconds),
-            ),
+            (Some(redis), Some(_)) if tokio::runtime::Handle::try_current().is_ok() => {
+                Some(PopularityReporter::start(
+                    redis.clone(),
+                    config.blurhash_cache_ttl_seconds,
+                    PopularityConfig {
+                        queue_capacity: config.blurhash_report_queue_capacity,
+                        max_pending_keys: config.blurhash_report_max_pending,
+                        batch_size: config.blurhash_report_batch_size,
+                        max_touches_per_key: config.blurhash_report_max_touches,
+                        interval_seconds: config.blurhash_report_interval_seconds,
+                        timeout_seconds: config.blurhash_report_timeout_seconds,
+                    },
+                ))
+            }
             _ => None,
         };
 
@@ -113,7 +124,7 @@ impl AppState {
             job_meta: Arc::new(Mutex::new(HashMap::new())),
             blurhash_cache,
             blurhash_metadata_limit: Arc::new(Semaphore::new(8)),
-            blurhash_compute_limit: Arc::new(Semaphore::new(4)),
+            blurhash_compute_limit: Arc::new(Semaphore::new(config.blurhash_compute_concurrency)),
             redis_backend,
             blurhash_redis_backend,
             blurhash_popularity,

@@ -43,7 +43,7 @@ pub(super) async fn worker_loop(
     let lane = worker.lane();
     let handles_archives = lane != crate::loader::dedup::queue::WorkerLane::Resources;
     let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
-    let mut next_cleanup = Instant::now() + Duration::from_secs(600);
+    let mut next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
     let mut next_recovery = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
     let mut pending_bytes = 0u64;
@@ -52,25 +52,38 @@ pub(super) async fn worker_loop(
         // Recovery precedes claiming work so a retried job never hides its
         // previous multipart upload by becoming running again.
         if handles_resources && Instant::now() >= next_recovery {
-            match recover_multiparts(&mut worker, &bucket, &settings.s3_prefix, 10).await {
+            match recover_multiparts(
+                &mut worker,
+                &bucket,
+                &settings.s3_prefix,
+                settings.cleanup_batch_size,
+            )
+            .await
+            {
                 Ok(_) => {}
                 Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {}
                 Err(error) if is_backend_failure(&error) => {
                     tracing::warn!(%error, "multipart recovery deferred");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                     continue;
                 }
                 Err(error) => return Err(error),
             }
-            next_recovery = Instant::now() + Duration::from_secs(60);
+            next_recovery =
+                Instant::now() + Duration::from_secs(settings.recovery_interval_seconds);
         }
         if Instant::now() >= next_cleanup {
             // Cleanup is part of recovering interrupted uploads, not pack
             // optimization. Leave the DB record intact on a timed-out delete.
             if handles_archives {
                 match tokio::time::timeout(
-                    Duration::from_secs(30),
-                    cleanup_abandoned_packs(&mut worker, store.as_ref(), 86_400, 10),
+                    Duration::from_secs(settings.cleanup_timeout_seconds),
+                    cleanup_abandoned_packs(
+                        &mut worker,
+                        store.as_ref(),
+                        settings.cleanup_grace_seconds,
+                        settings.cleanup_batch_size,
+                    ),
                 )
                 .await
                 {
@@ -80,10 +93,15 @@ pub(super) async fn worker_loop(
                     Err(_) => tracing::warn!("abandoned pack cleanup timed out"),
                 }
             }
-            next_cleanup = Instant::now() + Duration::from_secs(600);
+            next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
             if handles_resources {
-                if let Err(error) =
-                    cleanup_abandoned_files(&mut worker, store.as_ref(), 86_400, 10).await
+                if let Err(error) = cleanup_abandoned_files(
+                    &mut worker,
+                    store.as_ref(),
+                    settings.cleanup_grace_seconds,
+                    settings.cleanup_batch_size,
+                )
+                .await
                 {
                     tracing::warn!(%error, "abandoned whole-file cleanup deferred");
                 }
@@ -108,11 +126,11 @@ pub(super) async fn worker_loop(
             )
             .await?
             {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
             }
             pending_bytes = 0;
             pending_manifest_memory = 0;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)).await;
             continue;
         };
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
@@ -163,7 +181,7 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before whole-file operation")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 continue;
             }
             let result = if job.operation == "delete_file" {
@@ -231,7 +249,7 @@ pub(super) async fn worker_loop(
                 Ok(()) => tracing::info!(job_id=%job.id, "whole-file operation complete"),
                 Err(error) if is_backend_failure(&error) => {
                     worker.defer(&job.id, &format!("{error:#}")).await?;
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 }
                 Err(error) => worker.finish(&job.id, Some(&format!("{error:#}"))).await?,
             }
@@ -256,7 +274,7 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before metadata operation")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 continue;
             }
             let result = if job.operation == "delete" {
@@ -272,7 +290,7 @@ pub(super) async fn worker_loop(
                 }
                 Err(err) if is_backend_failure(&err) => {
                     worker.defer(&job.id, &format!("{err:#}")).await?;
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 }
                 Err(err) => worker.finish(&job.id, Some(&format!("{err:#}"))).await?,
             }
@@ -298,7 +316,7 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before replacement")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 continue;
             }
         }
@@ -341,7 +359,8 @@ pub(super) async fn worker_loop(
                         worker
                             .defer(&job.id, "backend unavailable after batch deferral")
                             .await?;
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds))
+                            .await;
                         continue;
                     }
                 }
@@ -363,7 +382,8 @@ pub(super) async fn worker_loop(
                     pending_bytes = 0;
                     pending_manifest_memory = 0;
                     if deferred {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds))
+                            .await;
                     }
                 }
             }
@@ -380,7 +400,7 @@ pub(super) async fn worker_loop(
                     }
                     pending_bytes = 0;
                     pending_manifest_memory = 0;
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
                 } else {
                     worker.finish(&job.id, Some(&detail)).await?;
                 }

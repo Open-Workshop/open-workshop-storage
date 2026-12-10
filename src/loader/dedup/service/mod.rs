@@ -211,7 +211,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                 queue: queue.clone(),
                 admission,
                 receiver,
-                config: crate::shared::config::AppConfig::load(),
+                config: crate::shared::config::AppConfig::load()?,
                 image_enabled: std::env::var("OW_DEDUP_PUBLIC_IMAGE_UPLOADS").as_deref() == Ok("1"),
                 max_source_bytes: settings.max_source,
                 max_image_bytes: config.max_image_bytes,
@@ -245,7 +245,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("callbacks require incoming storage"))?,
             hot.clone(),
-            crate::shared::config::AppConfig::load(),
+            crate::shared::config::AppConfig::load()?,
+            settings.callback_poll_seconds,
+            settings.callback_batch_size,
         )?)
     } else {
         None

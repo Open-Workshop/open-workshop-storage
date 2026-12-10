@@ -1,15 +1,13 @@
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+fn init_tracing() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .map_err(|error| anyhow::anyhow!("RUST_LOG must be configured: {error}"))?;
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    init_tracing();
+    init_tracing()?;
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         if arg != "--dedup" || args.next().is_some() {

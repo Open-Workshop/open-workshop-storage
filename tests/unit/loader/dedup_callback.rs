@@ -37,7 +37,7 @@ async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
         .await?;
     sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(id.to_string())
         .bind(serde_json::json!({"kind":"file","operation":"put_file","object_key":key,"size_bytes":3}).to_string()).execute(&db).await?;
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("callback-test-secret".into());
     let checked = config.clone();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -79,7 +79,7 @@ async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     config.manager_transfer_callback_url = Some(format!("http://{address}/callback"));
-    let sender = Sender::new(queue.clone(), incoming.clone(), None, config)?;
+    let sender = Sender::new(queue.clone(), incoming.clone(), None, config, 1, 20)?;
     let events = queue.pending_manager_uploads(20, "").await?;
     let event = events
         .iter()
@@ -141,7 +141,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .execute(&db)
         .await?;
 
-    let mut config = AppConfig::load();
+    let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("callback-test-secret".into());
     let checked_config = config.clone();
     let received = Arc::new(AtomicUsize::new(0));
@@ -195,7 +195,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     config.manager_transfer_callback_url = Some(format!("http://{address}/callback"));
-    let sender = Sender::new(queue.clone(), incoming.clone(), None, config)?;
+    let sender = Sender::new(queue.clone(), incoming.clone(), None, config, 1, 20)?;
     let events = queue.pending_manager_uploads(20, "").await?;
     let event = events
         .iter()

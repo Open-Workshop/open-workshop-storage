@@ -66,7 +66,7 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     .await?;
     let uploads = super::super::hot_uploads::HotUploads::open(pool.clone()).await?;
     let receiver = Arc::new(HotReceiver::new(uploads, &config).await?);
-    let mut app_config = AppConfig::load();
+    let mut app_config = AppConfig::for_test();
     app_config.transfer_jwt_secret = Some("test-only-secret".into());
     app_config.transfer_max_bytes = Some(100);
     app_config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);

@@ -1,15 +1,13 @@
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+fn init_tracing() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .map_err(|error| anyhow::anyhow!("RUST_LOG must be configured: {error}"))?;
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    init_tracing();
+    init_tracing()?;
     #[cfg(feature = "dedup-storage")]
     {
         use open_workshop_storage::distributor::dedup::reader::Reader;
@@ -19,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         let _telemetry =
             tokio::task::spawn_blocking(|| telemetry::init("open-workshop-storage-distributor"))
                 .await?;
-        let config = AppConfig::load();
+        let config = AppConfig::load()?;
         config.blurhash_components()?;
         config.blurhash_image_dimension()?;
         let state = AppState::new(config)?;
