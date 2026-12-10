@@ -117,4 +117,17 @@ fn distributor_requires_reader_limits_before_connecting() {
         assert!(!output.status.success(), "{missing} unexpectedly optional");
         assert!(error.contains(missing), "expected {missing} in: {error}");
     }
+    for (key, invalid) in [
+        ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "0"),
+        ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "65"),
+        ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "not-a-number"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_distributor"));
+        command.env_clear().env("MAIN_DIR", root.path());
+        command.envs(common).envs(limits).env(key, invalid);
+        let output = command.output().expect("run distributor");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(key), "expected {key} in: {error}");
+    }
 }

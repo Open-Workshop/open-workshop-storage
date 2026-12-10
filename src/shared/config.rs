@@ -160,7 +160,7 @@ impl AppConfig {
         Ok(config)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix, feature = "dedup-storage"))]
     pub(crate) fn for_test() -> Self {
         Self {
             main_dir: std::env::temp_dir(),

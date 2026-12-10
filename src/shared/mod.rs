@@ -12,6 +12,7 @@ pub mod redis_store;
 pub mod runtime;
 pub mod state;
 pub mod telemetry;
+#[cfg(feature = "dedup-storage")]
 pub mod web;
 
 #[cfg(feature = "dedup-experimental")]
