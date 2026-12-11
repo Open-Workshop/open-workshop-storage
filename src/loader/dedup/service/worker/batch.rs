@@ -1,4 +1,5 @@
 use super::*;
+use opentelemetry::trace::FutureExt as OtelFutureExt;
 
 pub(super) fn manifest_memory_estimate(manifest: &ArchiveManifest) -> usize {
     let mut bytes = 0usize;
@@ -38,9 +39,8 @@ pub(super) async fn flush_staged(
             )),
         ),
     ];
-    let result =
-        crate::shared::telemetry::operation("Storage: commit archive batch", attributes, async {
-            if pending.len() == 1 {
+    crate::shared::telemetry::operation("Storage: commit archive batch", attributes, async {
+        let result = if pending.len() == 1 {
                 let item = &mut pending[0];
                 commit_archive(
                     worker,
@@ -67,10 +67,11 @@ pub(super) async fn flush_staged(
                     })
                     .collect();
                 commit_batch(worker, store, &mut items, pack_limit).await
-            }
-        })
-        .await;
-    match result {
+            };
+        if result.is_err() {
+            Context::current().span().set_status(opentelemetry::trace::Status::error("batch commit failed"));
+        }
+        match result {
         Ok(()) => {
             tracing::info!(jobs = pending.len(), "dedup batch complete");
             pending.clear();
@@ -98,7 +99,8 @@ pub(super) async fn flush_staged(
                         .await?;
                     continue;
                 }
-                let result = commit_archive(
+                let result = crate::shared::telemetry::operation("Storage: retry archive commit", job_attributes(&item.job), async {
+                    let result = commit_archive(
                     worker,
                     store,
                     &item.job,
@@ -109,7 +111,12 @@ pub(super) async fn flush_staged(
                     pack_limit,
                     &item.prepared.metrics,
                 )
-                .await;
+                    .await;
+                    if let Err(error) = &result {
+                        tracing::warn!(job_id=%item.job.id, %error, "individual archive commit failed");
+                    }
+                    result
+                }).with_context(Context::new()).await;
                 if let Err(error) = result {
                     let detail = format!("{error:#}");
                     if is_backend_failure(&error) || detail.contains("disk reserve reached") {
@@ -128,5 +135,6 @@ pub(super) async fn flush_staged(
             pending.clear();
             Ok(false)
         }
-    }
+        }
+    }).with_context(Context::new()).await
 }

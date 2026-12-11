@@ -166,6 +166,16 @@ the distinct internal queue UUID in `ow.storage.queue_job.id`. For non-promotion
 worker operations the two IDs are identical. These IDs are span attributes,
 not metric labels.
 
+Each claimed Loader job has a `Storage: process job attempt` trace. Restoring
+a queued upload, preparation and publication appear inside it, and job start,
+failure and completion logs carry the same trace context. An archive attempt
+can finish after preparation while its durable commit happens later in a
+separate `Storage: commit archive batch` trace. The batch has
+`ow.storage.job.ids`; neither it nor its individual fallback retries are made
+children of an unrelated job. An attempt can include time spent waiting for a
+batch or a retry delay, so its duration is not CPU time. A retry creates a new
+attempt trace with the same job ID.
+
 Download server spans include `ow.storage.type`, `ow.owner.type`, `ow.owner.id`
 and `ow.resource.id` when a documented logical path identifies them, including
 HEAD, redirects and errors. They identify the requested target and do not by

@@ -242,6 +242,7 @@ pub(super) async fn worker_loop(
             continue;
         }
         super::observability::claimed(&job.operation);
+        crate::shared::telemetry::operation("Storage: process job attempt", job_attributes(&job), async {
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
         let local_hot = if matches!(
             job.operation.as_str(),
@@ -253,7 +254,11 @@ pub(super) async fn worker_loop(
                 crate::loader::dedup::queue::incoming_id(&job.source)?,
             ) {
                 (Some(incoming), Some(hot), Some(id)) => {
-                    if let Err(error) = incoming.materialize_hot(hot, id).await {
+                    if let Err(error) = crate::shared::telemetry::operation(
+                        "Storage: restore queued upload",
+                        job_attributes(&job),
+                        incoming.materialize_hot(hot, id),
+                    ).await {
                         worker
                             .defer(&job.id, &format!("hot source unavailable: {error:#}"))
                             .await?;
@@ -262,7 +267,9 @@ pub(super) async fn worker_loop(
                             &shutdown,
                         )
                         .await;
-                        continue;
+                        tracing::warn!(job_id=%job.id, %error, "hot source unavailable; job deferred");
+                        Context::current().span().set_status(opentelemetry::trace::Status::error("hot source unavailable"));
+                        return Ok(());
                     }
                     Some(id)
                 }
@@ -299,7 +306,7 @@ pub(super) async fn worker_loop(
                     &shutdown,
                 )
                 .await;
-                continue;
+                return Ok(());
             }
             let result = if job.operation == "delete_file" {
                 crate::shared::telemetry::operation(
@@ -395,6 +402,10 @@ pub(super) async fn worker_loop(
                     }
                 }
             };
+            if let Err(error) = &result {
+                tracing::warn!(job_id=%job.id, %error, "whole-file operation failed");
+                Context::current().span().set_status(opentelemetry::trace::Status::error("whole-file operation failed"));
+            }
             if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
                 if let Err(error) = incoming.discard_hot_local(id).await {
                     tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
@@ -412,7 +423,7 @@ pub(super) async fn worker_loop(
                 }
                 Err(error) => worker.finish(&job.id, Some(&format!("{error:#}"))).await?,
             }
-            continue;
+            return Ok(());
         }
         if matches!(
             job.operation.as_str(),
@@ -438,7 +449,7 @@ pub(super) async fn worker_loop(
                     &shutdown,
                 )
                 .await;
-                continue;
+                return Ok(());
             }
             let result = if job.operation == "delete" {
                 crate::shared::telemetry::operation(
@@ -463,6 +474,10 @@ pub(super) async fn worker_loop(
                 )
                 .await
             };
+            if let Err(error) = &result {
+                tracing::warn!(job_id=%job.id, %error, "dedup metadata operation failed");
+                Context::current().span().set_status(opentelemetry::trace::Status::error("dedup metadata operation failed"));
+            }
             match result {
                 Ok(()) => {
                     tracing::info!(job_id=%job.id, operation=%job.operation, "dedup metadata operation complete")
@@ -477,7 +492,7 @@ pub(super) async fn worker_loop(
                 }
                 Err(err) => worker.finish(&job.id, Some(&format!("{err:#}"))).await?,
             }
-            continue;
+            return Ok(());
         }
         let is_replace = job.operation == "replace";
         if is_replace {
@@ -504,7 +519,7 @@ pub(super) async fn worker_loop(
                     &shutdown,
                 )
                 .await;
-                continue;
+                return Ok(());
             }
         }
         if job.operation != "ingest" && !is_replace {
@@ -575,11 +590,12 @@ pub(super) async fn worker_loop(
                             &shutdown,
                         )
                         .await;
-                        continue;
+                        return Ok(());
                     }
                 }
                 pending_bytes = pending_bytes.saturating_add(staged_bytes);
                 pending_manifest_memory = pending_manifest_memory.saturating_add(manifest_memory);
+                Context::current().span().set_attribute(KeyValue::new("ow.storage.job.result", "prepared_for_batch"));
                 pending.push(StagedJob { job, prepared });
                 if is_replace
                     || pending.len() >= 64
@@ -606,6 +622,7 @@ pub(super) async fn worker_loop(
             }
             Err(err) => {
                 tracing::warn!(job_id=%job.id, error=%err, "dedup job failed");
+                Context::current().span().set_status(opentelemetry::trace::Status::error("archive preparation failed"));
                 let detail = format!("{err:#}");
                 let backend_failure = is_backend_failure(&err);
                 if detail.contains("disk reserve reached") || backend_failure {
@@ -627,6 +644,8 @@ pub(super) async fn worker_loop(
                 }
             }
         }
+        Ok::<(), anyhow::Error>(())
+        }).await?;
     }
 }
 

@@ -6,6 +6,43 @@ use object_store::aws::AmazonS3Builder;
 #[tokio::test]
 #[ignore = "requires isolated local MySQL and Garage test bucket"]
 async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::Result<()> {
+    use opentelemetry::{global, trace::SpanId};
+    use opentelemetry_sdk::{
+        error::OTelSdkResult,
+        logs::{LogBatch, LogExporter, SdkLogRecord, SdkLoggerProvider},
+        trace::{SdkTracerProvider, SpanData, SpanExporter},
+    };
+    use std::sync::Mutex as StdMutex;
+    #[derive(Debug, Clone)]
+    struct CaptureSpans(Arc<StdMutex<Vec<SpanData>>>);
+    impl SpanExporter for CaptureSpans {
+        async fn export(&self, spans: Vec<SpanData>) -> OTelSdkResult {
+            self.0.lock().unwrap().extend(spans);
+            Ok(())
+        }
+    }
+    #[derive(Debug, Clone)]
+    struct CaptureLogs(Arc<StdMutex<Vec<SdkLogRecord>>>);
+    impl LogExporter for CaptureLogs {
+        async fn export(&self, logs: LogBatch<'_>) -> OTelSdkResult {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(logs.iter().map(|(record, _)| record.clone()));
+            Ok(())
+        }
+    }
+    let captured_spans = Arc::new(StdMutex::new(Vec::new()));
+    let captured_logs = Arc::new(StdMutex::new(Vec::new()));
+    let trace_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(CaptureSpans(captured_spans.clone()))
+        .build();
+    let log_provider = SdkLoggerProvider::builder()
+        .with_simple_exporter(CaptureLogs(captured_logs.clone()))
+        .build();
+    global::set_tracer_provider(trace_provider.clone());
+    std::env::set_var("RUST_LOG", "info");
+    crate::shared::telemetry::init_logging(Some(&log_provider))?;
     let url = std::env::var("OW_DEDUP_TEST_DATABASE_URL")?;
     let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
     anyhow::ensure!(db.ends_with("_test"), "isolated test database required");
@@ -299,6 +336,12 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
             .build()?,
         prefix.as_str(),
     ));
+    let main_store = crate::shared::s3_telemetry::instrument(
+        main_store,
+        &config.endpoint,
+        &main_bucket,
+        "primary",
+    )?;
     let main_s3 = s3::Bucket::new(
         &main_bucket,
         s3::Region::Custom {
@@ -433,10 +476,166 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         }
     })
     .await??;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let complete = {
+                let spans = captured_spans.lock().unwrap();
+                spans.iter().any(|span| {
+                    span.name == "Storage: process job attempt"
+                        && span.attributes.iter().any(|a| {
+                            a.key.as_str() == "ow.storage.job.id"
+                                && a.value.to_string() == upload.to_string()
+                        })
+                }) && spans
+                    .iter()
+                    .any(|span| span.name == "Storage: commit archive batch")
+            };
+            if complete {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    log_provider.force_flush()?;
+    {
+        let spans = captured_spans.lock().unwrap();
+        let job = spans
+            .iter()
+            .find(|span| {
+                span.name == "Storage: process job attempt"
+                    && span.attributes.iter().any(|a| {
+                        a.key.as_str() == "ow.storage.job.id"
+                            && a.value.to_string() == upload.to_string()
+                    })
+            })
+            .unwrap();
+        let restore = spans
+            .iter()
+            .find(|span| {
+                span.name == "Storage: restore queued upload"
+                    && span.parent_span_id == job.span_context.span_id()
+            })
+            .unwrap();
+        let s3_read = spans
+            .iter()
+            .find(|span| {
+                span.name == "S3.GetObject" && span.parent_span_id == restore.span_context.span_id()
+            })
+            .unwrap();
+        assert_eq!(job.span_context.trace_id(), s3_read.span_context.trace_id());
+        let batch = spans
+            .iter()
+            .find(|span| {
+                span.name == "Storage: commit archive batch"
+                    && span.attributes.iter().any(|a| {
+                        a.key.as_str() == "ow.storage.job.ids"
+                            && a.value.to_string().contains(&upload.to_string())
+                    })
+            })
+            .unwrap();
+        assert_eq!(batch.parent_span_id, SpanId::INVALID);
+        assert_ne!(batch.span_context.trace_id(), job.span_context.trace_id());
+        assert!(spans.iter().any(|span| span.name == "S3.PutObject"
+            && span.span_context.trace_id() == batch.span_context.trace_id()));
+        let logs = captured_logs.lock().unwrap();
+        let started = logs
+            .iter()
+            .find(|record| {
+                record
+                    .body()
+                    .is_some_and(|body| format!("{body:?}").contains("dedup job started"))
+            })
+            .unwrap();
+        assert_eq!(
+            started.trace_context().unwrap().trace_id,
+            job.span_context.trace_id()
+        );
+        let done = logs
+            .iter()
+            .find(|record| {
+                record
+                    .body()
+                    .is_some_and(|body| format!("{body:?}").contains("dedup batch complete"))
+            })
+            .unwrap();
+        assert_eq!(
+            done.trace_context().unwrap().trace_id,
+            batch.span_context.trace_id()
+        );
+    }
     assert!(!source
         .join(".ow-incoming")
         .join(upload.to_string())
         .exists());
+    // A bad archive must keep the failure log in the same attempt trace.
+    let bad_upload = uuid::Uuid::new_v4();
+    admission
+        .register(bad_upload, 4, [6; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    receiver
+        .receive(bad_upload, [6; 32], 4, Body::from("nope"))
+        .await?;
+    queue
+        .enqueue_with_id(
+            &format!("prepared/archive/{bad_upload}"),
+            &format!(".ow-incoming/{bad_upload}"),
+            &serde_json::json!({}),
+            bad_upload,
+        )
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let failed = queue
+                .get(&bad_upload.to_string())
+                .await?
+                .is_some_and(|job| job.status == "failed");
+            let traced = captured_spans.lock().unwrap().iter().any(|span| {
+                span.name == "Storage: process job attempt"
+                    && span.attributes.iter().any(|a| {
+                        a.key.as_str() == "ow.storage.job.id"
+                            && a.value.to_string() == bad_upload.to_string()
+                    })
+            });
+            if failed && traced {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    log_provider.force_flush()?;
+    {
+        let spans = captured_spans.lock().unwrap();
+        let failed = spans
+            .iter()
+            .find(|span| {
+                span.name == "Storage: process job attempt"
+                    && span.attributes.iter().any(|a| {
+                        a.key.as_str() == "ow.storage.job.id"
+                            && a.value.to_string() == bad_upload.to_string()
+                    })
+            })
+            .unwrap();
+        assert!(matches!(
+            failed.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        let logs = captured_logs.lock().unwrap();
+        let failure = logs
+            .iter()
+            .find(|record| {
+                record
+                    .body()
+                    .is_some_and(|body| format!("{body:?}").contains("dedup job failed"))
+            })
+            .unwrap();
+        assert_eq!(
+            failure.trace_context().unwrap().trace_id,
+            failed.span_context.trace_id()
+        );
+    }
     let catalog = crate::distributor::dedup::catalog::Catalog::connect(
         &url,
         &db,
@@ -470,10 +669,17 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
     entry.read_to_string(&mut decoded)?;
     assert_eq!(decoded, content);
     receiver.release_stored(upload).await?;
+    assert_eq!(
+        queue.abandon_failed(&bad_upload.to_string()).await?,
+        Some(true)
+    );
+    receiver.release_stored(bad_upload).await?;
     background.abort();
     while let Some(item) = main_store.list(None).try_next().await? {
         main_store.delete(&item.location).await?;
     }
     std::fs::remove_dir_all(root)?;
+    log_provider.shutdown()?;
+    trace_provider.shutdown()?;
     Ok(())
 }
