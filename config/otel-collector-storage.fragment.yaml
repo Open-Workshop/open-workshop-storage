@@ -8,6 +8,13 @@ receivers:
         endpoint: ${env:OW_STORAGE_OTEL_LISTEN}
 
 processors:
+  # Older Elastic versions reject cumulative histograms. Preserve cumulative
+  # counters while converting only histograms; this processor is stateful.
+  cumulativetodelta/owstorage-histograms:
+    include:
+      metric_types: [histogram]
+    initial_value: auto
+    max_staleness: ${env:OW_STORAGE_OTEL_HISTOGRAM_STALENESS}
   resource/owstorage-metrics:
     attributes:
       - key: data_stream.dataset
@@ -34,7 +41,7 @@ service:
       exporters: [otlphttp/nginx]
     metrics/owstorage:
       receivers: [otlp/owstorage]
-      processors: [memory_limiter, resource/owstorage-metrics, batch]
+      processors: [memory_limiter, cumulativetodelta/owstorage-histograms, resource/owstorage-metrics, batch]
       exporters: [otlphttp/owstorage-metrics]
     logs/owstorage:
       receivers: [otlp/owstorage]

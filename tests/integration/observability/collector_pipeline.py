@@ -19,6 +19,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
+from opentelemetry.proto.metrics.v1.metrics_pb2 import AGGREGATION_TEMPORALITY_CUMULATIVE, AGGREGATION_TEMPORALITY_DELTA
 
 ROOT = Path(__file__).resolve().parents[3]
 TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -91,11 +93,17 @@ def send_logs(port):
     send_signal(port, "logs", payload)
 
 
-def send_metrics(port):
-    send_signal(port, "metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": [{
-        "name": "ow.test.counter", "unit": "1", "sum": {"isMonotonic": True,
-        "aggregationTemporality": 2, "dataPoints": [{"timeUnixNano": str(time.time_ns()), "asInt": "1"}]},
-    }]}]}]})
+def send_metrics(port, started, count):
+    timestamp = str(time.time_ns())
+    send_signal(port, "metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+        {"name": "ow.test.counter", "unit": "1", "sum": {"isMonotonic": True,
+         "aggregationTemporality": 2, "dataPoints": [{"startTimeUnixNano": str(started),
+         "timeUnixNano": timestamp, "asInt": str(count)}]}},
+        {"name": "ow.test.duration", "unit": "ms", "histogram": {"aggregationTemporality": 2,
+         "dataPoints": [{"startTimeUnixNano": str(started), "timeUnixNano": timestamp,
+         "count": str(count), "sum": 2 * count, "bucketCounts": [str(count), "0"],
+         "explicitBounds": [10]}]}},
+    ]}]}]})
 
 
 def send_traces(port):
@@ -119,6 +127,7 @@ class CollectorPipelineTest(unittest.TestCase):
         url = f"http://127.0.0.1:{backend.server_port}"
         env = os.environ | {
             "OW_STORAGE_OTEL_LISTEN": f"127.0.0.1:{port}",
+            "OW_STORAGE_OTEL_HISTOGRAM_STALENESS": "15m",
             "OW_ELASTIC_OTLP_BASE_URL": url + "/_otlp",
             "OW_ELASTIC_URL": url,
             "OW_ELASTIC_METRICS_API_KEY": "test-metrics",
@@ -149,7 +158,9 @@ class CollectorPipelineTest(unittest.TestCase):
                                 output.seek(0)
                                 self.fail("collector failed to start: " + output.read())
                             time.sleep(0.1)
-                    send_metrics(port)
+                    started = time.time_ns() - 2_000_000_000
+                    send_metrics(port, started, 1)
+                    send_metrics(port, started, 2)
                     send_traces(port)
                     while time.monotonic() < deadline:
                         paths = {urllib.parse.urlsplit(path).path for path, _, _ in backend.requests}
@@ -171,6 +182,15 @@ class CollectorPipelineTest(unittest.TestCase):
                     self.assertIn(b"ow.test.counter", metrics_body)
                     self.assertIn(b"ow_storage", metrics_body)
                     self.assertEqual(metrics_headers.get("Authorization"), "ApiKey test-metrics")
+                    metric_message = ExportMetricsServiceRequest.FromString(metrics_body)
+                    metrics = [metric for resource in metric_message.resource_metrics
+                               for scope in resource.scope_metrics for metric in scope.metrics]
+                    counter = next(metric for metric in metrics if metric.name == "ow.test.counter")
+                    histogram = next(metric for metric in metrics if metric.name == "ow.test.duration")
+                    self.assertEqual(counter.sum.aggregation_temporality, AGGREGATION_TEMPORALITY_CUMULATIVE)
+                    self.assertEqual(histogram.histogram.aggregation_temporality, AGGREGATION_TEMPORALITY_DELTA)
+                    self.assertEqual(histogram.histogram.data_points[0].count, 1)
+                    self.assertEqual(list(histogram.histogram.data_points[0].bucket_counts), [1, 0])
                     self.assertTrue(requests["/apm/v1/traces"][0])
                 finally:
                     process.terminate()

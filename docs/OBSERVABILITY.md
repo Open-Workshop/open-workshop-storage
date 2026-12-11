@@ -28,8 +28,18 @@ for nginx OTLP/gRPC on `127.0.0.1:14319`; port `14320` was free. Its existing
 existing Elastic API key was limited to the host-metrics data stream and could
 not write the new application data streams. The fragment therefore requires
 explicitly configured `OW_STORAGE_OTEL_LISTEN`, `OW_ELASTIC_OTLP_BASE_URL`,
-`OW_ELASTIC_URL`, `OW_ELASTIC_METRICS_API_KEY`, and `OW_ELASTIC_LOGS_API_KEY`.
+`OW_ELASTIC_URL`, `OW_ELASTIC_METRICS_API_KEY`, `OW_ELASTIC_LOGS_API_KEY`, and
+`OW_STORAGE_OTEL_HISTOGRAM_STALENESS` (for example `15m`, longer than the
+application metrics export interval).
 The host-specific base URLs must be confirmed again before installation.
+
+Some Elastic versions reject cumulative histograms. The fragment converts only
+histograms to delta temporality; monotonic counters remain cumulative. The
+conversion keeps per-series state, so each application instance must consistently
+send metrics to the same collector. On collector restart the first observed
+sample can be dropped, depending on the metric start time; do not treat a gap as
+zero activity. Set the staleness interval long enough to cover missed exports.
+For multiple collectors, use a stable instance-to-collector routing strategy.
 
 Use separate, narrowly scoped Elastic API keys. The metrics key needs
 `auto_configure` and `create_doc` for `metrics-ow_storage.otel-*`; the logs key
@@ -54,14 +64,16 @@ For an offline pipeline check, run the matching collector version against the
 local HTTP stub (no running Elasticsearch or credentials required):
 
 ```sh
+python3 -m pip install -r tests/integration/observability/requirements.txt
 OTELCOL_TEST_BINARY=/path/to/otelcol-contrib \
   python3 tests/integration/observability/collector_pipeline.py -v
 ```
 
 This verifies the actual collector routing for all three storage signals and
 the ECS `trace.id`, `span.id`, `service.name` and target index in exported logs
-for both configurations. It also checks the configured metrics dataset and API
-key header. The stub does not model Elasticsearch index templates, privileges,
+for both configurations. It also checks the configured metrics dataset, API
+key header, and the histogram and counter temporalities after conversion. The
+stub does not model Elasticsearch index templates, privileges,
 retention or Kibana's log-source settings; those still need a real deployment
 check.
 
