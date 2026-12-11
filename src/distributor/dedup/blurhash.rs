@@ -127,7 +127,7 @@ pub async fn blurhashes(
     }
     let root = Context::current();
     let tracer = global::tracer("open-workshop-storage.blurhash");
-    let span = tracer.start_with_context("Blurhash: S3 cache and generate", &root);
+    let span = tracer.start_with_context("Blurhash: cache and generate", &root);
     let context = root.with_span(span);
     let requested = payload.paths.len();
     let prepare_started = Instant::now();

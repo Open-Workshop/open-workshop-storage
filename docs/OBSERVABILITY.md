@@ -138,9 +138,10 @@ buckets retain useful resolution for sub-second requests.
 | `ow.storage.loader.prepared`, `ow.storage.loader.source.bytes`, `ow.storage.loader.staged.bytes`, `ow.storage.loader.prepare.duration` | Completed archive preparation attempts. Staged bytes are not committed physical S3 bytes and retries can be counted again. |
 | `ow.storage.loader.callbacks` | Attempts to notify Manager and acknowledge delivery, by outcome. |
 
-The legacy BlurHash dashboard uses trace attributes. Its span name and
-unique-image semantics changed with the new implementation; check saved
-filters and use the new counters for unsampled interval statistics. Cache size
+The existing BlurHash dashboard uses trace attributes. The cache-and-generate
+span retains its name, but unique-image semantics changed: the new implementation
+deduplicates by content digest rather than by file path. Check saved filters
+and use the new counters for unsampled interval statistics. Cache size
 and capacity are per process; do not treat the sum of per-process limits as a
 single shared Redis cache limit. Moka reports entry count and weight as estimates
 and may update them asynchronously. The
