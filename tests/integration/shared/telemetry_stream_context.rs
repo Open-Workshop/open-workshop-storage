@@ -42,14 +42,17 @@ async fn operations_polled_after_headers_remain_children_of_server_span() {
         .route(
             "/prepare",
             get(|| async {
-                open_workshop_storage::shared::telemetry::spawn_with_context(async {
-                    open_workshop_storage::shared::telemetry::operation(
-                        "Storage: resolve archive catalog",
-                        vec![],
-                        async { Ok::<_, std::io::Error>("prepared") },
-                    )
-                    .await
-                })
+                open_workshop_storage::shared::telemetry::spawn_with_context(
+                    &tokio_util::task::TaskTracker::new(),
+                    async {
+                        open_workshop_storage::shared::telemetry::operation(
+                            "Storage: resolve archive catalog",
+                            vec![],
+                            async { Ok::<_, std::io::Error>("prepared") },
+                        )
+                        .await
+                    },
+                )
                 .await
                 .unwrap()
                 .unwrap()

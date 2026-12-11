@@ -233,18 +233,19 @@ pub async fn download(
         .await?;
         Ok(Some((result?, permit)))
     };
-    let (plan, permit) = match crate::shared::telemetry::spawn_with_context(prepare).await {
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "File not found"),
-        Ok(Err(err)) => {
-            tracing::error!(error = %err, "archive preparation failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "archive preparation task failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
-        }
-    };
+    let (plan, permit) =
+        match crate::shared::telemetry::spawn_with_context(&state.archive_tasks, prepare).await {
+            Ok(Ok(Some(value))) => value,
+            Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "File not found"),
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "archive preparation failed");
+                return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "archive preparation task failed");
+                return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            }
+        };
     let tag = etag(&plan);
     let total = plan.compressed_bytes;
     let mut selected = None;

@@ -260,12 +260,15 @@ pub async fn operation<T, E>(
 }
 
 /// Preserve both OpenTelemetry context and the logging scope across a spawned task.
-pub fn spawn_with_context<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+pub fn spawn_with_context<F>(
+    tracker: &tokio_util::task::TaskTracker,
+    future: F,
+) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(
+    tracker.spawn(
         future
             .with_context(Context::current())
             .instrument(tracing::Span::current()),

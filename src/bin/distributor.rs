@@ -51,16 +51,20 @@ async fn run() -> anyhow::Result<()> {
                 &state, interval,
             )
         });
+        let archive_tasks = state.archive_tasks.clone();
         let app = build_dedup_distributor_router(state, reader);
         let token = CancellationToken::new();
         let server_token = token.clone();
         let result = shutdown::drive(
-            async move {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(server_token.cancelled_owned())
-                    .await?;
-                Ok(())
-            },
+            shutdown::drain_tracked(
+                async move {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(server_token.cancelled_owned())
+                        .await?;
+                    Ok(())
+                },
+                archive_tasks,
+            ),
             shutdown::termination_signal(),
             token,
             grace,

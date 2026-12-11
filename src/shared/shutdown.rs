@@ -2,6 +2,18 @@
 use std::{future::Future, time::Duration};
 
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+/// Stop the listener first, then wait for work detached from HTTP clients.
+pub async fn drain_tracked<F>(service: F, tracker: TaskTracker) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let result = service.await;
+    tracker.close();
+    tracker.wait().await;
+    result
+}
 
 pub fn grace_period(value: Option<&str>) -> anyhow::Result<Duration> {
     let seconds: u64 = value

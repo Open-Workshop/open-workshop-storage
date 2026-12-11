@@ -33,6 +33,8 @@ struct ListenerState {
 }
 
 pub struct AppState {
+    /// Archive preparation may outlive the requesting HTTP connection.
+    pub archive_tasks: tokio_util::task::TaskTracker,
     pub config: Arc<AppConfig>,
     pub main_dir: PathBuf,
     pub manager_url: String,
@@ -117,6 +119,7 @@ impl AppState {
         };
 
         Ok(Arc::new(Self {
+            archive_tasks: tokio_util::task::TaskTracker::new(),
             main_dir,
             manager_url: config.manager_url.clone(),
             temp_dir,

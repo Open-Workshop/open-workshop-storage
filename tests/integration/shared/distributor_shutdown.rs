@@ -8,7 +8,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[test]
 fn grace_period_must_be_explicit_and_positive() {
@@ -100,4 +100,52 @@ async fn bounded_shutdown_reports_a_timeout() {
     .await;
     assert!(token.is_cancelled());
     assert!(result.unwrap_err().to_string().contains("grace period"));
+}
+
+#[tokio::test]
+async fn detached_archive_preparation_finishes_before_service_shutdown() {
+    let tracker = TaskTracker::new();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (finished_tx, finished_rx) = oneshot::channel();
+    let service_tracker = tracker.clone();
+    let (signal_tx, signal_rx) = oneshot::channel();
+    let token = CancellationToken::new();
+    let service_token = token.clone();
+    let driver = tokio::spawn(shutdown::drive(
+        shutdown::drain_tracked(
+            async move {
+                let task = open_workshop_storage::shared::telemetry::spawn_with_context(
+                    &service_tracker,
+                    async move {
+                        started_tx.send(()).unwrap();
+                        release_rx.await.unwrap();
+                        finished_tx.send(()).unwrap();
+                    },
+                );
+                // A disconnected client drops its JoinHandle, not the work.
+                drop(task);
+                service_token.cancelled().await;
+                Ok(())
+            },
+            tracker,
+        ),
+        async move {
+            signal_rx.await?;
+            Ok(())
+        },
+        token.clone(),
+        Duration::from_secs(5),
+    ));
+    started_rx.await.unwrap();
+    signal_tx.send(()).unwrap();
+    token.cancelled().await;
+    assert!(!driver.is_finished(), "shutdown must await detached work");
+    release_tx.send(()).unwrap();
+    finished_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

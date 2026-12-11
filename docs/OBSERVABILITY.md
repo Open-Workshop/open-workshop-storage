@@ -20,7 +20,8 @@ Also configure `OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS` as a positive integer; it
 sets the timeout for each enabled OTLP exporter in milliseconds.
 
 Both services require `OW_STORAGE_SHUTDOWN_GRACE_SECONDS`. On SIGTERM or
-Ctrl-C Distributor stops accepting connections and drains active HTTP responses.
+Ctrl-C Distributor stops accepting connections, drains active HTTP responses,
+and waits for tracked archive preparation even if its client disconnected.
 Loader stops accepting connections and claiming jobs, lets current work finish,
 flushes prepared archive batches, closes progress WebSockets, and waits for
 tracked receive and release operations even if their clients disconnected.
