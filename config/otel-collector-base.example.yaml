@@ -1,4 +1,4 @@
-# Standalone example for Manager and Website logs on base.
+# Standalone example for Manager, Access and Website logs on base.
 # Inspect existing collectors, ports and credentials before choosing whether to
 # run this separately or merge its pipeline. All values below are explicit.
 receivers:

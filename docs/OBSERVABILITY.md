@@ -51,8 +51,8 @@ Kibana's APM log tab can find the events. ECS exporter mapping is used here for
 the top-level `trace.id`, `span.id` and `service.name` fields expected by the
 existing APM views.
 
-`config/otel-collector-base.example.yaml` is a standalone candidate for Website
-and Manager logs on base, with its own explicitly configured receiver, memory
+`config/otel-collector-base.example.yaml` is a standalone candidate for Website,
+Access and Manager logs on base, with its own explicitly configured receiver, memory
 limit and batch settings. The base host's current collector setup and free port
 were not available for inspection; check those before deciding whether to merge
 the pipeline into an existing collector. Its logs key needs the same index
@@ -85,7 +85,7 @@ not in committed configuration. OTel logs support depends on the deployed
 Elastic intake and version. If journal logs already reach Elastic, avoid
 ingesting the same application logs twice. Console logging remains enabled.
 
-Website and Manager use the same `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` for
+Website, Access and Manager use the same `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` for
 application log export. Their existing trace endpoint configuration remains
 separate. Their logging bridge excludes exporter/HTTP-library diagnostics to
 prevent recursive logging; those diagnostics remain in ordinary process logs.
