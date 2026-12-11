@@ -11,6 +11,10 @@ corresponding endpoint is explicitly configured:
 When metrics are enabled on Loader, `OW_DEDUP_METRICS_SNAPSHOT_SECONDS` must
 also be configured: it controls how often the separate background task reads
 queue gauges from MySQL. It does not change processing or queue priorities.
+Distributor requires `OW_DISTRIBUTOR_METRICS_SNAPSHOT_SECONDS` when metrics are
+enabled: it controls background Moka maintenance so cache estimates remain
+current during idle periods without delaying a user request. Both values are
+explicitly configured in seconds and must be between 1 and 86400.
 
 ## Collector configurations for review
 
@@ -125,6 +129,8 @@ buckets retain useful resolution for sub-second requests.
 | `ow.storage.resource.deliveries` | Responses served from hot storage or redirected to S3. A redirect is not proof of a completed client download. |
 | `ow.blurhash.images` | Unique content outcomes per completed batch: local, Redis, computed or failed. Repeated content in a batch is counted once. |
 | `ow.blurhash.requests`, `ow.blurhash.request.duration` | Completed batches, split into computed, failed without a successful computation, all cached, or empty. `computed` means at least one hash was computed and the response waited for the batch. |
+| `ow.blurhash.local_cache.entries`, `ow.blurhash.local_cache.capacity` | Estimated per-process Moka entry count and configured entry limit. Collected independently of requests and trace sampling. |
+| `ow.blurhash.local_cache.bytes`, `ow.blurhash.local_cache.max_bytes` | Estimated per-process Moka weight and configured byte budget, not the process's actual RSS. Collected even while idle. |
 | `ow.storage.loader.claims` | Claimed job attempts by operation, including retries. |
 | `ow.storage.loader.queue.jobs` | Current durable worker queue depth by `queued` or `running` state. |
 | `ow.storage.loader.hot_queue.files`, `ow.storage.loader.hot_queue.bytes` | Incoming upload tickets and their requested sizes, by `waiting`, `reserved` or `stored` state. Waiting bytes are not reserved in S3. |
@@ -134,7 +140,10 @@ buckets retain useful resolution for sub-second requests.
 
 The legacy BlurHash dashboard uses trace attributes. Its span name and
 unique-image semantics changed with the new implementation; check saved
-filters and use the new counters for unsampled interval statistics. The
+filters and use the new counters for unsampled interval statistics. Cache size
+and capacity are per process; do not treat the sum of per-process limits as a
+single shared Redis cache limit. Moka reports entry count and weight as estimates
+and may update them asynchronously. The
 per-archive S3 timing columns in `ow_dedup_ingest_metrics` are zero for batch
 commits; shared timings are recorded in `ow_dedup_batches`.
 

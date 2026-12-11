@@ -77,6 +77,11 @@ path = "tests/integration/distributor/telemetry_metrics.rs"
 required-features = ["dedup-storage"]
 
 [[test]]
+name = "telemetry_blurhash_cache"
+path = "tests/integration/distributor/telemetry_blurhash_cache.rs"
+required-features = ["dedup-storage"]
+
+[[test]]
 name = "telemetry_otlp"
 path = "tests/integration/shared/telemetry_otlp.rs"
 

@@ -9,6 +9,7 @@ pub mod hot_popularity;
 pub mod hot_settings;
 pub mod http;
 mod observability;
+pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_cache_metrics};
 pub mod plan;
 pub mod reader;
 pub mod signed;

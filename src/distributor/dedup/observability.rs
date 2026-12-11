@@ -7,6 +7,92 @@ use opentelemetry::{
     KeyValue,
 };
 
+pub fn blurhash_metrics_snapshot_interval(
+    endpoint: Option<&str>,
+    configured: Option<&str>,
+) -> anyhow::Result<Option<Duration>> {
+    if endpoint.is_none_or(str::is_empty) {
+        return Ok(None);
+    }
+    let seconds: u64 = configured
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "OW_DISTRIBUTOR_METRICS_SNAPSHOT_SECONDS is required when exporting metrics"
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            anyhow::anyhow!("OW_DISTRIBUTOR_METRICS_SNAPSHOT_SECONDS must be an integer")
+        })?;
+    if !(1..=86_400).contains(&seconds) {
+        anyhow::bail!("OW_DISTRIBUTOR_METRICS_SNAPSHOT_SECONDS must be between 1 and 86400");
+    }
+    Ok(Some(Duration::from_secs(seconds)))
+}
+
+/// Observe the per-process cache even when no requests arrive. Weak references
+/// prevent the SDK's callbacks and maintenance task from retaining application state.
+pub fn register_blurhash_cache_metrics(
+    state: &std::sync::Arc<crate::shared::runtime::AppState>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let meter = global::meter("open-workshop-storage.distributor");
+    let state_ref = std::sync::Arc::downgrade(state);
+    meter
+        .u64_observable_gauge("ow.blurhash.local_cache.entries")
+        .with_description("Estimated local BlurHash cache entries")
+        .with_callback(move |observer| {
+            if let Some(state) = state_ref.upgrade() {
+                observer.observe(state.local_blurhash_cache_entries(), &[]);
+            }
+        })
+        .build();
+    let state_ref = std::sync::Arc::downgrade(state);
+    meter
+        .u64_observable_gauge("ow.blurhash.local_cache.capacity")
+        .with_description("Configured local BlurHash cache entry limit")
+        .with_callback(move |observer| {
+            if let Some(state) = state_ref.upgrade() {
+                observer.observe(state.config.blurhash_cache_size as u64, &[]);
+            }
+        })
+        .build();
+    let state_ref = std::sync::Arc::downgrade(state);
+    meter
+        .u64_observable_gauge("ow.blurhash.local_cache.bytes")
+        .with_description("Estimated local BlurHash cache weight, not process RSS")
+        .with_unit("By")
+        .with_callback(move |observer| {
+            if let Some(state) = state_ref.upgrade() {
+                observer.observe(state.local_blurhash_cache_weight_bytes(), &[]);
+            }
+        })
+        .build();
+    let state_ref = std::sync::Arc::downgrade(state);
+    meter
+        .u64_observable_gauge("ow.blurhash.local_cache.max_bytes")
+        .with_description("Configured local BlurHash cache byte budget")
+        .with_unit("By")
+        .with_callback(move |observer| {
+            if let Some(state) = state_ref.upgrade() {
+                observer.observe(state.config.blurhash_cache_max_bytes as u64, &[]);
+            }
+        })
+        .build();
+    let state_ref = std::sync::Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            let Some(state) = state_ref.upgrade() else {
+                break;
+            };
+            state.maintain_local_blurhash_cache().await;
+        }
+    })
+}
+
 struct Instruments {
     reads: Counter<u64>,
     bytes: Counter<u64>,

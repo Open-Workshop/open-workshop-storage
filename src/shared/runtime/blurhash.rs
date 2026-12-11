@@ -35,6 +35,13 @@ impl AppState {
         cache.insert(cache_key.to_string(), data).await;
     }
 
+    /// Flush Moka's deferred accounting without delaying a user request.
+    pub async fn maintain_local_blurhash_cache(&self) {
+        if let Some(cache) = &self.blurhash_cache {
+            cache.run_pending_tasks().await;
+        }
+    }
+
     /// Moka maintains its entry count asynchronously, so this is an estimate.
     pub fn local_blurhash_cache_entries(&self) -> u64 {
         self.blurhash_cache.as_ref().map_or(0, Cache::entry_count)

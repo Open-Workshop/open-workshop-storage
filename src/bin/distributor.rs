@@ -17,6 +17,20 @@ async fn main() -> anyhow::Result<()> {
         config.blurhash_components()?;
         config.blurhash_image_dimension()?;
         let state = AppState::new(config)?;
+        let metrics_interval =
+            open_workshop_storage::distributor::dedup::blurhash_metrics_snapshot_interval(
+                std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+                    .ok()
+                    .as_deref(),
+                std::env::var("OW_DISTRIBUTOR_METRICS_SNAPSHOT_SECONDS")
+                    .ok()
+                    .as_deref(),
+            )?;
+        let _metrics_task = metrics_interval.map(|interval| {
+            open_workshop_storage::distributor::dedup::register_blurhash_cache_metrics(
+                &state, interval,
+            )
+        });
         let reader = Reader::from_env().await?.ok_or_else(|| {
             anyhow::anyhow!(
                 "new storage configuration must be enabled; legacy storage is not supported"
