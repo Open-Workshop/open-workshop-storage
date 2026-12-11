@@ -39,10 +39,27 @@ async fn operations_polled_after_headers_remain_children_of_server_span() {
                 Body::from_stream(body)
             }),
         )
+        .route(
+            "/prepare",
+            get(|| async {
+                open_workshop_storage::shared::telemetry::spawn_with_context(async {
+                    open_workshop_storage::shared::telemetry::operation(
+                        "Storage: resolve archive catalog",
+                        vec![],
+                        async { Ok::<_, std::io::Error>("prepared") },
+                    )
+                    .await
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            }),
+        )
         .layer(middleware::from_fn(
             open_workshop_storage::shared::telemetry::trace_request,
         ));
     let response = app
+        .clone()
         .oneshot(
             axum::http::Request::builder()
                 .uri("/file")
@@ -55,9 +72,35 @@ async fn operations_polled_after_headers_remain_children_of_server_span() {
         response.into_body().collect().await.unwrap().to_bytes(),
         "data"
     );
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/prepare")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "prepared"
+    );
     let spans = spans.lock().unwrap();
     let server = spans.iter().find(|span| span.name == "GET /file").unwrap();
     let child = spans.iter().find(|span| span.name == "S3 read").unwrap();
+    assert_eq!(child.parent_span_id, server.span_context.span_id());
+    assert_eq!(
+        child.span_context.trace_id(),
+        server.span_context.trace_id()
+    );
+    let server = spans
+        .iter()
+        .find(|span| span.name == "GET /prepare")
+        .unwrap();
+    let child = spans
+        .iter()
+        .find(|span| span.name == "Storage: resolve archive catalog")
+        .unwrap();
     assert_eq!(child.parent_span_id, server.span_context.span_id());
     assert_eq!(
         child.span_context.trace_id(),

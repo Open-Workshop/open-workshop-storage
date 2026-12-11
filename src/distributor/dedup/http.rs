@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
-use tracing::Instrument;
 
 use crate::distributor::{
     dedup::{
@@ -234,7 +233,7 @@ pub async fn download(
         .await?;
         Ok(Some((result?, permit)))
     };
-    let (plan, permit) = match tokio::spawn(prepare.instrument(tracing::Span::current())).await {
+    let (plan, permit) = match crate::shared::telemetry::spawn_with_context(prepare).await {
         Ok(Ok(Some(value))) => value,
         Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "File not found"),
         Ok(Err(err)) => {

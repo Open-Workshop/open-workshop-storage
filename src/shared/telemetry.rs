@@ -259,6 +259,19 @@ pub async fn operation<T, E>(
     result
 }
 
+/// Preserve both OpenTelemetry context and the logging scope across a spawned task.
+pub fn spawn_with_context<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(
+        future
+            .with_context(Context::current())
+            .instrument(tracing::Span::current()),
+    )
+}
+
 /// Call only after authenticating the operation and validating the ID.
 pub fn record_job_id(id: String) {
     Context::current()
