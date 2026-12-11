@@ -112,8 +112,8 @@ impl Reader {
         .with_path_style();
         let signed = SignedUrls::new(signer_bucket, prefix.clone(), signed_url_seconds)?;
         let store = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_bucket_name(bucket)
+            .with_endpoint(&endpoint)
+            .with_bucket_name(&bucket)
             .with_region(region)
             .with_access_key_id(access)
             .with_secret_access_key(secret)
@@ -128,6 +128,7 @@ impl Reader {
         } else {
             Arc::new(PrefixStore::new(store, prefix))
         };
+        let store = crate::shared::s3_telemetry::instrument(store, &endpoint, &bucket, "primary")?;
         let hot = hot_settings.map(|settings| HotHandle::start(settings, store.clone()));
         Ok(Some(Arc::new(Self {
             catalog,

@@ -90,7 +90,13 @@ impl HotHandle {
             .with_allow_http(settings.endpoint.starts_with("http://"))
             .with_virtual_hosted_style_request(false)
             .build()?;
-        HotCache::start(settings.clone(), pool, cold, Arc::new(store)).await
+        let store = crate::shared::s3_telemetry::instrument(
+            Arc::new(store),
+            &settings.endpoint,
+            &settings.bucket,
+            "hot",
+        )?;
+        HotCache::start(settings.clone(), pool, cold, store).await
     }
 
     pub async fn current(&self) -> Option<Arc<HotCache>> {

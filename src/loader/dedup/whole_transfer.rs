@@ -19,6 +19,7 @@ use crate::loader::dedup::whole::{
     clear_multipart, ensure_pending_version, interrupted_multiparts, mark_verified_with_metrics,
     record_multipart, FileVersionMetrics,
 };
+use crate::shared::s3_telemetry;
 
 const MIN_PART: u64 = 8 * 1024 * 1024;
 const MAX_PART: u64 = 64 * 1024 * 1024;
@@ -66,7 +67,14 @@ pub async fn recover_multiparts(
     for row in rows {
         worker.assert_lock().await?;
         let key = physical_key(prefix, &row.s3_key)?;
-        match bucket.abort_upload(&key, &row.upload_id).await {
+        match s3_telemetry::multipart(
+            bucket,
+            "primary",
+            s3_telemetry::MultipartOperation::Abort,
+            bucket.abort_upload(&key, &row.upload_id),
+        )
+        .await
+        {
             Ok(()) => {}
             Err(s3::error::S3Error::HttpFailWithBody(404, ref body))
                 if body.contains("NoSuchUpload") => {}
@@ -227,12 +235,22 @@ pub async fn upload_verified(
             (Ok(_), Err(error)) => return Err(error),
         }
     } else {
-        let initiated = bucket
-            .initiate_multipart_upload(&physical_key, content_type)
-            .await?;
+        let initiated = s3_telemetry::multipart(
+            bucket,
+            "primary",
+            s3_telemetry::MultipartOperation::Create,
+            bucket.initiate_multipart_upload(&physical_key, content_type),
+        )
+        .await?;
         let upload_id = initiated.upload_id;
         if let Err(error) = record_multipart(worker, job, id, &upload_id).await {
-            let _ = bucket.abort_upload(&physical_key, &upload_id).await;
+            let _ = s3_telemetry::multipart(
+                bucket,
+                "primary",
+                s3_telemetry::MultipartOperation::Abort,
+                bucket.abort_upload(&physical_key, &upload_id),
+            )
+            .await;
             return Err(error);
         }
         let mut remaining = expected_size;
@@ -243,36 +261,60 @@ pub async fn upload_verified(
             let len = remaining.min(part_size as u64) as usize;
             let mut chunk = vec![0u8; len];
             if let Err(error) = source.read_exact(&mut chunk).await {
-                if bucket.abort_upload(&physical_key, &upload_id).await.is_ok() {
+                if s3_telemetry::multipart(
+                    bucket,
+                    "primary",
+                    s3_telemetry::MultipartOperation::Abort,
+                    bucket.abort_upload(&physical_key, &upload_id),
+                )
+                .await
+                .is_ok()
+                {
                     clear_multipart(worker, id, &upload_id).await?;
                 }
                 return Err(error.into());
             }
             hash.update(&chunk);
-            let part = bucket
-                .put_multipart_chunk(
+            let part = s3_telemetry::multipart(
+                bucket,
+                "primary",
+                s3_telemetry::MultipartOperation::UploadPart,
+                bucket.put_multipart_chunk(
                     chunk,
                     &physical_key,
                     parts.len() as u32 + 1,
                     &upload_id,
                     content_type,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             parts.push(part);
             remaining -= len as u64;
         }
         let mut extra = [0u8; 1];
         if source.read(&mut extra).await? != 0 || hash.finalize().as_slice() != expected_hash {
-            if bucket.abort_upload(&physical_key, &upload_id).await.is_ok() {
+            if s3_telemetry::multipart(
+                bucket,
+                "primary",
+                s3_telemetry::MultipartOperation::Abort,
+                bucket.abort_upload(&physical_key, &upload_id),
+            )
+            .await
+            .is_ok()
+            {
                 clear_multipart(worker, id, &upload_id).await?;
             }
             anyhow::bail!("source changed during whole-file upload");
         }
         worker.assert_lock().await?;
         metrics.parts = parts.len() as u32;
-        let result = bucket
-            .complete_multipart_upload(&physical_key, &upload_id, parts)
-            .await;
+        let result = s3_telemetry::multipart(
+            bucket,
+            "primary",
+            s3_telemetry::MultipartOperation::Complete,
+            bucket.complete_multipart_upload(&physical_key, &upload_id, parts),
+        )
+        .await;
         metrics.upload_ms = elapsed_ms(start);
         let verification = Instant::now();
         let check = verify_object(store, &path, expected_size, &expected_hash).await;

@@ -195,6 +195,12 @@ pub async fn run(
     } else {
         Arc::new(PrefixStore::new(store, settings.s3_prefix.as_str()))
     };
+    let store = crate::shared::s3_telemetry::instrument(
+        store,
+        &settings.s3_endpoint,
+        &settings.s3_bucket,
+        "primary",
+    )?;
     let credentials = s3::creds::Credentials::new(
         Some(&settings.s3_access_key),
         Some(&settings.s3_secret_key),

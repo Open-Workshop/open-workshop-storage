@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::shared::s3_telemetry;
 use axum::body::Body;
 use bytes::{Buf, BytesMut};
 use futures_util::TryStreamExt;
@@ -101,6 +102,12 @@ impl HotReceiver {
                 .with_virtual_hosted_style_request(false)
                 .build()?,
         );
+        let store = crate::shared::s3_telemetry::instrument(
+            store,
+            &config.endpoint,
+            &config.bucket,
+            "staging",
+        )?;
         Ok(Self {
             uploads,
             bucket,
@@ -142,10 +149,14 @@ impl HotReceiver {
         let _guard = self.hold(upload)?;
         let _permit = self.active.acquire().await?;
         let attempt = self.uploads.begin(upload, binding, expected).await?;
-        let initiated = self
-            .bucket
-            .initiate_multipart_upload(&attempt.object_key, "application/octet-stream")
-            .await?;
+        let initiated = s3_telemetry::multipart(
+            &self.bucket,
+            "staging",
+            s3_telemetry::MultipartOperation::Create,
+            self.bucket
+                .initiate_multipart_upload(&attempt.object_key, "application/octet-stream"),
+        )
+        .await?;
         let multipart = initiated.upload_id;
         self.uploads.set_multipart(&attempt, &multipart).await?;
         let mut bytes = BytesMut::with_capacity(self.part_bytes);
@@ -171,16 +182,19 @@ impl HotReceiver {
                 let count = (self.part_bytes - bytes.len()).min(data.remaining());
                 bytes.extend_from_slice(&data.copy_to_bytes(count));
                 if bytes.len() == self.part_bytes {
-                    let part = self
-                        .bucket
-                        .put_multipart_chunk(
+                    let part = s3_telemetry::multipart(
+                        &self.bucket,
+                        "staging",
+                        s3_telemetry::MultipartOperation::UploadPart,
+                        self.bucket.put_multipart_chunk(
                             bytes.split().to_vec(),
                             &attempt.object_key,
                             u32::try_from(parts.len() + 1)?,
                             &multipart,
                             "application/octet-stream",
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     parts.push(part);
                 }
             }
@@ -189,23 +203,31 @@ impl HotReceiver {
             anyhow::bail!("upload length does not match declaration");
         }
         if !bytes.is_empty() {
-            let part = self
-                .bucket
-                .put_multipart_chunk(
+            let part = s3_telemetry::multipart(
+                &self.bucket,
+                "staging",
+                s3_telemetry::MultipartOperation::UploadPart,
+                self.bucket.put_multipart_chunk(
                     bytes.to_vec(),
                     &attempt.object_key,
                     u32::try_from(parts.len() + 1)?,
                     &multipart,
                     "application/octet-stream",
-                )
-                .await?;
+                ),
+            )
+            .await?;
             parts.push(part);
         }
         let digest: [u8; 32] = sha.finalize().into();
         self.uploads.completing(&attempt, digest).await?;
-        self.bucket
-            .complete_multipart_upload(&attempt.object_key, &multipart, parts)
-            .await?;
+        s3_telemetry::multipart(
+            &self.bucket,
+            "staging",
+            s3_telemetry::MultipartOperation::Complete,
+            self.bucket
+                .complete_multipart_upload(&attempt.object_key, &multipart, parts),
+        )
+        .await?;
         let metadata = self
             .store
             .head(&Path::from(attempt.object_key.clone()))
@@ -292,16 +314,24 @@ impl HotReceiver {
             return Ok(());
         }
         self.uploads.claim_cleanup(&attempt).await?;
-        for page in self
-            .bucket
-            .list_multiparts_uploads(Some(&attempt.object_key), None)
-            .await?
+        for page in s3_telemetry::multipart(
+            &self.bucket,
+            "staging",
+            s3_telemetry::MultipartOperation::List,
+            self.bucket
+                .list_multiparts_uploads(Some(&attempt.object_key), None),
+        )
+        .await?
         {
             for multipart in page.uploads {
                 if multipart.key == attempt.object_key {
-                    self.bucket
-                        .abort_upload(&attempt.object_key, &multipart.id)
-                        .await?;
+                    s3_telemetry::multipart(
+                        &self.bucket,
+                        "staging",
+                        s3_telemetry::MultipartOperation::Abort,
+                        self.bucket.abort_upload(&attempt.object_key, &multipart.id),
+                    )
+                    .await?;
                 }
             }
         }
@@ -315,10 +345,14 @@ impl HotReceiver {
             Ok(_) => anyhow::bail!("S3 object remains after recovery cleanup"),
             Err(error) => return Err(error.into()),
         }
-        for page in self
-            .bucket
-            .list_multiparts_uploads(Some(&attempt.object_key), None)
-            .await?
+        for page in s3_telemetry::multipart(
+            &self.bucket,
+            "staging",
+            s3_telemetry::MultipartOperation::List,
+            self.bucket
+                .list_multiparts_uploads(Some(&attempt.object_key), None),
+        )
+        .await?
         {
             if page
                 .uploads

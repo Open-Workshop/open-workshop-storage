@@ -12,6 +12,7 @@ dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_byt
 dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:tar", "dep:time"]
 
 [dependencies]
+async-trait = "0.1"
 tar = { version = "0.4", default-features = false, optional = true }
 time = { version = "0.3", optional = true }
 rmp-serde = { version = "1.3.1", optional = true }
@@ -68,6 +69,16 @@ tokio-tungstenite = "0.29"
 [[test]]
 name = "telemetry_stream_context"
 path = "tests/integration/shared/telemetry_stream_context.rs"
+
+[[test]]
+name = "s3_telemetry"
+path = "tests/integration/shared/s3_telemetry.rs"
+required-features = ["dedup-storage"]
+
+[[test]]
+name = "s3_elastic_mapping"
+path = "tests/integration/shared/s3_elastic_mapping.rs"
+required-features = ["dedup-storage"]
 
 [[test]]
 name = "distributor_shutdown"

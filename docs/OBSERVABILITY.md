@@ -40,6 +40,30 @@ enabled: it controls background Moka maintenance so cache estimates remain
 current during idle periods without delaying a user request. Both values are
 explicitly configured in seconds and must be between 1 and 86400.
 
+## S3 dependencies
+
+Sampled request and job traces include S3 GET, HEAD, PUT and batch-delete client spans for
+the primary, hot cache and staging object-store clients. Multipart creation,
+part upload, completion, listing and abort use separate client spans for the
+Loader's rust-s3 client. They carry the destination host and port, bucket,
+and `ow.storage.s3.tier` (`primary`, `hot` or `staging`); they never carry
+object keys, upload IDs, signed URLs, credentials or error bodies. A GET span
+ends when its response stream completes, fails or is dropped. Its duration
+therefore includes time spent waiting for the consumer as well as network
+transfer. An interrupted or failed operation has an error outcome. Background
+work with no sampled parent is not turned into a standalone S3 transaction.
+Metrics remain independent of trace sampling.
+
+Delete spans cover the entire logical stream, which can include multiple S3
+requests; they must not be used as an HTTP-request count. Other object-store
+operations (including list, copy and bulk ranges)
+are delegated unchanged and do not yet emit individual S3 spans. Direct
+browser downloads using presigned URLs do not pass through the application,
+so this instrumentation cannot report their transfer duration. On an isolated
+Elastic APM Server, run the ignored `s3_elastic_mapping` test with
+`OW_TEST_OTLP_TRACES_ENDPOINT` pointing to its `/v1/traces` endpoint; the test
+prints a trace ID for verifying the stored APM documents and destination fields.
+
 ## Collector configurations for review
 
 `config/otel-collector-storage.fragment.yaml` is a merge fragment for the

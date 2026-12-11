@@ -1736,6 +1736,7 @@ name = "open-workshop-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "bcrypt",
