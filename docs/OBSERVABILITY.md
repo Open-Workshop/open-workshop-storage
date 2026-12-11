@@ -50,6 +50,21 @@ privileges for `logs-ow_base-*`. Keep both receivers on loopback or use an
 authenticated encrypted connection. These files are preparation only and do not
 install or restart anything.
 
+For an offline pipeline check, run the matching collector version against the
+local HTTP stub (no running Elasticsearch or credentials required):
+
+```sh
+OTELCOL_TEST_BINARY=/path/to/otelcol-contrib \
+  python3 tests/integration/observability/collector_pipeline.py -v
+```
+
+This verifies the actual collector routing for all three storage signals and
+the ECS `trace.id`, `span.id`, `service.name` and target index in exported logs
+for both configurations. It also checks the configured metrics dataset and API
+key header. The stub does not model Elasticsearch index templates, privileges,
+retention or Kibana's log-source settings; those still need a real deployment
+check.
+
 Use signal-specific URLs provided by a trusted collector. The collector must
 have matching traces, metrics and logs receivers and pipelines to Elastic;
 enabling a URL in an application does not configure the collector. Keep
