@@ -3,7 +3,7 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = tokio::task::spawn_blocking(|| {
         open_workshop_storage::shared::telemetry::init("open-workshop-storage-distributor")
     })
-    .await?;
+    .await??;
     open_workshop_storage::shared::telemetry::init_logging(
         telemetry.as_ref().and_then(|p| p.logs()),
     )?;

@@ -7,9 +7,15 @@ async fn exporter_initializes_and_shuts_down_outside_the_async_runtime() {
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "http://127.0.0.1:1/v1/traces",
     );
+    std::env::set_var(
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "host.name=test-host,deployment.environment=test",
+    );
+    std::env::set_var("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS", "3000");
     let provider = tokio::task::spawn_blocking(|| telemetry::init("storage-test"))
         .await
         .expect("telemetry initialization task panicked")
+        .expect("telemetry configuration must be valid")
         .expect("telemetry exporter should initialize");
     tokio::task::spawn_blocking(move || provider.shutdown())
         .await

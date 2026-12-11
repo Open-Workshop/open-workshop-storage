@@ -8,6 +8,17 @@ corresponding endpoint is explicitly configured:
 - `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`: application logs, including trace/span IDs
   when the log was emitted inside an instrumented operation.
 
+When any of these endpoints is enabled, `OTEL_RESOURCE_ATTRIBUTES` must specify
+nonempty `host.name` and `deployment.environment` values, for example
+`host.name=storage,deployment.environment=production`. Use the actual host and
+environment for each deployment; startup fails if either is missing. Each
+process generates its own `service.instance.id` UUID for all three signals, so
+per-instance counters and caches remain distinct even when instances share a
+host. A configured `service.instance.id` is intentionally replaced to prevent
+several processes inheriting the same ID from a shared environment file.
+Also configure `OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS` as a positive integer; it
+sets the timeout for each enabled OTLP exporter in milliseconds.
+
 When metrics are enabled on Loader, `OW_DEDUP_METRICS_SNAPSHOT_SECONDS` must
 also be configured: it controls how often the separate background task reads
 queue gauges from MySQL. It does not change processing or queue priorities.
@@ -126,6 +137,11 @@ Metrics have no job IDs or object keys as labels and do not depend on tracing
 sampling.
 Duration histograms are recorded in milliseconds, so the standard histogram
 buckets retain useful resolution for sub-second requests.
+Loader queue and admission gauges describe shared database state, as do the
+Distributor hot-cache reservation gauges. If several instances observe the
+same database, do not add their copies together: select one fresh observer or
+use a maximum per state among fresh reports. In contrast, the Moka cache gauges
+are per process.
 
 | Metric | Meaning |
 | --- | --- |
@@ -172,8 +188,11 @@ computation from fully cached, failed and empty batches. `INCREASE` can
 extrapolate at bucket boundaries and after gaps, so interval counts are
 approximate; do not treat them as billing or exact totals. Histogram percentiles
 are estimates. Local cache gauges are summed across processes and describe Moka
-estimates and configured limits, not Redis memory or total process RSS. Search
-and filtering follow the dashboard's selected time range.
+estimates and configured limits, not Redis memory or total process RSS. The
+hourly sum includes every instance that reported in that hour, including one
+that later stopped; a restart within the hour can therefore temporarily make
+the sum larger than the current live cache. Search and filtering follow the
+dashboard's selected time range.
 
 Resource requests redirected directly to S3 leave Distributor before the
 download happens. Neither duration nor bytes received by the browser are

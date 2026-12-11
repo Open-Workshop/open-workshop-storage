@@ -7,7 +7,7 @@ use axum::response::Response;
 use opentelemetry::global;
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::{FutureExt, SpanKind, Status, TraceContextExt, Tracer};
-use opentelemetry::{Context, KeyValue};
+use opentelemetry::{Context, Key, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -80,24 +80,63 @@ impl Providers {
     }
 }
 
-pub fn init(service: &'static str) -> Option<Providers> {
-    let resource = Resource::builder()
+fn resource(service: &'static str, base: Resource) -> anyhow::Result<Resource> {
+    for key in ["host.name", "deployment.environment"] {
+        if base
+            .get(&Key::new(key))
+            .is_none_or(|value| value.to_string().trim().is_empty())
+        {
+            anyhow::bail!("OTEL_RESOURCE_ATTRIBUTES must contain non-empty {key}");
+        }
+    }
+    Ok(Resource::builder_empty()
+        .with_attributes(
+            base.iter()
+                .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
+        )
         .with_attributes([
             KeyValue::new("service.name", service),
             KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            KeyValue::new("host.name", "storage"),
-            KeyValue::new("host.hostname", "storage"),
-            KeyValue::new("deployment.environment", "production"),
             KeyValue::new("process.pid", i64::from(std::process::id())),
+            // Each process has its own counters and local caches, even if it
+            // shares a host and configuration with another instance.
+            KeyValue::new("service.instance.id", uuid::Uuid::new_v4().to_string()),
         ])
-        .build();
+        .build())
+}
+
+pub fn init(service: &'static str) -> anyhow::Result<Option<Providers>> {
+    let enabled = [
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()));
+    if !enabled {
+        return Ok(None);
+    }
+    let resource = resource(service, Resource::builder().build())?;
+    let timeout_ms: u64 = std::env::var("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS")
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS is required when exporting telemetry"
+            )
+        })?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS must be an integer"))?;
+    if timeout_ms == 0 {
+        anyhow::bail!("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS must be greater than zero");
+    }
+    let timeout = std::time::Duration::from_millis(timeout_ms);
     let trace = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
         .ok()
-        .and_then(|endpoint| {
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .map(|endpoint| {
             match opentelemetry_otlp::SpanExporter::builder()
                 .with_http()
                 .with_endpoint(endpoint)
-                .with_timeout(std::time::Duration::from_secs(3))
+                .with_timeout(timeout)
                 .build()
             {
                 Ok(exporter) => {
@@ -107,21 +146,22 @@ pub fn init(service: &'static str) -> Option<Providers> {
                         .build();
                     global::set_text_map_propagator(TraceContextPropagator::new());
                     global::set_tracer_provider(provider.clone());
-                    Some(provider)
+                    Ok(provider)
                 }
-                Err(error) => {
-                    eprintln!("failed to initialize OpenTelemetry traces: {error}");
-                    None
-                }
+                Err(error) => Err(anyhow::anyhow!(
+                    "failed to initialize OpenTelemetry traces: {error}"
+                )),
             }
-        });
+        })
+        .transpose()?;
     let metrics = std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
         .ok()
-        .and_then(|endpoint| {
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .map(|endpoint| {
             match opentelemetry_otlp::MetricExporter::builder()
                 .with_http()
                 .with_endpoint(endpoint)
-                .with_timeout(std::time::Duration::from_secs(3))
+                .with_timeout(timeout)
                 .build()
             {
                 Ok(exporter) => {
@@ -130,43 +170,42 @@ pub fn init(service: &'static str) -> Option<Providers> {
                         .with_periodic_exporter(exporter)
                         .build();
                     global::set_meter_provider(provider.clone());
-                    Some(provider)
+                    Ok(provider)
                 }
-                Err(error) => {
-                    eprintln!("failed to initialize OpenTelemetry metrics: {error}");
-                    None
-                }
+                Err(error) => Err(anyhow::anyhow!(
+                    "failed to initialize OpenTelemetry metrics: {error}"
+                )),
             }
-        });
+        })
+        .transpose()?;
     let logs = std::env::var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
         .ok()
-        .and_then(|endpoint| {
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .map(|endpoint| {
             match opentelemetry_otlp::LogExporter::builder()
                 .with_http()
                 .with_endpoint(endpoint)
-                .with_timeout(std::time::Duration::from_secs(3))
+                .with_timeout(timeout)
                 .build()
             {
-                Ok(exporter) => Some(
-                    SdkLoggerProvider::builder()
-                        .with_resource(resource)
-                        .with_batch_exporter(exporter)
-                        .build(),
-                ),
-                Err(error) => {
-                    eprintln!("failed to initialize OpenTelemetry logs: {error}");
-                    None
-                }
+                Ok(exporter) => Ok(SdkLoggerProvider::builder()
+                    .with_resource(resource)
+                    .with_batch_exporter(exporter)
+                    .build()),
+                Err(error) => Err(anyhow::anyhow!(
+                    "failed to initialize OpenTelemetry logs: {error}"
+                )),
             }
-        });
+        })
+        .transpose()?;
     if trace.is_some() || metrics.is_some() || logs.is_some() {
-        Some(Providers {
+        Ok(Some(Providers {
             trace,
             metrics,
             logs,
-        })
+        }))
     } else {
-        None
+        anyhow::bail!("failed to initialize configured OpenTelemetry exporters")
     }
 }
 

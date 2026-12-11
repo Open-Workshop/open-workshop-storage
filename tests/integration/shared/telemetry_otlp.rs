@@ -11,13 +11,22 @@ use axum::{
     Router,
 };
 use open_workshop_storage::shared::telemetry;
+use opentelemetry_proto::tonic::{
+    collector::{
+        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+        trace::v1::ExportTraceServiceRequest,
+    },
+    common::v1::any_value::Value,
+    resource::v1::Resource,
+};
+use prost::Message;
 
-type ReceivedSignals = Arc<Mutex<HashMap<String, (String, usize)>>>;
+type ReceivedSignals = Arc<Mutex<HashMap<String, (String, Bytes)>>>;
 use opentelemetry::global;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exports_all_three_signals_to_otlp_http() {
-    let received = Arc::new(Mutex::new(HashMap::<String, (String, usize)>::new()));
+    let received = Arc::new(Mutex::new(HashMap::<String, (String, Bytes)>::new()));
     let app = Router::new()
         .route(
             "/v1/{signal}",
@@ -34,7 +43,7 @@ async fn exports_all_three_signals_to_otlp_http() {
                     received
                         .lock()
                         .unwrap()
-                        .insert(signal, (content_type, body.len()));
+                        .insert(signal, (content_type, body));
                     StatusCode::OK
                 },
             ),
@@ -51,8 +60,30 @@ async fn exports_all_three_signals_to_otlp_http() {
         std::env::set_var(variable, format!("http://{address}/v1/{signal}"));
     }
     std::env::set_var("RUST_LOG", "info");
+    std::env::set_var(
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "host.name=test-host,deployment.environment=test",
+    );
+    std::env::remove_var("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS");
+    let error = tokio::task::spawn_blocking(|| telemetry::init("storage-test"))
+        .await
+        .unwrap()
+        .err()
+        .expect("an enabled exporter must require a timeout");
+    assert!(error
+        .to_string()
+        .contains("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS"));
+    std::env::set_var("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS", "0");
+    assert!(
+        tokio::task::spawn_blocking(|| telemetry::init("storage-test"))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    std::env::set_var("OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS", "3000");
     let providers = tokio::task::spawn_blocking(|| telemetry::init("storage-test"))
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     telemetry::init_logging(providers.logs()).unwrap();
@@ -72,15 +103,45 @@ async fn exports_all_three_signals_to_otlp_http() {
         .unwrap();
     let received = received.lock().unwrap();
     for signal in ["traces", "metrics", "logs"] {
-        let (content_type, size) = received
+        let (content_type, body) = received
             .get(signal)
             .unwrap_or_else(|| panic!("missing {signal} export"));
         assert!(
             content_type.starts_with("application/x-protobuf"),
             "{signal}: {content_type}"
         );
-        assert!(*size > 0, "{signal} payload is empty");
+        assert!(!body.is_empty(), "{signal} payload is empty");
     }
+    let traces = ExportTraceServiceRequest::decode(received["traces"].1.clone()).unwrap();
+    let metrics = ExportMetricsServiceRequest::decode(received["metrics"].1.clone()).unwrap();
+    let logs = ExportLogsServiceRequest::decode(received["logs"].1.clone()).unwrap();
+    let trace_resource = traces.resource_spans[0].resource.as_ref().unwrap();
+    let metric_resource = metrics.resource_metrics[0].resource.as_ref().unwrap();
+    let log_resource = logs.resource_logs[0].resource.as_ref().unwrap();
+    fn attribute(resource: &Resource, name: &str) -> String {
+        match resource
+            .attributes
+            .iter()
+            .find(|kv| kv.key == name)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref())
+        {
+            Some(Value::StringValue(value)) => value.clone(),
+            other => panic!("missing or non-string resource attribute {name}: {other:?}"),
+        }
+    }
+    let instance_id = attribute(trace_resource, "service.instance.id");
+    assert!(uuid::Uuid::parse_str(&instance_id).is_ok());
+    for resource in [trace_resource, metric_resource, log_resource] {
+        assert_eq!(attribute(resource, "service.instance.id"), instance_id);
+        assert_eq!(attribute(resource, "service.name"), "storage-test");
+        assert_eq!(attribute(resource, "host.name"), "test-host");
+        assert_eq!(attribute(resource, "deployment.environment"), "test");
+    }
+    let span = &traces.resource_spans[0].scope_spans[0].spans[0];
+    let log = &logs.resource_logs[0].scope_logs[0].log_records[0];
+    assert_eq!(log.trace_id, span.trace_id);
+    assert_eq!(log.span_id, span.span_id);
     drop(received);
     server.abort();
 }

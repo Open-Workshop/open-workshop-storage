@@ -9,7 +9,7 @@ unsafe_code = "forbid"
 
 [features]
 dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:zip"]
-dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:uuid", "dep:fs2", "dep:s3", "dep:tar", "dep:time"]
+dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:tar", "dep:time"]
 
 [dependencies]
 tar = { version = "0.4", default-features = false, optional = true }
@@ -20,7 +20,7 @@ zip = { version = "2.4.2", default-features = false, features = ["deflate", "bzi
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "mysql"], optional = true }
 object_store = { version = "0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"], optional = true }
 s3 = { package = "rust-s3", version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"], optional = true }
-uuid = { version = "1", features = ["v4", "serde"], optional = true }
+uuid = { version = "1", features = ["v4", "serde"] }
 fs2 = { version = "0.4", optional = true }
 fastcdc = { version = "5.0.0", optional = true }
 zstd = { version = "0.14.5", optional = true }
@@ -60,6 +60,8 @@ utoipa = { version = "6.0.0", features = ["axum_extras", "openapi_extensions"] }
 utoipa-swagger-ui = "10.0.2"
 
 [dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
 

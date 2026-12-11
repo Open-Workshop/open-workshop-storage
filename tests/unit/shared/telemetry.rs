@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn telemetry_resource_requires_configured_host_and_environment() {
+    let no_settings = Resource::builder_empty().build();
+    assert!(resource("storage-test", no_settings)
+        .unwrap_err()
+        .to_string()
+        .contains("host.name"));
+    let no_environment = Resource::builder_empty()
+        .with_attribute(KeyValue::new("host.name", "test-host"))
+        .build();
+    assert!(resource("storage-test", no_environment)
+        .unwrap_err()
+        .to_string()
+        .contains("deployment.environment"));
+    let blank_environment = Resource::builder_empty()
+        .with_attributes([
+            KeyValue::new("host.name", "test-host"),
+            KeyValue::new("deployment.environment", "  "),
+        ])
+        .build();
+    assert!(resource("storage-test", blank_environment).is_err());
+}
+
+#[test]
+fn telemetry_resources_distinguish_instances_and_preserve_configured_metadata() {
+    let base = Resource::builder_empty()
+        .with_attributes([
+            KeyValue::new("host.name", "host-a"),
+            KeyValue::new("deployment.environment", "staging"),
+            KeyValue::new(
+                "service.instance.id",
+                "shared-config-must-not-collapse-processes",
+            ),
+        ])
+        .build();
+    let first = resource("storage-test", base.clone()).unwrap();
+    let second = resource("storage-test", base).unwrap();
+    let value = |res: &Resource, name: &'static str| res.get(&Key::new(name)).unwrap().to_string();
+    assert_eq!(value(&first, "host.name"), "host-a");
+    assert_eq!(value(&first, "deployment.environment"), "staging");
+    assert_eq!(value(&first, "service.name"), "storage-test");
+    let first_id = value(&first, "service.instance.id");
+    let second_id = value(&second, "service.instance.id");
+    assert_ne!(first_id, second_id);
+    assert!(uuid::Uuid::parse_str(&first_id).is_ok());
+}
+
+#[test]
 fn outgoing_http_attributes_include_destination_and_remove_query() {
     let uri: Uri = "https://access.openworkshop.miskler.ru/mod/42?token=secret"
         .parse()
