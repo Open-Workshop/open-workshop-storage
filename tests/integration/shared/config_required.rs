@@ -17,6 +17,17 @@ fn both_services_reject_start_without_config() {
     }
 }
 
+#[test]
+fn loader_requires_an_explicit_shutdown_grace_period() {
+    let output = Command::new(env!("CARGO_BIN_EXE_loader"))
+        .env_clear()
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run loader");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("OW_STORAGE_SHUTDOWN_GRACE_SECONDS"));
+}
+
 // The binary must reject missing configuration before attempting network I/O.
 #[test]
 fn distributor_requires_each_shared_setting() {

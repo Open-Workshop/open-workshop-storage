@@ -242,9 +242,12 @@ impl Sender {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, shutdown: tokio_util::sync::CancellationToken) {
         let mut cursor = String::new();
         loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
             match self
                 .queue
                 .pending_manager_uploads(self.batch_size, &cursor)
@@ -252,10 +255,16 @@ impl Sender {
             {
                 Ok(events) if events.is_empty() => {
                     cursor.clear();
-                    tokio::time::sleep(Duration::from_secs(self.poll_seconds)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(self.poll_seconds)) => {},
+                        _ = shutdown.cancelled() => {},
+                    }
                 }
                 Ok(events) => {
                     for event in events {
+                        if shutdown.is_cancelled() {
+                            break;
+                        }
                         cursor.clone_from(&event.id);
                         let attributes = vec![KeyValue::new("ow.storage.job.id", event.id.clone())];
                         let _ = telemetry::operation("Storage: notify Manager", attributes, async {
@@ -270,7 +279,10 @@ impl Sender {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "manager notification query failed");
-                    tokio::time::sleep(Duration::from_secs(self.poll_seconds)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(self.poll_seconds)) => {},
+                        _ = shutdown.cancelled() => {},
+                    }
                 }
             }
         }

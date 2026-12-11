@@ -104,6 +104,8 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
         notify_interval_ms: 20,
         recovery_batch_size: 10,
         recovery_grace_seconds: 60,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        tasks: tokio_util::task::TaskTracker::new(),
     };
     let app = router(public.clone());
     assert_eq!(
@@ -323,6 +325,61 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
     receiver.release_stored(b).await?;
+
+    // The client can disappear while the S3 receiver is still completing.
+    // Shutdown must wait for that detached receiver and leave its completed
+    // upload recoverable even though the HTTP handler never enqueued it.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !public.tasks.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let c = uuid::Uuid::new_v4();
+    let tok_c = token(c, 4);
+    let prepared = router(public.clone()).oneshot(prepare(&tok_c)).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(prepared.into_body(), 4096).await?)?
+            ["status"],
+        "ready"
+    );
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let body = futures_util::stream::once(async move {
+        let _ = release_rx.await;
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data"))
+    });
+    let upload = tokio::spawn(
+        router(public.clone()).oneshot(
+            Request::post("/transfer/upload")
+                .header("authorization", format!("Bearer {tok_c}"))
+                .header("content-length", 4)
+                .body(Body::from_stream(body))?,
+        ),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while public.tasks.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    upload.abort();
+    public.shutdown.cancel();
+    public.tasks.close();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), public.tasks.wait())
+            .await
+            .is_err(),
+        "shutdown must wait for the detached S3 receiver"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), public.tasks.wait()).await?;
+    assert!(public.recover_jobs().await? >= 1);
+    assert!(queue.get(&c.to_string()).await?.is_some());
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(c.to_string())
+        .execute(&pool)
+        .await?;
+    receiver.release_stored(c).await?;
     provider.shutdown()?;
     Ok(())
 }

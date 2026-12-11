@@ -6,6 +6,7 @@ struct Api {
     queue: Queue,
     incoming: Option<Arc<incoming::Incoming>>,
     incoming_upload_timeout_seconds: u64,
+    tasks: tokio_util::task::TaskTracker,
 }
 
 async fn valid_source(api: &Api, source: &str) -> Result<bool, incoming::IncomingError> {
@@ -122,15 +123,17 @@ async fn delete_incoming(
     // Keep the entire release alive even when the HTTP client disconnects.
     // A crash leaves a durable `deleting` tombstone and the same call retries.
     let parent = Context::current();
-    match tokio::spawn(
-        crate::shared::telemetry::operation(
-            "Storage: release incoming upload",
-            vec![KeyValue::new("ow.storage.job.id", id.to_string())],
-            async move { incoming.release(&api.queue, id).await },
+    let tasks = api.tasks.clone();
+    match tasks
+        .spawn(
+            crate::shared::telemetry::operation(
+                "Storage: release incoming upload",
+                vec![KeyValue::new("ow.storage.job.id", id.to_string())],
+                async move { incoming.release(&api.queue, id).await },
+            )
+            .with_context(parent),
         )
-        .with_context(parent),
-    )
-    .await
+        .await
     {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(error)) => incoming_error(error),
@@ -574,10 +577,25 @@ async fn get_game_stats(State(api): State<Api>) -> impl IntoResponse {
         }
     }
 }
+#[cfg(test)]
 pub(super) fn router(
     queue: Queue,
     incoming: Option<Arc<incoming::Incoming>>,
     incoming_upload_timeout_seconds: u64,
+) -> Router {
+    router_tracked(
+        queue,
+        incoming,
+        incoming_upload_timeout_seconds,
+        tokio_util::task::TaskTracker::new(),
+    )
+}
+
+pub(super) fn router_tracked(
+    queue: Queue,
+    incoming: Option<Arc<incoming::Incoming>>,
+    incoming_upload_timeout_seconds: u64,
+    tasks: tokio_util::task::TaskTracker,
 ) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
@@ -608,6 +626,7 @@ pub(super) fn router(
             queue,
             incoming,
             incoming_upload_timeout_seconds,
+            tasks,
         })
 }
 

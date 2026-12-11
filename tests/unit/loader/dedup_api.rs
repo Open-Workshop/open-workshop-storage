@@ -18,6 +18,73 @@ fn queue_outages_are_retryable_and_retired_sources_conflict() {
 }
 
 #[tokio::test]
+async fn disconnected_release_remains_tracked_until_it_finishes() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    let root = std::env::temp_dir().join(format!("ow-release-shutdown-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
+    let tasks = tokio_util::task::TaskTracker::new();
+    let app = router_tracked(queue, Some(incoming.clone()), 60, tasks.clone());
+    let id = uuid::Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{id}"))
+                .header("content-length", "5")
+                .body(Body::from("hello"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut lock = db.begin().await?;
+    sqlx::query("SELECT id FROM ow_dedup_incoming WHERE id=? FOR UPDATE")
+        .bind(id.to_string())
+        .fetch_one(&mut *lock)
+        .await?;
+    let request = tokio::spawn(
+        app.clone()
+            .oneshot(Request::delete(format!("/incoming/{id}")).body(Body::empty())?),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tasks.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    request.abort();
+    tasks.close();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), tasks.wait())
+            .await
+            .is_err(),
+        "shutdown must wait for the disconnected release"
+    );
+    lock.commit().await?;
+    tokio::time::timeout(Duration::from_secs(5), tasks.wait()).await?;
+    let state: String =
+        sqlx::query_scalar("SELECT CAST(state AS CHAR) FROM ow_dedup_incoming WHERE id=?")
+            .bind(id.to_string())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(state, "deleted");
+    assert!(!root.join(".ow-incoming").join(id.to_string()).exists());
+    sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+        .bind(id.to_string())
+        .execute(&db)
+        .await?;
+    drop(app);
+    drop(incoming);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn enqueue_and_release_cannot_both_claim_the_same_source() -> anyhow::Result<()> {
     use crate::loader::dedup::queue::IncomingRegistryError;
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
@@ -373,7 +440,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     )
     .execute(&db)
     .await?;
-    let prefix = "__ow_reader_test";
+    let prefix = format!("__ow_reader_test_{}", uuid::Uuid::new_v4());
     let worker = queue
         .worker_for_storage(&endpoint, &format!("{bucket_name}/{prefix}"), &region)
         .await?;
@@ -386,7 +453,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .with_allow_http(true)
         .with_virtual_hosted_style_request(false)
         .build()?;
-    let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(raw, prefix));
+    let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(raw, prefix.as_str()));
     let creds = s3::creds::Credentials::new(Some(&access), Some(&secret), None, None, None)?;
     let bucket = s3::Bucket::new(
         &bucket_name,
@@ -406,7 +473,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         database_name: name.clone(),
         s3_endpoint: endpoint.clone(),
         s3_bucket: bucket_name.clone(),
-        s3_prefix: prefix.into(),
+        s3_prefix: prefix.clone(),
         s3_region: region.clone(),
         s3_access_key: access,
         s3_secret_key: secret,
@@ -446,14 +513,18 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         0,
     )?);
     let app = router(queue.clone(), Some(incoming.clone()), 60);
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let background = tokio::spawn(worker::worker_loop(
         worker,
         queue.read_pool(),
-        settings,
+        settings.clone(),
         store.clone(),
-        bucket,
-        Some(incoming.clone()),
-        None,
+        bucket.clone(),
+        worker::Sources {
+            incoming: Some(incoming.clone()),
+            hot: None,
+        },
+        shutdown.clone(),
     ));
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let content = format!("unique roundtrip {}", uuid::Uuid::new_v4());
@@ -799,8 +870,190 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     })
     .await??;
     assert!(catalog.whole(&key).await?.is_none());
-    background.abort();
-    let _ = background.await;
+    // Cancel at the exact end of archive preparation, before the worker can
+    // put the prepared job into a batch. Graceful shutdown must publish it.
+    #[derive(Debug, Clone)]
+    struct StopAfterPreparation(tokio_util::sync::CancellationToken);
+    impl opentelemetry_sdk::trace::SpanExporter for StopAfterPreparation {
+        async fn export(
+            &self,
+            spans: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            if spans
+                .iter()
+                .any(|span| span.name == "Storage: prepare archive")
+            {
+                self.0.cancel();
+            }
+            Ok(())
+        }
+    }
+    let trace_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(StopAfterPreparation(shutdown.clone()))
+        .build();
+    opentelemetry::global::set_tracer_provider(trace_provider.clone());
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("on-shutdown.txt", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(b"persisted before shutdown")?;
+    let final_bytes = zip.finish()?.into_inner();
+    let final_id = uuid::Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{final_id}"))
+                .header("content-length", final_bytes.len())
+                .body(Body::from(final_bytes))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let final_key = format!("prepared/archive/{final_id}");
+    let payload = serde_json::json!({"object_key":final_key,"source":format!(".ow-incoming/{final_id}"),"request_id":final_id});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(30), background).await???;
+    assert!(
+        shutdown.is_cancelled(),
+        "preparation span must trigger shutdown"
+    );
+    assert_eq!(
+        queue.get(&final_id.to_string()).await?.unwrap().status,
+        "complete"
+    );
+    assert!(catalog.archive(&final_key).await?.is_some());
+    // Successful shutdown releases the advisory writer lock for a restart.
+    let restart_worker = queue
+        .worker_for_storage(&endpoint, &format!("{bucket_name}/{prefix}"), &region)
+        .await?;
+    trace_provider.shutdown()?;
+
+    // Interrupt a real queued write after the pending-pack row is durable but
+    // before the delayed S3 PUT starts. Restart must recover and finish it.
+    let delayed = Arc::new(object_store::throttle::ThrottledStore::new(
+        store.clone(),
+        object_store::throttle::ThrottleConfig {
+            wait_put_per_call: Duration::from_secs(30),
+            ..Default::default()
+        },
+    ));
+    let pending_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_packs WHERE state='pending'")
+            .fetch_one(&db)
+            .await?;
+    let forced_shutdown = tokio_util::sync::CancellationToken::new();
+    let interrupted = tokio::spawn(worker::worker_loop(
+        restart_worker,
+        queue.read_pool(),
+        settings.clone(),
+        delayed,
+        bucket.clone(),
+        worker::Sources {
+            incoming: Some(incoming.clone()),
+            hot: None,
+        },
+        forced_shutdown,
+    ));
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("interrupted.txt", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(format!("unique interrupted data {}", uuid::Uuid::new_v4()).as_bytes())?;
+    let interrupted_bytes = zip.finish()?.into_inner();
+    let interrupted_id = uuid::Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/incoming/{interrupted_id}"))
+                .header("content-length", interrupted_bytes.len())
+                .body(Body::from(interrupted_bytes))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let interrupted_key = format!("prepared/archive/{interrupted_id}");
+    let payload = serde_json::json!({"object_key":interrupted_key,"source":format!(".ow-incoming/{interrupted_id}"),"request_id":interrupted_id});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_packs WHERE state='pending'")
+                    .fetch_one(&db)
+                    .await?;
+            if count > pending_before {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    interrupted.abort();
+    assert!(interrupted.await.unwrap_err().is_cancelled());
+    let worker = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match queue
+                .worker_for_storage(&endpoint, &format!("{bucket_name}/{prefix}"), &region)
+                .await
+            {
+                Ok(worker) => break Ok::<_, anyhow::Error>(worker),
+                Err(error) if error.to_string().contains("another dedup worker") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        queue
+            .get(&interrupted_id.to_string())
+            .await?
+            .unwrap()
+            .status,
+        "queued"
+    );
+    let restarted_shutdown = tokio_util::sync::CancellationToken::new();
+    let restarted = tokio::spawn(worker::worker_loop(
+        worker,
+        queue.read_pool(),
+        settings,
+        store.clone(),
+        bucket,
+        worker::Sources {
+            incoming: Some(incoming.clone()),
+            hot: None,
+        },
+        restarted_shutdown.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = queue
+                .get(&interrupted_id.to_string())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("interrupted job missing"))?;
+            if job.status == "complete" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            if job.status == "failed" {
+                anyhow::bail!("recovered job failed: {:?}", job.error);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert!(catalog.archive(&interrupted_key).await?.is_some());
+    restarted_shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), restarted).await???;
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(corrupt.to_string())
         .execute(&db)
@@ -819,6 +1072,11 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .await?;
     drop(app);
     drop(incoming);
+    use futures_util::TryStreamExt;
+    let mut objects = store.list(None);
+    while let Some(item) = objects.try_next().await? {
+        store.delete(&item.location).await?;
+    }
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

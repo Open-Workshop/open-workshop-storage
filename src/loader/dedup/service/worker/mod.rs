@@ -1,5 +1,6 @@
 use super::*;
 use opentelemetry::{trace::TraceContextExt, Context, KeyValue};
+use tokio_util::sync::CancellationToken;
 
 fn job_attributes(job: &Job) -> Vec<KeyValue> {
     // Promotion is a separate durable queue job, whose ID is derived from the
@@ -57,15 +58,28 @@ use batch::{flush_staged, manifest_memory_estimate};
 pub(super) use prepare::same_source;
 use prepare::{prepare, prepare_whole};
 
+async fn pause_or_shutdown(delay: Duration, shutdown: &CancellationToken) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {},
+        _ = shutdown.cancelled() => {},
+    }
+}
+
+pub(super) struct Sources {
+    pub incoming: Option<Arc<incoming::Incoming>>,
+    pub hot: Option<Arc<hot_receive::HotReceiver>>,
+}
+
 pub(super) async fn worker_loop(
     mut worker: Worker,
     lookup_pool: sqlx::MySqlPool,
     settings: Settings,
     store: Arc<dyn ObjectStore>,
     bucket: Box<s3::Bucket>,
-    incoming: Option<Arc<incoming::Incoming>>,
-    hot: Option<Arc<hot_receive::HotReceiver>>,
+    sources: Sources,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    let Sources { incoming, hot } = sources;
     let lane = worker.lane();
     let handles_archives = lane != crate::loader::dedup::queue::WorkerLane::Resources;
     let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
@@ -75,6 +89,18 @@ pub(super) async fn worker_loop(
     let mut pending_bytes = 0u64;
     let mut pending_manifest_memory = 0usize;
     loop {
+        if shutdown.is_cancelled() {
+            // Finish already prepared archives before releasing the writer lock.
+            // Backend failures are durably deferred by flush_staged.
+            flush_staged(
+                &mut worker,
+                store.as_ref(),
+                settings.pack_limit,
+                &mut pending,
+            )
+            .await?;
+            return worker.shutdown().await;
+        }
         // Recovery precedes claiming work so a retried job never hides its
         // previous multipart upload by becoming running again.
         if handles_resources && Instant::now() >= next_recovery {
@@ -90,7 +116,11 @@ pub(super) async fn worker_loop(
                 Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {}
                 Err(error) if is_backend_failure(&error) => {
                     tracing::warn!(%error, "multipart recovery deferred");
-                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                    pause_or_shutdown(
+                        Duration::from_secs(settings.worker_retry_seconds),
+                        &shutdown,
+                    )
+                    .await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -152,13 +182,23 @@ pub(super) async fn worker_loop(
             )
             .await?
             {
-                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                pause_or_shutdown(
+                    Duration::from_secs(settings.worker_retry_seconds),
+                    &shutdown,
+                )
+                .await;
             }
             pending_bytes = 0;
             pending_manifest_memory = 0;
-            tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)).await;
+            pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown).await;
             continue;
         };
+        if shutdown.is_cancelled() {
+            worker
+                .defer(&job.id, "worker shutdown before processing")
+                .await?;
+            continue;
+        }
         super::observability::claimed(&job.operation);
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
         let local_hot = if matches!(
@@ -175,7 +215,11 @@ pub(super) async fn worker_loop(
                         worker
                             .defer(&job.id, &format!("hot source unavailable: {error:#}"))
                             .await?;
-                        tokio::time::sleep(Duration::from_secs(settings.s3_timeout_seconds)).await;
+                        pause_or_shutdown(
+                            Duration::from_secs(settings.s3_timeout_seconds),
+                            &shutdown,
+                        )
+                        .await;
                         continue;
                     }
                     Some(id)
@@ -208,7 +252,11 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before whole-file operation")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                pause_or_shutdown(
+                    Duration::from_secs(settings.worker_retry_seconds),
+                    &shutdown,
+                )
+                .await;
                 continue;
             }
             let result = if job.operation == "delete_file" {
@@ -314,7 +362,11 @@ pub(super) async fn worker_loop(
                 Ok(()) => tracing::info!(job_id=%job.id, "whole-file operation complete"),
                 Err(error) if is_backend_failure(&error) => {
                     worker.defer(&job.id, &format!("{error:#}")).await?;
-                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                    pause_or_shutdown(
+                        Duration::from_secs(settings.worker_retry_seconds),
+                        &shutdown,
+                    )
+                    .await;
                 }
                 Err(error) => worker.finish(&job.id, Some(&format!("{error:#}"))).await?,
             }
@@ -339,7 +391,11 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before metadata operation")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                pause_or_shutdown(
+                    Duration::from_secs(settings.worker_retry_seconds),
+                    &shutdown,
+                )
+                .await;
                 continue;
             }
             let result = if job.operation == "delete" {
@@ -371,7 +427,11 @@ pub(super) async fn worker_loop(
                 }
                 Err(err) if is_backend_failure(&err) => {
                     worker.defer(&job.id, &format!("{err:#}")).await?;
-                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                    pause_or_shutdown(
+                        Duration::from_secs(settings.worker_retry_seconds),
+                        &shutdown,
+                    )
+                    .await;
                 }
                 Err(err) => worker.finish(&job.id, Some(&format!("{err:#}"))).await?,
             }
@@ -397,7 +457,11 @@ pub(super) async fn worker_loop(
                 worker
                     .defer(&job.id, "backend unavailable before replacement")
                     .await?;
-                tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                pause_or_shutdown(
+                    Duration::from_secs(settings.worker_retry_seconds),
+                    &shutdown,
+                )
+                .await;
                 continue;
             }
         }
@@ -464,8 +528,11 @@ pub(super) async fn worker_loop(
                         worker
                             .defer(&job.id, "backend unavailable after batch deferral")
                             .await?;
-                        tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds))
-                            .await;
+                        pause_or_shutdown(
+                            Duration::from_secs(settings.worker_retry_seconds),
+                            &shutdown,
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -487,8 +554,11 @@ pub(super) async fn worker_loop(
                     pending_bytes = 0;
                     pending_manifest_memory = 0;
                     if deferred {
-                        tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds))
-                            .await;
+                        pause_or_shutdown(
+                            Duration::from_secs(settings.worker_retry_seconds),
+                            &shutdown,
+                        )
+                        .await;
                     }
                 }
             }
@@ -505,7 +575,11 @@ pub(super) async fn worker_loop(
                     }
                     pending_bytes = 0;
                     pending_manifest_memory = 0;
-                    tokio::time::sleep(Duration::from_secs(settings.worker_retry_seconds)).await;
+                    pause_or_shutdown(
+                        Duration::from_secs(settings.worker_retry_seconds),
+                        &shutdown,
+                    )
+                    .await;
                 } else {
                     worker.finish(&job.id, Some(&detail)).await?;
                 }

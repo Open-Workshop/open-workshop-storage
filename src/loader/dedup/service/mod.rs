@@ -99,7 +99,11 @@ fn metrics_snapshot_interval(
     Ok(Some(Duration::from_secs(value)))
 }
 
-pub async fn run(settings: Settings) -> anyhow::Result<()> {
+pub async fn run(
+    settings: Settings,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let tasks = tokio_util::task::TaskTracker::new();
     let metrics_interval = metrics_snapshot_interval(
         std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
             .ok()
@@ -251,6 +255,8 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                 notify_interval_ms: config.notify_interval_ms,
                 recovery_batch_size: config.recovery_batch_size,
                 recovery_grace_seconds: config.recovery_grace_seconds,
+                shutdown: shutdown.clone(),
+                tasks: tasks.clone(),
             }),
             Some(listen),
         )
@@ -312,10 +318,11 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         (None, None) => None,
         _ => anyhow::bail!("inconsistent public upload configuration"),
     };
-    let router = api::router(
+    let router = api::router_tracked(
         queue,
         incoming.clone(),
         settings.incoming_upload_timeout_seconds,
+        tasks.clone(),
     )
     .layer(axum::middleware::from_fn(
         crate::shared::telemetry::trace_request,
@@ -329,12 +336,18 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                     settings.clone(),
                     store.clone(),
                     bucket.clone(),
-                    incoming.clone(),
-                    hot.clone(),
+                    worker::Sources {
+                        incoming: incoming.clone(),
+                        hot: hot.clone(),
+                    },
+                    shutdown.clone(),
                 )
                 .await
             }
-            None => std::future::pending::<anyhow::Result<()>>().await,
+            None => {
+                shutdown.cancelled().await;
+                Ok(())
+            }
         }
     };
     let worker = worker::worker_loop(
@@ -343,46 +356,92 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         settings.clone(),
         store.clone(),
         bucket.clone(),
-        incoming.clone(),
-        hot.clone(),
+        worker::Sources {
+            incoming: incoming.clone(),
+            hot: hot.clone(),
+        },
+        shutdown.clone(),
     );
+    let notify_shutdown = shutdown.clone();
     let notify = async move {
         match callbacks {
-            Some(sender) => sender.run().await,
-            None => std::future::pending::<()>().await,
+            Some(sender) => sender.run(notify_shutdown).await,
+            None => notify_shutdown.cancelled().await,
         }
     };
+    let recover_shutdown = shutdown.clone();
     let recover = async move {
         match recovery {
             Some(public) => public.recovery_loop().await,
-            None => std::future::pending::<()>().await,
+            None => recover_shutdown.cancelled().await,
         }
     };
+    let metrics_shutdown = shutdown.clone();
     let metrics = async move {
         match metrics_interval {
             Some(interval) => {
-                observability::snapshot_loop(metrics_queue, metrics_admission, interval).await
+                tokio::select! {
+                    _ = observability::snapshot_loop(metrics_queue, metrics_admission, interval) => {},
+                    _ = metrics_shutdown.cancelled() => {},
+                }
             }
-            None => std::future::pending::<()>().await,
+            None => metrics_shutdown.cancelled().await,
         }
     };
+    let public_shutdown = shutdown.clone();
     let serve_public = async move {
         match public {
             Some((listener, router)) => {
-                axum::serve(listener, router).await?;
-                anyhow::bail!("public upload listener stopped")
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(public_shutdown.clone().cancelled_owned())
+                    .await?;
+                if public_shutdown.is_cancelled() {
+                    Ok(())
+                } else {
+                    anyhow::bail!("public upload listener stopped")
+                }
             }
-            None => std::future::pending::<anyhow::Result<()>>().await,
+            None => {
+                public_shutdown.cancelled().await;
+                Ok(())
+            }
         }
     };
+    let private_shutdown = shutdown.clone();
+    let serve_private = async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(private_shutdown.cancelled_owned())
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(
+        worker,
+        resources,
+        serve_private,
+        serve_public,
+        notify,
+        recover,
+        metrics
+    );
     tokio::select! {
-        result = worker => result,
-        result = resources => result,
-        result = axum::serve(listener, router) => { result?; Ok(()) },
-        result = serve_public => result,
-        _ = notify => anyhow::bail!("manager notification loop stopped"),
-        _ = recover => anyhow::bail!("hot queue recovery loop stopped"),
-        _ = metrics => anyhow::bail!("metrics snapshot loop stopped"),
+        biased;
+        _ = shutdown.cancelled() => {
+            let (archive, resource, private, public, _, _, _) = tokio::join!(
+                &mut worker, &mut resources, &mut serve_private, &mut serve_public,
+                &mut notify, &mut recover, &mut metrics
+            );
+            tasks.close();
+            tasks.wait().await;
+            archive?; resource?; private?; public?;
+            Ok(())
+        },
+        result = &mut worker => result,
+        result = &mut resources => result,
+        result = &mut serve_private => result,
+        result = &mut serve_public => result,
+        _ = &mut notify => anyhow::bail!("manager notification loop stopped"),
+        _ = &mut recover => anyhow::bail!("hot queue recovery loop stopped"),
+        _ = &mut metrics => anyhow::bail!("metrics snapshot loop stopped"),
     }
 }
 

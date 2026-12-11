@@ -37,6 +37,8 @@ pub(super) struct HotPublic {
     pub notify_interval_ms: u64,
     pub recovery_batch_size: u32,
     pub recovery_grace_seconds: u64,
+    pub shutdown: tokio_util::sync::CancellationToken,
+    pub tasks: tokio_util::task::TaskTracker,
 }
 
 #[derive(Deserialize)]
@@ -271,7 +273,10 @@ impl HotPublic {
             tokio::time::interval(std::time::Duration::from_millis(self.notify_interval_ms));
         let started = std::time::Instant::now();
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {},
+                _ = self.shutdown.cancelled() => break,
+            }
             if let Err(error) = advance(&self.admission).await {
                 tracing::warn!(%error, "hot queue admission deferred");
             }
@@ -352,7 +357,7 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
             let id = claims.id;
             let parent = Context::current();
             // Continue reconciliation even if the HTTP response future is dropped.
-            let task = tokio::spawn(
+            let task = api.tasks.spawn(
                 crate::shared::telemetry::operation(
                     "Storage: receive upload",
                     vec![KeyValue::new("ow.storage.job.id", id.to_string())],
@@ -415,8 +420,10 @@ async fn websocket(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     match api.admission.status(claims.id, binding).await {
-        Ok(Some(_)) => ws
-            .on_upgrade(move |socket| async move {
+        Ok(Some(_)) => {
+            let guard = api.tasks.token();
+            ws.on_upgrade(move |socket| async move {
+                let _guard = guard;
                 let id = claims.id.to_string();
                 let _ = crate::shared::telemetry::operation(
                     "Storage: upload progress",
@@ -429,7 +436,8 @@ async fn websocket(
                 .with_context(Context::new())
                 .await;
             })
-            .into_response(),
+            .into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -441,6 +449,10 @@ async fn watch(mut socket: WebSocket, api: HotPublic, claims: Claims, binding: [
     let mut previous = String::new();
     loop {
         tokio::select! {
+            _ = api.shutdown.cancelled() => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
             _ = ticker.tick() => {
                 if api.admission.touch(claims.id, binding).await.is_err() || advance(&api.admission).await.is_err() { break; }
                 let status = match api.admission.status(claims.id, binding).await { Ok(Some(value)) => value, _ => break };

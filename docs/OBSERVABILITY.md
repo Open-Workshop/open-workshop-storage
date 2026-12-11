@@ -19,13 +19,17 @@ several processes inheriting the same ID from a shared environment file.
 Also configure `OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS` as a positive integer; it
 sets the timeout for each enabled OTLP exporter in milliseconds.
 
-Distributor requires `OW_STORAGE_SHUTDOWN_GRACE_SECONDS`: on SIGTERM or
-Ctrl-C it stops accepting connections, waits up to this limit for active HTTP
-responses, and then shuts down its OTLP providers on a blocking thread. Allow
-the service manager enough time for this grace period **and** the exporter
-shutdown; a forced stop, an unavailable collector or an expired grace period
-can still lose telemetry or interrupt a transfer. This shutdown behavior is
-currently specific to Distributor; it is not yet implemented for Loader.
+Both services require `OW_STORAGE_SHUTDOWN_GRACE_SECONDS`. On SIGTERM or
+Ctrl-C Distributor stops accepting connections and drains active HTTP responses.
+Loader stops accepting connections and claiming jobs, lets current work finish,
+flushes prepared archive batches, closes progress WebSockets, and waits for
+tracked receive and release operations even if their clients disconnected.
+After the service drains, its OTLP providers shut down on a blocking thread.
+Allow the service manager enough time for the configured grace period **and**
+the exporter shutdown. On expiry, work may be interrupted; Loader's durable
+queue recovers interrupted jobs on restart. A forced stop, an unavailable
+collector or an expired grace period can still lose telemetry or interrupt a
+transfer. Pending work may remain queued for the next start.
 
 When metrics are enabled on Loader, `OW_DEDUP_METRICS_SNAPSHOT_SECONDS` must
 also be configured: it controls how often the separate background task reads

@@ -389,8 +389,11 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         settings,
         main_store.clone(),
         main_s3,
-        Some(incoming),
-        Some(receiver.clone()),
+        crate::loader::dedup::service::worker::Sources {
+            incoming: Some(incoming),
+            hot: Some(receiver.clone()),
+        },
+        tokio_util::sync::CancellationToken::new(),
     ));
     let content = format!("hot worker roundtrip {}", uuid::Uuid::new_v4());
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
