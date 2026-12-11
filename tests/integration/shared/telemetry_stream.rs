@@ -107,6 +107,16 @@ async fn server_span_stays_open_until_streamed_body_finishes() {
             );
         }
         let server = spans.iter().find(|s| s.name.starts_with("GET ")).unwrap();
+        for (key, value) in [
+            ("ow.owner.type", "mod"),
+            ("ow.owner.id", "7515"),
+            ("ow.resource.id", "main"),
+        ] {
+            assert!(server
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == key && a.value.to_string() == value));
+        }
         assert_eq!(transfer.parent_span_id, server.span_context.span_id());
     }
 
@@ -172,6 +182,60 @@ async fn server_span_stays_open_until_streamed_body_finishes() {
                     .any(|v| v.key.as_str() == key && v.value.to_string() == value),
                 "missing {key}"
             );
+        }
+        spans.len()
+    };
+    let app = Router::new()
+        .route(
+            "/download/{storage_type}/{*path}",
+            get(|method: axum::http::Method| async move {
+                if method == axum::http::Method::HEAD {
+                    axum::http::StatusCode::TEMPORARY_REDIRECT
+                } else {
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            }),
+        )
+        .layer(middleware::from_fn(
+            open_workshop_storage::shared::telemetry::trace_request,
+        ));
+    for method in ["HEAD", "GET"] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri("/download/resource/mods/42/9.webp?token=not-an-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(response);
+    }
+    let before = {
+        let spans = shared_spans.lock().unwrap();
+        let requests: Vec<_> = spans[before..]
+            .iter()
+            .filter(|s| s.name.ends_with("/download/{storage_type}/{*path}"))
+            .collect();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            for (key, value) in [
+                ("ow.storage.type", "resource"),
+                ("ow.owner.type", "mod"),
+                ("ow.owner.id", "42"),
+                ("ow.resource.id", "9"),
+            ] {
+                assert!(
+                    request
+                        .attributes
+                        .iter()
+                        .any(|a| a.key.as_str() == key && a.value.to_string() == value),
+                    "missing {key}"
+                );
+            }
+            assert!(!format!("{:?}", request.attributes).contains("not-an-id"));
         }
         spans.len()
     };

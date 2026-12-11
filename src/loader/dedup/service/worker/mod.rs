@@ -13,14 +13,56 @@ fn job_attributes(job: &Job) -> Vec<KeyValue> {
     }
     .and_then(|id| uuid::Uuid::parse_str(id).ok())
     .map(|id| id.to_string());
-    vec![
+    let mut attributes = vec![
         KeyValue::new(
             "ow.storage.job.id",
             upload_id.unwrap_or_else(|| job.id.clone()),
         ),
         KeyValue::new("ow.storage.queue_job.id", job.id.clone()),
         KeyValue::new("ow.storage.operation", job.operation.clone()),
-    ]
+    ];
+    let mut identity = crate::shared::telemetry::logical_storage_attributes(&job.object_key);
+    if identity.is_empty() {
+        // A public upload first writes to a temporary key. Manager's signed
+        // claims contain the intended target before the promotion job exists.
+        // Bind the claim to this exact upload to avoid attributing unrelated
+        // temporary or migration jobs to an arbitrary object.
+        let upload = &job.attributes["upload"];
+        let job_id = uuid::Uuid::parse_str(&job.id).ok();
+        let claim_id = upload
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .and_then(|v| uuid::Uuid::parse_str(v).ok());
+        if job_id.is_some() && job_id == claim_id {
+            let target = match job.operation.as_str() {
+                "ingest" if job.object_key == format!("prepared/archive/{}", job.id) => upload
+                    .get("mod_id")
+                    .and_then(|v| v.as_u64())
+                    .filter(|id| *id != 0)
+                    .map(|id| format!("archive/mods/{id}/main.zip")),
+                "put_file" if job.object_key == format!("prepared/file/{}", job.id) => {
+                    let kind = upload.get("storage_type").and_then(|v| v.as_str());
+                    let path = upload.get("target_path").and_then(|v| v.as_str());
+                    match (kind, path) {
+                        (Some(kind @ ("resource" | "avatar")), Some(path)) => {
+                            Some(format!("{kind}/{path}"))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(target) = target {
+                let parsed = crate::shared::telemetry::logical_storage_attributes(&target);
+                if parsed.iter().any(|a| a.key.as_str() == "ow.owner.id") {
+                    identity = parsed;
+                    identity.push(KeyValue::new("ow.storage.identity.source", "upload_target"));
+                }
+            }
+        }
+    }
+    attributes.extend(identity);
+    attributes
 }
 
 #[cfg(test)]

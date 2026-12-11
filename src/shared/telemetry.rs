@@ -447,6 +447,26 @@ fn file_attributes(path: &str, expected: Option<u64>, content_type: Option<&str>
     result
 }
 
+/// Extract only business identifiers from an accepted logical storage key.
+/// Prepared uploads and physical S3 keys do not identify their eventual owner.
+pub(crate) fn logical_storage_attributes(key: &str) -> Vec<KeyValue> {
+    if !["archive/", "resource/", "avatar/"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    {
+        return Vec::new();
+    }
+    file_attributes(&format!("/download/{key}"), None, None)
+        .into_iter()
+        .filter(|attribute| {
+            matches!(
+                attribute.key.as_str(),
+                "ow.storage.type" | "ow.owner.type" | "ow.owner.id" | "ow.resource.id"
+            )
+        })
+        .collect()
+}
+
 pub async fn trace_request(req: Request<Body>, next: Next) -> Response {
     // Keep proxy-originated health checks connected on the service map, while
     // avoiding standalone traces for local probes without a trace context.
@@ -482,6 +502,11 @@ pub async fn trace_request(req: Request<Body>, next: Next) -> Response {
         KeyValue::new("url.path", path.clone()),
         KeyValue::new("url.scheme", scheme.clone()),
     ];
+    if route == "/download/{storage_type}/{*path}" {
+        if let Some(key) = path.strip_prefix("/download/") {
+            attributes.extend(logical_storage_attributes(key));
+        }
+    }
     if let Some(authority) = authority {
         attributes.push(KeyValue::new("server.address", authority.host().to_owned()));
         let port = authority

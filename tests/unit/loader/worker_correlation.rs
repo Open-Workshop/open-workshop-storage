@@ -43,3 +43,52 @@ fn promotion_retains_upload_and_its_own_queue_id() {
     ));
     assert_eq!(attribute(&malformed, "ow.storage.job.id"), promotion);
 }
+
+#[test]
+fn logical_owner_and_resource_are_attached_only_when_the_destination_identifies_them() {
+    let mut job = test_job("move_archive", "job", "prepared/archive/upload");
+    job.object_key = "archive/mods/42/main.zip".into();
+    let attributes = job_attributes(&job);
+    assert_eq!(attribute(&attributes, "ow.storage.type"), "archive");
+    assert_eq!(attribute(&attributes, "ow.owner.type"), "mod");
+    assert_eq!(attribute(&attributes, "ow.owner.id"), "42");
+    assert_eq!(attribute(&attributes, "ow.resource.id"), "main");
+
+    job.object_key = "resource/mods/42/9.webp".into();
+    let attributes = job_attributes(&job);
+    assert_eq!(attribute(&attributes, "ow.owner.id"), "42");
+    assert_eq!(attribute(&attributes, "ow.resource.id"), "9");
+
+    job.object_key = "prepared/archive/42".into();
+    assert!(!job_attributes(&job)
+        .iter()
+        .any(|a| a.key.as_str() == "ow.owner.id"));
+}
+
+#[test]
+fn prepared_upload_uses_only_its_matching_intended_target() {
+    let id = uuid::Uuid::new_v4();
+    let mut job = test_job("ingest", &id.to_string(), ".ow-incoming/upload");
+    job.object_key = format!("prepared/archive/{id}");
+    job.attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42}});
+    let attributes = job_attributes(&job);
+    assert_eq!(attribute(&attributes, "ow.owner.id"), "42");
+    assert_eq!(attribute(&attributes, "ow.resource.id"), "main");
+    assert_eq!(
+        attribute(&attributes, "ow.storage.identity.source"),
+        "upload_target"
+    );
+
+    job.operation = "put_file".into();
+    job.object_key = format!("prepared/file/{id}");
+    job.attributes = serde_json::json!({"upload":{
+        "job_id":id.to_string(), "storage_type":"resource", "target_path":"mods/42/9.webp"
+    }});
+    let attributes = job_attributes(&job);
+    assert_eq!(attribute(&attributes, "ow.owner.id"), "42");
+    assert_eq!(attribute(&attributes, "ow.resource.id"), "9");
+    job.attributes["upload"]["job_id"] = uuid::Uuid::new_v4().to_string().into();
+    assert!(!job_attributes(&job)
+        .iter()
+        .any(|a| a.key.as_str() == "ow.owner.id"));
+}

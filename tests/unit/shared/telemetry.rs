@@ -105,3 +105,16 @@ fn archive_transfer_reports_actual_format_not_legacy_key_extension() {
         .iter()
         .any(|a| a.key.as_str() == "file.extension" && a.value.to_string() == "zip"));
 }
+
+#[test]
+fn logical_storage_identity_never_assumes_prepared_upload_is_a_mod() {
+    assert!(logical_storage_attributes("prepared/archive/42").is_empty());
+    let attrs = logical_storage_attributes("archive/mods/42/main.zip");
+    assert!(attrs
+        .iter()
+        .any(|a| a.key.as_str() == "ow.owner.id" && a.value.to_string() == "42"));
+    assert!(attrs
+        .iter()
+        .any(|a| a.key.as_str() == "ow.resource.id" && a.value.to_string() == "main"));
+    assert!(!attrs.iter().any(|a| a.key.as_str() == "file.extension"));
+}

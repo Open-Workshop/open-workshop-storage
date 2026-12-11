@@ -166,6 +166,18 @@ the distinct internal queue UUID in `ow.storage.queue_job.id`. For non-promotion
 worker operations the two IDs are identical. These IDs are span attributes,
 not metric labels.
 
+Download server spans include `ow.storage.type`, `ow.owner.type`, `ow.owner.id`
+and `ow.resource.id` when a documented logical path identifies them, including
+HEAD, redirects and errors. They identify the requested target and do not by
+themselves establish that it exists or access was authorized. The transfer
+child retains the same identifiers.
+Loader job spans use the same fields for a known destination. For a temporary
+upload, they use its matching Manager upload target when available and add
+`ow.storage.identity.source=upload_target`: this is the intended destination,
+not evidence that the object has been published. A temporary job without a
+matching target does not invent an owner. In Elastic these custom fields appear
+under normalized `labels.ow_*` names, depending on the intake mapping.
+
 ## Metrics
 
 Counters count attempts since process startup. Graph rates or interval deltas,
