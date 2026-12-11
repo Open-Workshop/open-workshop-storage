@@ -81,6 +81,13 @@ stub does not model Elasticsearch index templates, privileges,
 retention or Kibana's log-source settings; those still need a real deployment
 check.
 
+A separate local test against Elasticsearch, Kibana and APM Server 9.5.7
+accepted synthetic OTLP traces, logs and metrics through the storage collector
+fragment. The matching test log was visible in the trace's Logs tab. This
+confirms the signal mapping on that test stack; it does not establish that the
+production version, API-key privileges or log-source settings match it, nor
+does it replace an end-to-end test of the deployed applications.
+
 Use signal-specific URLs provided by a trusted collector. The collector must
 have matching traces, metrics and logs receivers and pipelines to Elastic;
 enabling a URL in an application does not configure the collector. Keep
@@ -147,6 +154,26 @@ single shared Redis cache limit. Moka reports entry count and weight as estimate
 and may update them asynchronously. The
 per-archive S3 timing columns in `ow_dedup_ingest_metrics` are zero for batch
 commits; shared timings are recorded in `ow_dedup_batches`.
+
+## Kibana dashboard
+
+`config/kibana-blurhash-dashboard.ndjson` is an optional Saved Objects import
+for the unsampled Distributor metrics. Import it from **Stack Management →
+Saved Objects** after configuring the storage metrics pipeline; it is not
+installed by the application or collector. It was exported and re-imported with
+Kibana and Elasticsearch 9.5.7 using `otelcol-contrib` 0.140.1. The target
+deployment's Kibana version, ES|QL time-series support and permissions must be
+checked independently before import; older versions may not support it.
+
+The dashboard uses hourly buckets, including the incomplete current hour. Its
+100% chart compares successful unique-image outcomes; failures are excluded.
+The requests chart distinguishes batches that waited for at least one
+computation from fully cached, failed and empty batches. `INCREASE` can
+extrapolate at bucket boundaries and after gaps, so interval counts are
+approximate; do not treat them as billing or exact totals. Histogram percentiles
+are estimates. Local cache gauges are summed across processes and describe Moka
+estimates and configured limits, not Redis memory or total process RSS. Search
+and filtering follow the dashboard's selected time range.
 
 Resource requests redirected directly to S3 leave Distributor before the
 download happens. Neither duration nor bytes received by the browser are
