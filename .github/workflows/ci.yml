@@ -19,6 +19,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y p7zip-full
       - name: Verify integration test registration
         run: python3 scripts/check_test_targets.py
+      - name: Verify generated Storage dashboard
+        run: python3 scripts/build_storage_dashboard.py --check
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Lint all targets and features
