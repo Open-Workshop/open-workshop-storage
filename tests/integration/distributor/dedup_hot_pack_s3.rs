@@ -8,7 +8,14 @@ use open_workshop_storage::distributor::dedup::hot_ledger::{Ledger, RecoveryStat
 use open_workshop_storage::distributor::dedup::hot_pack::{
     read_verified, upload_new, Builder, NewPackKey, SourceRange,
 };
-use sqlx::mysql::MySqlPoolOptions;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+
+fn validate_test_database(url: &str, name: &str) -> anyhow::Result<()> {
+    let options: MySqlConnectOptions = url.parse()?;
+    anyhow::ensure!(name.starts_with("ow_dedup_") && name.ends_with("_test"));
+    anyhow::ensure!(options.get_host() == "127.0.0.1" && options.get_database() == Some(name));
+    Ok(())
+}
 
 fn isolated_store() -> anyhow::Result<object_store::aws::AmazonS3> {
     let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
@@ -85,8 +92,7 @@ async fn reservation_and_s3_objects_survive_and_recover_after_restart() -> anyho
     use std::sync::Arc;
     let db_url = std::env::var("OW_HOT_TEST_DATABASE_URL")?;
     let db_name = std::env::var("OW_HOT_TEST_DATABASE_NAME")?;
-    anyhow::ensure!(db_name.starts_with("ow_dedup_") && db_name.ends_with("_test"));
-    anyhow::ensure!(db_url.contains("@127.0.0.1:3306/"));
+    validate_test_database(&db_url, &db_name)?;
     let pool = MySqlPoolOptions::new()
         .max_connections(4)
         .connect(&db_url)
@@ -190,8 +196,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     use std::{sync::Arc, time::Duration};
     let db_url = std::env::var("OW_HOT_TEST_DATABASE_URL")?;
     let db_name = std::env::var("OW_HOT_TEST_DATABASE_NAME")?;
-    anyhow::ensure!(db_name.starts_with("ow_dedup_") && db_name.ends_with("_test"));
-    anyhow::ensure!(db_url.contains("@127.0.0.1:3306/"));
+    validate_test_database(&db_url, &db_name)?;
     let pool = MySqlPoolOptions::new()
         .max_connections(4)
         .connect(&db_url)

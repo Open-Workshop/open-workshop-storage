@@ -103,7 +103,13 @@ pub(super) async fn download(
             }
         }
     }
-    let object = match reader.catalog.whole(&key).await {
+    let object = match crate::shared::telemetry::operation(
+        "Storage: resolve resource catalog",
+        vec![],
+        reader.catalog.whole(&key),
+    )
+    .await
+    {
         Ok(Some(object)) => object,
         Ok(None) => return error(StatusCode::NOT_FOUND, "File not found"),
         Err(err) => {
@@ -112,7 +118,13 @@ pub(super) async fn download(
         }
     };
     if method == Method::HEAD {
-        let metadata = match reader.store.head(&Path::from(object.key)).await {
+        let metadata = match crate::shared::telemetry::operation(
+            "Storage: check resource in S3",
+            vec![],
+            reader.store.head(&Path::from(object.key)),
+        )
+        .await
+        {
             Ok(metadata) if metadata.size == object.size => metadata,
             Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable"),
         };
@@ -157,9 +169,12 @@ pub(super) async fn download(
                 if let Some(hit) = context.index.get(&source) {
                     if hit.entry.sha256 != object.sha256 {
                         if let Some(events) = &context.events {
-                            let _ = events.try_send(Event::Invalid(hit.pack_id));
+                            if events.try_send(Event::Invalid(hit.pack_id)).is_err() {
+                                super::observability::dropped("invalid");
+                            }
                         }
                     } else if let Ok(permit) = reader.requests.clone().try_acquire_owned() {
+                        let started = std::time::Instant::now();
                         match tokio::time::timeout(
                             context.timeout,
                             hot_pack::read_checked(
@@ -171,9 +186,19 @@ pub(super) async fn download(
                         .await
                         {
                             Ok(ReadResult::Hit(bytes)) => {
+                                super::observability::read(
+                                    "resource",
+                                    "hot",
+                                    "success",
+                                    bytes.len() as u64,
+                                    started.elapsed(),
+                                );
                                 if let Some(events) = &context.events {
-                                    let _ = events.try_send(Event::Hit(hit.pack_id));
+                                    if events.try_send(Event::Hit(hit.pack_id)).is_err() {
+                                        super::observability::dropped("hit");
+                                    }
                                 }
+                                super::observability::delivery("hot");
                                 let body = stream::once(
                                     async move { Ok::<Bytes, io::Error>(bytes) },
                                 )
@@ -199,11 +224,28 @@ pub(super) async fn download(
                                     });
                             }
                             Ok(ReadResult::Invalid) => {
+                                super::observability::read(
+                                    "resource",
+                                    "hot",
+                                    "invalid",
+                                    0,
+                                    started.elapsed(),
+                                );
                                 if let Some(events) = &context.events {
-                                    let _ = events.try_send(Event::Invalid(hit.pack_id));
+                                    if events.try_send(Event::Invalid(hit.pack_id)).is_err() {
+                                        super::observability::dropped("invalid");
+                                    }
                                 }
                             }
-                            Ok(ReadResult::Unavailable) | Err(_) => {}
+                            Ok(ReadResult::Unavailable) | Err(_) => {
+                                super::observability::read(
+                                    "resource",
+                                    "hot",
+                                    "error",
+                                    0,
+                                    started.elapsed(),
+                                );
+                            }
                         }
                     }
                 }
@@ -220,6 +262,7 @@ pub(super) async fn download(
             return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable");
         }
     };
+    super::observability::delivery("redirect_s3");
     Response::builder()
         .status(StatusCode::TEMPORARY_REDIRECT)
         .header(header::LOCATION, url)

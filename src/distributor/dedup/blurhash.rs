@@ -70,11 +70,20 @@ async fn compute(
         .await;
     outcome.read_us = started.elapsed().as_micros() as u64;
     let Ok(bytes) = bytes else {
+        super::observability::read("blurhash", "primary", "error", 0, started.elapsed());
         return outcome;
     };
     if bytes.len() as u64 != object.size {
+        super::observability::read("blurhash", "primary", "invalid", 0, started.elapsed());
         return outcome;
     }
+    super::observability::read(
+        "blurhash",
+        "primary",
+        "success",
+        bytes.len() as u64,
+        started.elapsed(),
+    );
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let encode_started = Instant::now();
@@ -112,6 +121,7 @@ pub async fn blurhashes(
     headers: HeaderMap,
     Json(payload): Json<BlurhashBatchRequest>,
 ) -> Response {
+    let request_started = Instant::now();
     if payload.paths.len() > state.config.blurhash_max_images {
         return (StatusCode::PAYLOAD_TOO_LARGE, "Too many images").into_response();
     }
@@ -231,6 +241,7 @@ pub async fn blurhashes(
         .iter()
         .filter(|(_, out)| out.source == "failed")
         .count();
+    super::observability::blurhash(local, redis, generated, failed, request_started.elapsed());
     for (name, value) in [
         ("ow.blurhash.requested", requested),
         ("ow.blurhash.unique", computed.len()),

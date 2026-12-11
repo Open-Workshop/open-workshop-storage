@@ -40,3 +40,21 @@ fn outgoing_http_attributes_include_destination_and_remove_query() {
         .iter()
         .any(|v| v.key.as_str() == "server.port" && v.value.to_string() == "7776"));
 }
+
+#[test]
+fn archive_transfer_reports_actual_format_not_legacy_key_extension() {
+    let attrs = file_attributes(
+        "/download/archive/mods/42/main.zip",
+        Some(10),
+        Some("application/zstd"),
+    );
+    assert!(attrs
+        .iter()
+        .any(|a| a.key.as_str() == "file.extension" && a.value.to_string() == "zst"));
+    assert!(attrs
+        .iter()
+        .any(|a| a.key.as_str() == "ow.transfer.format" && a.value.to_string() == "tar.zst"));
+    assert!(!attrs
+        .iter()
+        .any(|a| a.key.as_str() == "file.extension" && a.value.to_string() == "zip"));
+}

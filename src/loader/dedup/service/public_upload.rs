@@ -163,6 +163,7 @@ async fn move_archive(
     if form.job_id != upload_id.simple().to_string() && form.job_id != upload_id.to_string() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    crate::shared::telemetry::record_job_id(upload_id.to_string());
     let upload = match api.queue.get(&upload_id.to_string()).await {
         Ok(Some(job)) => job,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),

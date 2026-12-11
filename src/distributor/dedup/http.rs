@@ -199,7 +199,13 @@ pub async fn download(
     // from bypassing the reader's concurrency limit.
     let planning_reader = reader.clone();
     let prepare = async move {
-        let resolved = match planning_reader.catalog.archive(&object_key).await? {
+        let resolved = match crate::shared::telemetry::operation(
+            "Storage: resolve archive catalog",
+            vec![],
+            planning_reader.catalog.archive(&object_key),
+        )
+        .await?
+        {
             Some(archive) => archive,
             None => return Ok::<_, anyhow::Error>(None),
         };

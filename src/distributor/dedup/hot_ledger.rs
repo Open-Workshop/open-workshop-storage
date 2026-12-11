@@ -120,6 +120,20 @@ fn validate_pack(pack: &Pack) -> Result<[u8; 32], LedgerError> {
 }
 
 impl Ledger {
+    /// A snapshot of reservations, including pending and deleting packs.
+    pub(crate) async fn usage(&self) -> Result<Vec<(String, u64, u64)>, LedgerError> {
+        let rows = sqlx::query("SELECT CAST(state AS CHAR) AS state, CAST(COALESCE(SUM(reserved_bytes),0) AS UNSIGNED) AS bytes, CAST(COUNT(*) AS UNSIGNED) AS packs FROM ow_hot_cache_packs WHERE cache_id=? GROUP BY state")
+            .bind(self.cache_id.as_bytes().as_slice()).fetch_all(&self.pool).await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("state")?,
+                    row.try_get("bytes")?,
+                    row.try_get("packs")?,
+                ))
+            })
+            .collect()
+    }
     pub async fn acquire_writer(&self) -> Result<WriterLease, LedgerError> {
         let mut connection = self.pool.acquire().await?;
         connection.close_on_drop();

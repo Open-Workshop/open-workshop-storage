@@ -102,4 +102,8 @@ sudo systemctl restart open-workshop-storage-loader open-workshop-storage-distri
   collector, for example `http://127.0.0.1:14318/v1/traces` when a local tunnel is
   configured. Without it, the services run normally without exporting traces.
 - Traces use route templates and omit query strings and request bodies.
+- OTLP metrics and logs require separate signal endpoints and a collector pipeline
+  for each signal. See [OBSERVABILITY.md](OBSERVABILITY.md) for the configuration,
+  metric semantics, and direct-S3 limitations. Do not assume a traces-only
+  collector also accepts metrics or logs.
 - If you want to use Redis-backed shared state, set `REDIS_URL`; otherwise the service falls back to in-memory state.

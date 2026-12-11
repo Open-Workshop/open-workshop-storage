@@ -3,7 +3,22 @@ use axum::{body::to_bytes, http::Request};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
+use opentelemetry::global;
+use opentelemetry_sdk::{
+    error::OTelSdkResult,
+    propagation::TraceContextPropagator,
+    trace::{SdkTracerProvider, SpanData, SpanExporter},
+};
 use tower::ServiceExt;
+
+#[derive(Debug, Clone)]
+struct CaptureSpans(std::sync::Arc<std::sync::Mutex<Vec<SpanData>>>);
+impl SpanExporter for CaptureSpans {
+    async fn export(&self, spans: Vec<SpanData>) -> OTelSdkResult {
+        self.0.lock().unwrap().extend(spans);
+        Ok(())
+    }
+}
 
 fn token(id: uuid::Uuid, mod_id: u64) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -25,6 +40,13 @@ fn token(id: uuid::Uuid, mod_id: u64) -> String {
 #[tokio::test]
 #[ignore = "requires isolated local MySQL and Garage test bucket"]
 async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(CaptureSpans(captured.clone()))
+        .build();
+    global::set_tracer_provider(provider.clone());
+    global::set_text_map_propagator(TraceContextPropagator::new());
     let url = std::env::var("OW_DEDUP_TEST_DATABASE_URL")?;
     let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
     let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
@@ -224,10 +246,71 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     server.abort();
     let request = Request::post("/transfer/upload")
         .header("authorization", format!("Bearer {tok_b}"))
+        .header(
+            "traceparent",
+            "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+        )
         .header("content-length", 4)
         .body(Body::from("data"))?;
-    let result = router(public.clone()).oneshot(request).await?;
+    let result = router(public.clone())
+        .layer(axum::middleware::from_fn(
+            crate::shared::telemetry::trace_request,
+        ))
+        .oneshot(request)
+        .await?;
     assert_eq!(result.status(), StatusCode::ACCEPTED);
+    let _ = to_bytes(result.into_body(), 4096).await?;
+    for _ in 0..50 {
+        if captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|span| span.name == "Storage: upload progress")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    {
+        let spans = captured.lock().unwrap();
+        let server = spans
+            .iter()
+            .find(|span| span.name == "POST /transfer/upload")
+            .unwrap();
+        let child = spans
+            .iter()
+            .find(|span| span.name == "Storage: receive upload")
+            .unwrap();
+        assert_eq!(child.parent_span_id, server.span_context.span_id());
+        assert_eq!(
+            child.span_context.trace_id(),
+            server.span_context.trace_id()
+        );
+        assert!(
+            server
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == "ow.storage.job.id"
+                    && a.value.to_string() == b.to_string())
+        );
+        assert!(!format!("{:?}", server.attributes).contains(&tok_b));
+        let progress = spans
+            .iter()
+            .find(|span| span.name == "Storage: upload progress")
+            .unwrap();
+        assert_eq!(progress.parent_span_id, opentelemetry::SpanId::INVALID);
+        assert_ne!(
+            progress.span_context.trace_id(),
+            server.span_context.trace_id()
+        );
+        assert!(
+            progress
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == "ow.storage.job.id"
+                    && a.value.to_string() == b.to_string())
+        );
+    }
     assert!(queue.get(&b.to_string()).await?.is_some());
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(b.to_string())
@@ -240,5 +323,6 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
     receiver.release_stored(b).await?;
+    provider.shutdown()?;
     Ok(())
 }

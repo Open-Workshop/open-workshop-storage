@@ -1,0 +1,112 @@
+# Storage observability
+
+Loader and Distributor export optional OTLP/HTTP protobuf signals when the
+corresponding endpoint is explicitly configured:
+
+- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: request and operation traces.
+- `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`: counters, histograms and gauges.
+- `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`: application logs, including trace/span IDs
+  when the log was emitted inside an instrumented operation.
+
+When metrics are enabled on Loader, `OW_DEDUP_METRICS_SNAPSHOT_SECONDS` must
+also be configured: it controls how often the separate background task reads
+queue gauges from MySQL. It does not change processing or queue priorities.
+
+## Collector configurations for review
+
+`config/otel-collector-storage.fragment.yaml` is a merge fragment for the
+storage-host `otelcol-contrib` configuration: it adds a loopback OTLP/HTTP
+receiver, sends traces through the existing APM exporter, sends metrics through
+Elasticsearch's OTLP endpoint, and sends ECS-formatted logs through the
+Elasticsearch bulk exporter. It references the existing `memory_limiter`,
+`batch`, and `otlphttp/nginx` components. Do not use the fragment as a complete
+replacement for the host configuration.
+
+At the time of the read-only inspection, storage's existing collector listened
+for nginx OTLP/gRPC on `127.0.0.1:14319`; port `14320` was free. Its existing
+`14318` tunnel accepted the traces path but did not expose metrics or logs. Its
+existing Elastic API key was limited to the host-metrics data stream and could
+not write the new application data streams. The fragment therefore requires
+explicitly configured `OW_STORAGE_OTEL_LISTEN`, `OW_ELASTIC_OTLP_BASE_URL`,
+`OW_ELASTIC_URL`, `OW_ELASTIC_METRICS_API_KEY`, and `OW_ELASTIC_LOGS_API_KEY`.
+The host-specific base URLs must be confirmed again before installation.
+
+Use separate, narrowly scoped Elastic API keys. The metrics key needs
+`auto_configure` and `create_doc` for `metrics-ow_storage.otel-*`; the logs key
+needs those privileges for `logs-ow_storage-*`. The `logs-*` data stream
+template and Kibana's log-source configuration must include the resulting log
+stream. The exact mappings and log/trace links must be verified against the
+deployed Elastic version; a valid collector config alone does not prove that
+Kibana's APM log tab can find the events. ECS exporter mapping is used here for
+the top-level `trace.id`, `span.id` and `service.name` fields expected by the
+existing APM views.
+
+`config/otel-collector-base.example.yaml` is a standalone candidate for Website
+and Manager logs on base, with its own explicitly configured receiver, memory
+limit and batch settings. The base host's current collector setup and free port
+were not available for inspection; check those before deciding whether to merge
+the pipeline into an existing collector. Its logs key needs the same index
+privileges for `logs-ow_base-*`. Keep both receivers on loopback or use an
+authenticated encrypted connection. These files are preparation only and do not
+install or restart anything.
+
+Use signal-specific URLs provided by a trusted collector. The collector must
+have matching traces, metrics and logs receivers and pipelines to Elastic;
+enabling a URL in an application does not configure the collector. Keep
+authentication in the collector or the appropriate OTLP environment variables,
+not in committed configuration. OTel logs support depends on the deployed
+Elastic intake and version. If journal logs already reach Elastic, avoid
+ingesting the same application logs twice. Console logging remains enabled.
+
+Website and Manager use the same `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` for
+application log export. Their existing trace endpoint configuration remains
+separate. Their logging bridge excludes exporter/HTTP-library diagnostics to
+prevent recursive logging; those diagnostics remain in ordinary process logs.
+
+## Correlation
+
+Authenticated upload requests, Loader operations and Manager callbacks use the
+canonical UUID attribute `ow.storage.job.id`. A batch commit has an array
+`ow.storage.job.ids`; its operation is separate because a batch can contain
+multiple independent uploads. The Manager callback is an actual HTTP client
+span and transmits W3C trace context. Browser transfers, queued work and
+callbacks do not pretend to be one synchronous request: search the job ID to
+find their separate operations. No JWT, query string, or request body is added
+by the Storage tracing middleware.
+
+## Metrics
+
+Counters count attempts since process startup. Graph rates or interval deltas,
+handling process restarts; do not sum cumulative samples as independent events.
+Metrics have no job IDs or object keys as labels and do not depend on tracing
+sampling.
+Duration histograms are recorded in milliseconds, so the standard histogram
+buckets retain useful resolution for sub-second requests.
+
+| Metric | Meaning |
+| --- | --- |
+| `ow.storage.s3.reads`, `ow.storage.s3.read.bytes`, `ow.storage.s3.read.duration` | Range-read attempts, successful bytes and duration, split by `operation` (`archive`, `resource`, `blurhash`), `source` (`hot`, `primary`) and `outcome`. Successful byte shares measure bytes read by Distributor, not the percentage of user requests. |
+| `ow.storage.hot_cache.bytes`, `ow.storage.hot_cache.packs` | Reserved pack bytes and counts by `live`, `pending`, `deleting`; these are ledger reservations, not an independent S3 inventory. |
+| `ow.storage.hot_cache.capacity` | Configured hot-cache capacity. The cache worker reports the gauge at its configured flush interval. |
+| `ow.storage.hot_cache.events.dropped` | Popularity, hit or invalidation events not accepted by the bounded bookkeeping queue. |
+| `ow.storage.resource.deliveries` | Responses served from hot storage or redirected to S3. A redirect is not proof of a completed client download. |
+| `ow.blurhash.images` | Unique content outcomes per completed batch: local, Redis, computed or failed. Repeated content in a batch is counted once. |
+| `ow.blurhash.requests`, `ow.blurhash.request.duration` | Completed batches, split into computed, failed without a successful computation, all cached, or empty. `computed` means at least one hash was computed and the response waited for the batch. |
+| `ow.storage.loader.claims` | Claimed job attempts by operation, including retries. |
+| `ow.storage.loader.queue.jobs` | Current durable worker queue depth by `queued` or `running` state. |
+| `ow.storage.loader.hot_queue.files`, `ow.storage.loader.hot_queue.bytes` | Incoming upload tickets and their requested sizes, by `waiting`, `reserved` or `stored` state. Waiting bytes are not reserved in S3. |
+| `ow.storage.loader.hot_queue.max_files`, `ow.storage.loader.hot_queue.max_bytes` | Configured limits applying to the combined `reserved` and `stored` states. |
+| `ow.storage.loader.prepared`, `ow.storage.loader.source.bytes`, `ow.storage.loader.staged.bytes`, `ow.storage.loader.prepare.duration` | Completed archive preparation attempts. Staged bytes are not committed physical S3 bytes and retries can be counted again. |
+| `ow.storage.loader.callbacks` | Attempts to notify Manager and acknowledge delivery, by outcome. |
+
+The legacy BlurHash dashboard uses trace attributes. Its span name and
+unique-image semantics changed with the new implementation; check saved
+filters and use the new counters for unsampled interval statistics. The
+per-archive S3 timing columns in `ow_dedup_ingest_metrics` are zero for batch
+commits; shared timings are recorded in `ow_dedup_batches`.
+
+Resource requests redirected directly to S3 leave Distributor before the
+download happens. Neither duration nor bytes received by the browser are
+available from that Distributor trace. For proxied streams,
+`ow.transfer.bytes_sent` measures bytes yielded to the HTTP server on the
+Storage-to-Nginx leg, not bytes acknowledged by the client.

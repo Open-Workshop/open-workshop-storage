@@ -1,0 +1,42 @@
+# Merge this fragment into the existing storage-host collector configuration.
+# It is not a standalone collector configuration. No secrets belong here.
+# Existing components referenced below: memory_limiter, batch, otlphttp/nginx.
+receivers:
+  otlp/owstorage:
+    protocols:
+      http:
+        endpoint: ${env:OW_STORAGE_OTEL_LISTEN}
+
+processors:
+  resource/owstorage-metrics:
+    attributes:
+      - key: data_stream.dataset
+        value: ow_storage
+        action: upsert
+
+exporters:
+  otlphttp/owstorage-metrics:
+    endpoint: ${env:OW_ELASTIC_OTLP_BASE_URL}
+    headers:
+      Authorization: "ApiKey ${env:OW_ELASTIC_METRICS_API_KEY}"
+  elasticsearch/owstorage-logs:
+    endpoint: ${env:OW_ELASTIC_URL}
+    api_key: ${env:OW_ELASTIC_LOGS_API_KEY}
+    mapping:
+      mode: ecs
+    logs_index: logs-ow_storage-default
+
+service:
+  pipelines:
+    traces/owstorage:
+      receivers: [otlp/owstorage]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/nginx]
+    metrics/owstorage:
+      receivers: [otlp/owstorage]
+      processors: [memory_limiter, resource/owstorage-metrics, batch]
+      exporters: [otlphttp/owstorage-metrics]
+    logs/owstorage:
+      receivers: [otlp/owstorage]
+      processors: [memory_limiter, batch]
+      exporters: [elasticsearch/owstorage-logs]

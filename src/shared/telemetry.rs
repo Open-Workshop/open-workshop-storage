@@ -9,9 +9,12 @@ use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::{FutureExt, SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::logs::SdkLoggerProvider;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tracing::Instrument;
@@ -27,20 +30,57 @@ impl Extractor for Headers<'_> {
     }
 }
 
-pub fn init(service: &'static str) -> Option<SdkTracerProvider> {
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok()?;
-    let exporter = match opentelemetry_otlp::SpanExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint)
-        .with_timeout(std::time::Duration::from_secs(3))
-        .build()
-    {
-        Ok(exporter) => exporter,
-        Err(error) => {
-            tracing::warn!(%error, "failed to initialize OpenTelemetry exporter");
-            return None;
-        }
+pub struct Providers {
+    trace: Option<SdkTracerProvider>,
+    metrics: Option<SdkMeterProvider>,
+    logs: Option<SdkLoggerProvider>,
+}
+
+/// Send application events to OTLP as well as the existing console output.
+/// Filtering the bridge prevents exporter/HTTP client diagnostics from being
+/// recursively exported by the exporter itself.
+pub fn init_logging(logs: Option<&SdkLoggerProvider>) -> anyhow::Result<()> {
+    use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+    use tracing_subscriber::{
+        filter::Targets, layer::SubscriberExt, util::SubscriberInitExt, Layer,
     };
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .map_err(|error| anyhow::anyhow!("RUST_LOG must be configured: {error}"))?;
+    let otel = logs.map(|provider| {
+        OpenTelemetryTracingBridge::new(provider).with_filter(
+            Targets::new()
+                .with_target("open_workshop_storage", tracing::Level::TRACE)
+                .with_target("loader", tracing::Level::TRACE)
+                .with_target("distributor", tracing::Level::TRACE),
+        )
+    });
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(otel)
+        .try_init();
+    Ok(())
+}
+
+impl Providers {
+    pub fn shutdown(self) -> anyhow::Result<()> {
+        // Attempt every flush even if one signal's exporter has failed.
+        let trace = self.trace.map(|provider| provider.shutdown()).transpose();
+        let metrics = self.metrics.map(|provider| provider.shutdown()).transpose();
+        let logs = self.logs.map(|provider| provider.shutdown()).transpose();
+        trace?;
+        metrics?;
+        logs?;
+        Ok(())
+    }
+
+    pub fn logs(&self) -> Option<&SdkLoggerProvider> {
+        self.logs.as_ref()
+    }
+}
+
+pub fn init(service: &'static str) -> Option<Providers> {
     let resource = Resource::builder()
         .with_attributes([
             KeyValue::new("service.name", service),
@@ -51,13 +91,83 @@ pub fn init(service: &'static str) -> Option<SdkTracerProvider> {
             KeyValue::new("process.pid", i64::from(std::process::id())),
         ])
         .build();
-    let provider = SdkTracerProvider::builder()
-        .with_resource(resource)
-        .with_batch_exporter(exporter)
-        .build();
-    global::set_text_map_propagator(TraceContextPropagator::new());
-    global::set_tracer_provider(provider.clone());
-    Some(provider)
+    let trace = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        .ok()
+        .and_then(|endpoint| {
+            match opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(std::time::Duration::from_secs(3))
+                .build()
+            {
+                Ok(exporter) => {
+                    let provider = SdkTracerProvider::builder()
+                        .with_resource(resource.clone())
+                        .with_batch_exporter(exporter)
+                        .build();
+                    global::set_text_map_propagator(TraceContextPropagator::new());
+                    global::set_tracer_provider(provider.clone());
+                    Some(provider)
+                }
+                Err(error) => {
+                    eprintln!("failed to initialize OpenTelemetry traces: {error}");
+                    None
+                }
+            }
+        });
+    let metrics = std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .ok()
+        .and_then(|endpoint| {
+            match opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(std::time::Duration::from_secs(3))
+                .build()
+            {
+                Ok(exporter) => {
+                    let provider = SdkMeterProvider::builder()
+                        .with_resource(resource.clone())
+                        .with_periodic_exporter(exporter)
+                        .build();
+                    global::set_meter_provider(provider.clone());
+                    Some(provider)
+                }
+                Err(error) => {
+                    eprintln!("failed to initialize OpenTelemetry metrics: {error}");
+                    None
+                }
+            }
+        });
+    let logs = std::env::var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        .ok()
+        .and_then(|endpoint| {
+            match opentelemetry_otlp::LogExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(std::time::Duration::from_secs(3))
+                .build()
+            {
+                Ok(exporter) => Some(
+                    SdkLoggerProvider::builder()
+                        .with_resource(resource)
+                        .with_batch_exporter(exporter)
+                        .build(),
+                ),
+                Err(error) => {
+                    eprintln!("failed to initialize OpenTelemetry logs: {error}");
+                    None
+                }
+            }
+        });
+    if trace.is_some() || metrics.is_some() || logs.is_some() {
+        Some(Providers {
+            trace,
+            metrics,
+            logs,
+        })
+    } else {
+        None
+    }
 }
 
 /// Standard client attributes, excluding URL credentials and query parameters.
@@ -85,6 +195,36 @@ pub fn client_http_attributes(uri: &Uri) -> Vec<KeyValue> {
         ));
     }
     attributes
+}
+
+/// A separate asynchronous business operation, correlated by bounded attributes.
+/// Do not attach a context across an await: futures can move between threads.
+pub async fn operation<T, E>(
+    name: &'static str,
+    attributes: Vec<KeyValue>,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let tracer = global::tracer("open-workshop-storage.operations");
+    let span = tracer
+        .span_builder(name)
+        .with_attributes(attributes)
+        .start(&tracer);
+    let context = Context::current_with_span(span);
+    let span_context = context.span().span_context().clone();
+    let scope = tracing::info_span!("operation", trace_id=%span_context.trace_id(), span_id=%span_context.span_id());
+    let result = future.with_context(context.clone()).instrument(scope).await;
+    if result.is_err() {
+        context.span().set_status(Status::error("operation failed"));
+    }
+    context.span().end();
+    result
+}
+
+/// Call only after authenticating the operation and validating the ID.
+pub fn record_job_id(id: String) {
+    Context::current()
+        .span()
+        .set_attribute(KeyValue::new("ow.storage.job.id", id));
 }
 
 /// Keep the server span open until Hyper has consumed or dropped the body.
@@ -147,6 +287,10 @@ impl HttpBody for TracedBody {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let context = self.context.clone();
+        let scope = self.log_scope.clone();
+        let _context = context.map(Context::attach);
+        let _scope = scope.enter();
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         match &result {
             Poll::Ready(Some(Ok(frame))) => {
@@ -205,7 +349,14 @@ fn file_attributes(path: &str, expected: Option<u64>, content_type: Option<&str>
     }
     let filename = parts.last().copied().unwrap_or("");
     if let Some((stem, ext)) = filename.rsplit_once('.') {
-        if !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if parts[1] == "archive" && content_type == Some("application/zstd") {
+            // Legacy logical keys can end in .zip although the response is tar.zst.
+            result.push(KeyValue::new("file.extension", "zst"));
+            result.push(KeyValue::new("ow.transfer.format", "tar.zst"));
+        } else if !ext.is_empty()
+            && ext.len() <= 12
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
             result.push(KeyValue::new("file.extension", ext.to_ascii_lowercase()));
         }
         if parts.len() == 5

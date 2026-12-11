@@ -1,10 +1,19 @@
 //! Opt-in delivery of upload outcomes to Manager.
 use super::*;
 use crate::loader::dedup::queue::JobNotification;
-use crate::shared::{auth, config::AppConfig, http_client::build_hyper_client};
+use crate::shared::{
+    access_client::TraceHeaders, auth, config::AppConfig, http_client::build_hyper_client,
+    telemetry,
+};
 use axum::http::{header, Request, Uri};
 use bytes::Bytes;
 use http_body_util::Full;
+use opentelemetry::{
+    global,
+    trace::{FutureExt, SpanKind, Status, TraceContextExt, Tracer},
+    Context, KeyValue,
+};
+use tracing::Instrument;
 
 pub(super) struct Sender {
     queue: Queue,
@@ -204,33 +213,7 @@ impl Sender {
     }
 
     async fn send_callback(&self, value: &serde_json::Value) -> anyhow::Result<()> {
-        let payload = value
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("invalid callback payload"))?;
-        let token = auth::encode_transfer_jwt(
-            &self.config,
-            payload,
-            "manager",
-            self.config.transfer_callback_ttl_seconds,
-        )
-        .ok_or_else(|| anyhow::anyhow!("callback signing failed"))?;
-        let request = Request::post(self.uri.clone())
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(value)?)))?;
-        let timeout = self
-            .config
-            .transfer_callback_timeout_seconds
-            .ok_or_else(|| anyhow::anyhow!("TRANSFER_CALLBACK_TIMEOUT_SECONDS is required"))?;
-        let response = tokio::time::timeout(
-            Duration::from_secs_f64(timeout),
-            build_hyper_client().request(request),
-        )
-        .await??;
-        if !response.status().is_success() {
-            anyhow::bail!("manager callback returned {}", response.status());
-        }
-        Ok(())
+        send_callback(&self.config, &self.uri, value).await
     }
 
     async fn finish_delivery(
@@ -274,9 +257,15 @@ impl Sender {
                 Ok(events) => {
                     for event in events {
                         cursor.clone_from(&event.id);
-                        if let Err(error) = self.deliver(&event).await {
-                            tracing::warn!(job_id=%event.id, %error, "manager callback deferred");
-                        }
+                        let attributes = vec![KeyValue::new("ow.storage.job.id", event.id.clone())];
+                        let _ = telemetry::operation("Storage: notify Manager", attributes, async {
+                            let result = self.deliver(&event).await;
+                            if let Err(error) = &result {
+                                tracing::warn!(job_id=%event.id, %error, "manager callback deferred");
+                            }
+                            super::observability::callback(result.is_ok());
+                            result
+                        }).await;
                     }
                 }
                 Err(error) => {
@@ -286,6 +275,87 @@ impl Sender {
             }
         }
     }
+}
+
+async fn send_callback(
+    config: &AppConfig,
+    uri: &Uri,
+    value: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let tracer = global::tracer("open-workshop-storage.loader.callback");
+    let mut attributes = telemetry::client_http_attributes(uri);
+    attributes.push(KeyValue::new("http.request.method", "POST"));
+    attributes.push(KeyValue::new(
+        "http.route",
+        "/internal/storage/transfer-completions",
+    ));
+    if let Some(id) = value
+        .get("job_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    {
+        attributes.push(KeyValue::new("ow.storage.job.id", id.to_string()));
+    }
+    let span = tracer
+        .span_builder("POST /internal/storage/transfer-completions")
+        .with_kind(SpanKind::Client)
+        .with_attributes(attributes)
+        .start(&tracer);
+    let context = Context::current_with_span(span);
+    let span_context = context.span().span_context().clone();
+    let scope = tracing::info_span!("manager_callback", trace_id=%span_context.trace_id(), span_id=%span_context.span_id());
+    let result = send_callback_inner(config, uri, value, &context)
+        .with_context(context.clone())
+        .instrument(scope)
+        .await;
+    if result.is_err() {
+        context
+            .span()
+            .set_status(Status::error("manager callback failed"));
+    }
+    context.span().end();
+    result
+}
+
+async fn send_callback_inner(
+    config: &AppConfig,
+    uri: &Uri,
+    value: &serde_json::Value,
+    context: &Context,
+) -> anyhow::Result<()> {
+    let payload = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("invalid callback payload"))?;
+    let token = auth::encode_transfer_jwt(
+        config,
+        payload,
+        "manager",
+        config.transfer_callback_ttl_seconds,
+    )
+    .ok_or_else(|| anyhow::anyhow!("callback signing failed"))?;
+    let mut request = Request::post(uri.clone())
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(value)?)))?;
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(context, &mut TraceHeaders(request.headers_mut()));
+    });
+    let timeout = config
+        .transfer_callback_timeout_seconds
+        .ok_or_else(|| anyhow::anyhow!("TRANSFER_CALLBACK_TIMEOUT_SECONDS is required"))?;
+    let response = tokio::time::timeout(
+        Duration::from_secs_f64(timeout),
+        build_hyper_client().request(request),
+    )
+    .await??;
+    context.span().set_attribute(KeyValue::new(
+        "http.response.status_code",
+        i64::from(response.status().as_u16()),
+    ));
+    if !response.status().is_success() {
+        anyhow::bail!("manager callback returned {}", response.status());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

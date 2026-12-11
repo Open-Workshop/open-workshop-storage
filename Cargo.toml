@@ -51,9 +51,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-opentelemetry = { version = "0.33", features = ["trace"] }
-opentelemetry_sdk = { version = "0.33", features = ["trace"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+opentelemetry = { version = "0.33", features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client"] }
+opentelemetry-appender-tracing = "0.33"
 serde_urlencoded = "0.7"
 utoipa = { version = "6.0.0", features = ["axum_extras", "openapi_extensions"] }
 utoipa-swagger-ui = "10.0.2"
@@ -61,6 +62,23 @@ utoipa-swagger-ui = "10.0.2"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
+
+[[test]]
+name = "telemetry_stream_context"
+path = "tests/integration/shared/telemetry_stream_context.rs"
+
+[[test]]
+name = "telemetry_logs"
+path = "tests/integration/shared/telemetry_logs.rs"
+
+[[test]]
+name = "telemetry_metrics"
+path = "tests/integration/distributor/telemetry_metrics.rs"
+required-features = ["dedup-storage"]
+
+[[test]]
+name = "telemetry_otlp"
+path = "tests/integration/shared/telemetry_otlp.rs"
 
 [[bin]]
 name = "dedup_prepare_local"

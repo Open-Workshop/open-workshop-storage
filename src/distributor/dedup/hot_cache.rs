@@ -174,7 +174,9 @@ impl HotCache {
     }
 
     pub fn observe(&self, source: SourceRange) {
-        let _ = self.events.try_send(Event::Observe(source));
+        if self.events.try_send(Event::Observe(source)).is_err() {
+            super::observability::dropped("observe");
+        }
     }
 }
 
@@ -446,7 +448,20 @@ impl Worker {
                     Some(Event::Invalid(id)) => self.discard_invalid(id).await.map(|()| false),
                     None => { self.flush_hits().await?; self.flush().await?; Ok(true) }
                 },
-                _ = timer.tick() => async { self.ensure_lease().await?; self.flush_hits().await?; self.recover().await?; self.flush().await?; Ok(false) }.await
+                _ = timer.tick() => async {
+                    self.ensure_lease().await?;
+                    self.flush_hits().await?;
+                    self.recover().await?;
+                    self.flush().await?;
+                    if std::env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some() {
+                        match tokio::time::timeout(Duration::from_secs(self.settings.request_timeout_seconds), self.ledger.usage()).await {
+                            Ok(Ok(states)) => super::observability::hot_usage(self.settings.max_bytes, &states),
+                            Ok(Err(error)) => tracing::warn!(%error, "hot cache metrics unavailable"),
+                            Err(_) => tracing::warn!("hot cache metrics timed out"),
+                        }
+                    }
+                    Ok(false)
+                }.await
             };
             match outcome {
                 Ok(true) => return Ok(()),

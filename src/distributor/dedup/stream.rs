@@ -7,6 +7,7 @@ use axum::body::Body;
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
 use object_store::{path::Path, ObjectStore, ObjectStoreExt};
+use opentelemetry::KeyValue;
 
 use crate::distributor::dedup::hot_events::Event;
 use crate::distributor::dedup::hot_pack::{self, Index, ReadResult};
@@ -37,16 +38,31 @@ async fn cold_range(
     start: u64,
     end: u64,
 ) -> Result<Bytes, io::Error> {
-    let bytes = store
-        .get_range(&Path::from(key), start..end)
-        .await
-        .map_err(|error| io::Error::other(format!("S3 archive range read failed: {error}")))?;
+    let started = std::time::Instant::now();
+    let result = store.get_range(&Path::from(key), start..end).await;
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            super::observability::read("archive", "primary", "error", 0, started.elapsed());
+            return Err(io::Error::other(format!(
+                "S3 archive range read failed: {error}"
+            )));
+        }
+    };
     if bytes.len() as u64 != end - start {
+        super::observability::read("archive", "primary", "invalid", 0, started.elapsed());
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "S3 returned an incomplete archive range",
         ));
     }
+    super::observability::read(
+        "archive",
+        "primary",
+        "success",
+        bytes.len() as u64,
+        started.elapsed(),
+    );
     Ok(bytes)
 }
 
@@ -71,6 +87,7 @@ async fn read_range(
                 if offset < cursor || hit_end > end {
                     continue;
                 }
+                let started = std::time::Instant::now();
                 let bytes = match tokio::time::timeout(
                     timeout,
                     hot_pack::read_checked(hot_store, &hit.pack_key, &hit.entry),
@@ -78,20 +95,41 @@ async fn read_range(
                 .await
                 {
                     Ok(ReadResult::Hit(bytes)) => {
+                        super::observability::read(
+                            "archive",
+                            "hot",
+                            "success",
+                            bytes.len() as u64,
+                            started.elapsed(),
+                        );
                         if let Some(events) = events {
-                            let _ = events.try_send(Event::Hit(hit.pack_id));
+                            if events.try_send(Event::Hit(hit.pack_id)).is_err() {
+                                super::observability::dropped("hit");
+                            }
                         }
                         bytes
                     }
                     Ok(ReadResult::Invalid) => {
+                        super::observability::read(
+                            "archive",
+                            "hot",
+                            "invalid",
+                            0,
+                            started.elapsed(),
+                        );
                         if let Some(events) = events {
-                            let _ = events.try_send(Event::Invalid(hit.pack_id));
+                            if events.try_send(Event::Invalid(hit.pack_id)).is_err() {
+                                super::observability::dropped("invalid");
+                            }
                         }
                         continue;
                     }
                     // A store-wide failure should cost at most one timeout per
                     // cold range, not one timeout for each cached chunk.
-                    Ok(ReadResult::Unavailable) | Err(_) => break,
+                    Ok(ReadResult::Unavailable) | Err(_) => {
+                        super::observability::read("archive", "hot", "error", 0, started.elapsed());
+                        break;
+                    }
                 };
                 if cursor < offset {
                     result.extend_from_slice(&cold_range(store, key, cursor, offset).await?);
@@ -155,19 +193,26 @@ pub fn body_with_hot_context(
                 let bytes = match segment {
                     Segment::Inline(bytes) => bytes,
                     Segment::Range { key, start, length } => {
-                        read_range(
-                            store.as_ref(),
-                            hot.as_ref().map(|h| {
-                                (
-                                    h.store.as_ref(),
-                                    h.index.as_ref(),
-                                    h.events.as_ref(),
-                                    h.timeout,
-                                )
-                            }),
-                            &key,
-                            start,
-                            length,
+                        crate::shared::telemetry::operation(
+                            "Storage: read archive range",
+                            vec![KeyValue::new(
+                                "ow.storage.read.range_bytes",
+                                i64::try_from(length).unwrap_or(i64::MAX),
+                            )],
+                            read_range(
+                                store.as_ref(),
+                                hot.as_ref().map(|h| {
+                                    (
+                                        h.store.as_ref(),
+                                        h.index.as_ref(),
+                                        h.events.as_ref(),
+                                        h.timeout,
+                                    )
+                                }),
+                                &key,
+                                start,
+                                length,
+                            ),
                         )
                         .await?
                     }

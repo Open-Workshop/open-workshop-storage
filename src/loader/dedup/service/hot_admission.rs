@@ -42,6 +42,25 @@ pub enum AdmissionStatus {
 }
 
 impl HotAdmission {
+    /// State counts and reserved sizes for monitoring; released tombstones do
+    /// not occupy a place in the active queue.
+    pub(super) async fn metrics_snapshot(&self) -> anyhow::Result<(u64, u64, [(u64, u64); 3])> {
+        let rows = sqlx::query("SELECT CAST(state AS CHAR) AS state, CAST(COUNT(*) AS UNSIGNED) AS files, CAST(COALESCE(SUM(size_bytes),0) AS UNSIGNED) AS bytes FROM ow_hot_admission WHERE state IN ('waiting','reserved','stored') GROUP BY state")
+            .fetch_all(&self.pool).await?;
+        let mut states = [(0, 0); 3];
+        for row in rows {
+            let state: String = row.try_get("state")?;
+            let index = match state.as_str() {
+                "waiting" => 0,
+                "reserved" => 1,
+                "stored" => 2,
+                _ => continue,
+            };
+            states[index] = (row.try_get("files")?, row.try_get("bytes")?);
+        }
+        Ok((self.max_files, self.max_bytes, states))
+    }
+
     /// Call only for the already validated, dedicated dedup database.
     pub async fn open(
         pool: MySqlPool,

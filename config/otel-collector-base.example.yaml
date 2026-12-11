@@ -1,0 +1,32 @@
+# Standalone example for Manager and Website logs on base.
+# Inspect existing collectors, ports and credentials before choosing whether to
+# run this separately or merge its pipeline. All values below are explicit.
+receivers:
+  otlp/owbase:
+    protocols:
+      http:
+        endpoint: ${env:OW_BASE_OTEL_LISTEN}
+
+processors:
+  memory_limiter/owbase:
+    check_interval: ${env:OW_BASE_OTEL_MEMORY_CHECK_INTERVAL}
+    limit_mib: ${env:OW_BASE_OTEL_MEMORY_LIMIT_MIB}
+    spike_limit_mib: ${env:OW_BASE_OTEL_MEMORY_SPIKE_MIB}
+  batch/owbase:
+    timeout: ${env:OW_BASE_OTEL_BATCH_TIMEOUT}
+    send_batch_size: ${env:OW_BASE_OTEL_BATCH_SIZE}
+
+exporters:
+  elasticsearch/owbase-logs:
+    endpoint: ${env:OW_ELASTIC_URL}
+    api_key: ${env:OW_ELASTIC_LOGS_API_KEY}
+    mapping:
+      mode: ecs
+    logs_index: logs-ow_base-default
+
+service:
+  pipelines:
+    logs/owbase:
+      receivers: [otlp/owbase]
+      processors: [memory_limiter/owbase, batch/owbase]
+      exporters: [elasticsearch/owbase-logs]

@@ -1,4 +1,5 @@
 use super::*;
+use opentelemetry::{trace::FutureExt, Context, KeyValue};
 
 #[derive(Clone)]
 struct Api {
@@ -120,7 +121,17 @@ async fn delete_incoming(
     };
     // Keep the entire release alive even when the HTTP client disconnects.
     // A crash leaves a durable `deleting` tombstone and the same call retries.
-    match tokio::spawn(async move { incoming.release(&api.queue, id).await }).await {
+    let parent = Context::current();
+    match tokio::spawn(
+        crate::shared::telemetry::operation(
+            "Storage: release incoming upload",
+            vec![KeyValue::new("ow.storage.job.id", id.to_string())],
+            async move { incoming.release(&api.queue, id).await },
+        )
+        .with_context(parent),
+    )
+    .await
+    {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(error)) => incoming_error(error),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

@@ -8,6 +8,53 @@ use axum::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
+async fn callback_transmits_trace_context_without_exposing_credentials() -> anyhow::Result<()> {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new().route(
+        "/callback",
+        post(move |headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                if let Some(tx) = tx.lock().await.take() {
+                    let _ = tx.send(headers.get("traceparent").cloned());
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let provider = SdkTracerProvider::builder().build();
+    let span = provider.tracer("callback-test").start("loader callback");
+    let context = Context::current_with_span(span);
+    let trace_id = context.span().span_context().trace_id().to_string();
+    let mut config = AppConfig::for_test();
+    config.transfer_jwt_secret = Some("test-secret".into());
+    let uri = format!("http://{address}/callback").parse()?;
+    send_callback_inner(
+        &config,
+        &uri,
+        &serde_json::json!({"job_id":"test"}),
+        &context,
+    )
+    .await?;
+    let header = rx
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("traceparent missing"))?;
+    assert!(header.to_str()?.starts_with(&format!("00-{trace_id}-")));
+    context.span().end();
+    provider.shutdown()?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");

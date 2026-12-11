@@ -12,6 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use opentelemetry::{trace::FutureExt, Context, KeyValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -63,6 +64,7 @@ async fn abandon(State(api): State<HotPublic>, axum::Form(data): axum::Form<Aban
     let Ok(id) = uuid::Uuid::parse_str(&data.job_id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    crate::shared::telemetry::record_job_id(id.to_string());
     match api.admission.retire_abandoned(id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::CONFLICT.into_response(),
@@ -137,6 +139,7 @@ async fn prepare(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
+    crate::shared::telemetry::record_job_id(claims.id.to_string());
     if !valid_size(&api, &claims, data.size) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -305,6 +308,7 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
+    crate::shared::telemetry::record_job_id(claims.id.to_string());
     let size = match request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -346,12 +350,20 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
         Ok(Some(AdmissionStatus::Reserved)) => {
             let receiver = api.receiver.clone();
             let id = claims.id;
+            let parent = Context::current();
             // Continue reconciliation even if the HTTP response future is dropped.
-            let task = tokio::spawn(async move {
-                receiver
-                    .receive(id, binding, size, request.into_body())
-                    .await
-            });
+            let task = tokio::spawn(
+                crate::shared::telemetry::operation(
+                    "Storage: receive upload",
+                    vec![KeyValue::new("ow.storage.job.id", id.to_string())],
+                    async move {
+                        receiver
+                            .receive(id, binding, size, request.into_body())
+                            .await
+                    },
+                )
+                .with_context(parent),
+            );
             match task.await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
@@ -397,13 +409,26 @@ async fn websocket(
     if claims.external_id != job_id {
         return StatusCode::FORBIDDEN.into_response();
     }
+    crate::shared::telemetry::record_job_id(claims.id.to_string());
     let binding = match binding(&claims) {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     match api.admission.status(claims.id, binding).await {
         Ok(Some(_)) => ws
-            .on_upgrade(move |socket| watch(socket, api, claims, binding))
+            .on_upgrade(move |socket| async move {
+                let id = claims.id.to_string();
+                let _ = crate::shared::telemetry::operation(
+                    "Storage: upload progress",
+                    vec![KeyValue::new("ow.storage.job.id", id)],
+                    async move {
+                        watch(socket, api, claims, binding).await;
+                        Ok::<_, std::convert::Infallible>(())
+                    },
+                )
+                .with_context(Context::new())
+                .await;
+            })
             .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

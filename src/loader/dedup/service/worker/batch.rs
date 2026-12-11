@@ -26,34 +26,50 @@ pub(super) async fn flush_staged(
     if pending.is_empty() {
         return Ok(false);
     }
-    let result = if pending.len() == 1 {
-        let item = &mut pending[0];
-        commit_archive(
-            worker,
-            store,
-            &item.job,
-            &item.prepared.manifest,
-            item.prepared.source_sha,
-            item.prepared.source_bytes,
-            &mut item.prepared.spool,
-            pack_limit,
-            &item.prepared.metrics,
-        )
-        .await
-    } else {
-        let mut items: Vec<_> = pending
-            .iter_mut()
-            .map(|item| BatchItem {
-                job: &item.job,
-                manifest: &item.prepared.manifest,
-                source_sha256: item.prepared.source_sha,
-                source_bytes: item.prepared.source_bytes,
-                spool: &mut item.prepared.spool,
-                metrics: &item.prepared.metrics,
-            })
-            .collect();
-        commit_batch(worker, store, &mut items, pack_limit).await
-    };
+    let attributes = vec![
+        KeyValue::new("ow.storage.batch.jobs", pending.len() as i64),
+        KeyValue::new(
+            "ow.storage.job.ids",
+            opentelemetry::Value::Array(opentelemetry::Array::String(
+                pending
+                    .iter()
+                    .map(|item| item.job.id.clone().into())
+                    .collect(),
+            )),
+        ),
+    ];
+    let result =
+        crate::shared::telemetry::operation("Storage: commit archive batch", attributes, async {
+            if pending.len() == 1 {
+                let item = &mut pending[0];
+                commit_archive(
+                    worker,
+                    store,
+                    &item.job,
+                    &item.prepared.manifest,
+                    item.prepared.source_sha,
+                    item.prepared.source_bytes,
+                    &mut item.prepared.spool,
+                    pack_limit,
+                    &item.prepared.metrics,
+                )
+                .await
+            } else {
+                let mut items: Vec<_> = pending
+                    .iter_mut()
+                    .map(|item| BatchItem {
+                        job: &item.job,
+                        manifest: &item.prepared.manifest,
+                        source_sha256: item.prepared.source_sha,
+                        source_bytes: item.prepared.source_bytes,
+                        spool: &mut item.prepared.spool,
+                        metrics: &item.prepared.metrics,
+                    })
+                    .collect();
+                commit_batch(worker, store, &mut items, pack_limit).await
+            }
+        })
+        .await;
     match result {
         Ok(()) => {
             tracing::info!(jobs = pending.len(), "dedup batch complete");

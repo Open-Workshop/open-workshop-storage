@@ -95,6 +95,7 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     assert_eq!(&pending[0].object_key, winner.path());
     assert_eq!(pending[0].bytes, 6);
     assert_eq!(pending[0].state, RecoveryState::Pending);
+    assert_eq!(a.usage().await?, vec![("pending".to_owned(), 6, 1)]);
     assert!(a.recovery_ready(3600, 10).await?.is_empty());
     assert!(matches!(
         a.reserve(winner, 5).await,
@@ -118,6 +119,7 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     ));
     assert_eq!(a.recovery_batch(1).await?[0].state, RecoveryState::Pending);
     assert!(a.publish(winner.id(), &pack).await?);
+    assert_eq!(a.usage().await?, vec![("live".to_owned(), 6, 1)]);
     assert!(a.publish(winner.id(), &pack).await?);
     let index = a.load_index(1, 1).await?;
     let restored = &index.by_object["cold/pack"][&10];
@@ -131,6 +133,7 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     ));
     assert!(!a.release_after_delete(winner.id()).await?);
     assert!(a.mark_deleting(winner.id()).await?);
+    assert_eq!(a.usage().await?, vec![("deleting".to_owned(), 6, 1)]);
     assert!(a.mark_deleting(winner.id()).await?);
     assert_eq!(a.recovery_ready(3600, 10).await?[0].id, winner.id());
     assert!(a.load_index(1, 1).await?.by_object.is_empty());

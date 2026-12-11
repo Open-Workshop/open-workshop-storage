@@ -46,6 +46,7 @@ pub mod hot_queue_config;
 pub mod hot_receive;
 pub mod hot_uploads;
 mod incoming;
+mod observability;
 mod public_upload;
 mod settings;
 mod worker;
@@ -75,7 +76,38 @@ fn validate_private_socket_parent(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn metrics_snapshot_interval(
+    endpoint: Option<&str>,
+    configured: Option<&str>,
+) -> anyhow::Result<Option<Duration>> {
+    if endpoint.is_none_or(str::is_empty) {
+        return Ok(None);
+    }
+    let value: u64 = configured
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "OW_DEDUP_METRICS_SNAPSHOT_SECONDS must be configured when exporting metrics"
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            anyhow::anyhow!("OW_DEDUP_METRICS_SNAPSHOT_SECONDS must be a positive integer")
+        })?;
+    if !(1..=86_400).contains(&value) {
+        anyhow::bail!("OW_DEDUP_METRICS_SNAPSHOT_SECONDS must be between 1 and 86400");
+    }
+    Ok(Some(Duration::from_secs(value)))
+}
+
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
+    let metrics_interval = metrics_snapshot_interval(
+        std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+            .ok()
+            .as_deref(),
+        std::env::var("OW_DEDUP_METRICS_SNAPSHOT_SECONDS")
+            .ok()
+            .as_deref(),
+    )?;
     // Protect the private staging directory across databases or accidental
     // second processes before removing only files that this Loader can create.
     let staging_lock = std::fs::OpenOptions::new()
@@ -253,6 +285,8 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         None
     };
     let recovery = hot_public.clone();
+    let metrics_queue = queue.clone();
+    let metrics_admission = hot_public.as_ref().map(|public| public.admission.clone());
     let public = match (hot_public, public_listen) {
         (Some(public), Some(address)) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -269,7 +303,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                 listener,
                 hot_public::router(public)
                     .merge(moves)
-                    .merge(crate::shared::openapi_docs::loader_docs_router()),
+                    .merge(crate::shared::openapi_docs::loader_docs_router())
+                    .layer(axum::middleware::from_fn(
+                        crate::shared::telemetry::trace_request,
+                    )),
             ))
         }
         (None, None) => None,
@@ -279,7 +316,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         queue,
         incoming.clone(),
         settings.incoming_upload_timeout_seconds,
-    );
+    )
+    .layer(axum::middleware::from_fn(
+        crate::shared::telemetry::trace_request,
+    ));
     let resources = async {
         match resource_worker {
             Some(worker) => {
@@ -318,6 +358,14 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             None => std::future::pending::<()>().await,
         }
     };
+    let metrics = async move {
+        match metrics_interval {
+            Some(interval) => {
+                observability::snapshot_loop(metrics_queue, metrics_admission, interval).await
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     let serve_public = async move {
         match public {
             Some((listener, router)) => {
@@ -334,6 +382,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         result = serve_public => result,
         _ = notify => anyhow::bail!("manager notification loop stopped"),
         _ = recover => anyhow::bail!("hot queue recovery loop stopped"),
+        _ = metrics => anyhow::bail!("metrics snapshot loop stopped"),
     }
 }
 

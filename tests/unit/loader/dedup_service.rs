@@ -1,6 +1,23 @@
 use super::same_source;
 
 #[test]
+fn metrics_snapshot_requires_an_explicit_bounded_interval() {
+    assert_eq!(super::metrics_snapshot_interval(None, None).unwrap(), None);
+    assert!(super::metrics_snapshot_interval(Some("http://collector/v1/metrics"), None).is_err());
+    assert!(
+        super::metrics_snapshot_interval(Some("http://collector/v1/metrics"), Some("0")).is_err()
+    );
+    assert!(
+        super::metrics_snapshot_interval(Some("http://collector/v1/metrics"), Some("86401"))
+            .is_err()
+    );
+    assert_eq!(
+        super::metrics_snapshot_interval(Some("http://collector/v1/metrics"), Some("30")).unwrap(),
+        Some(std::time::Duration::from_secs(30))
+    );
+}
+
+#[test]
 fn private_socket_directory_is_checked_even_before_socket_exists() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let root = std::env::temp_dir().join(format!("ow-private-socket-{}", uuid::Uuid::new_v4()));

@@ -1,4 +1,12 @@
 use super::*;
+use opentelemetry::{trace::TraceContextExt, Context, KeyValue};
+
+fn job_attributes(job: &Job) -> Vec<KeyValue> {
+    vec![
+        KeyValue::new("ow.storage.job.id", job.id.clone()),
+        KeyValue::new("ow.storage.operation", job.operation.clone()),
+    ]
+}
 
 struct Prepared {
     spool: Staging,
@@ -133,6 +141,7 @@ pub(super) async fn worker_loop(
             tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)).await;
             continue;
         };
+        super::observability::claimed(&job.operation);
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
         let local_hot = if matches!(
             job.operation.as_str(),
@@ -185,15 +194,38 @@ pub(super) async fn worker_loop(
                 continue;
             }
             let result = if job.operation == "delete_file" {
-                delete_file(&mut worker, &job).await.map(|_| ())
+                crate::shared::telemetry::operation(
+                    "Storage: delete resource",
+                    job_attributes(&job),
+                    delete_file(&mut worker, &job),
+                )
+                .await
+                .map(|_| ())
             } else {
                 let prep_settings = settings.clone();
                 let prep_job = job.clone();
                 let prep_pool = lookup_pool.clone();
                 let runtime = tokio::runtime::Handle::current();
-                let prepared = tokio::task::spawn_blocking(move || {
-                    prepare_whole(&prep_settings, &prep_job, prep_pool, runtime)
-                })
+                let prepared = crate::shared::telemetry::operation(
+                    "Storage: prepare file",
+                    job_attributes(&job),
+                    async move {
+                        let context = Context::current();
+                        let scope = tracing::Span::current();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _context = context.attach();
+                            let _scope = scope.enter();
+                            prepare_whole(&prep_settings, &prep_job, prep_pool, runtime)
+                        })
+                        .await;
+                        if matches!(&result, Ok(Err(_))) {
+                            Context::current().span().set_status(
+                                opentelemetry::trace::Status::error("file preparation failed"),
+                            );
+                        }
+                        result
+                    },
+                )
                 .await?;
                 match prepared {
                     Err(error) => Err(error),
@@ -207,34 +239,49 @@ pub(super) async fn worker_loop(
                             _scratch,
                         } = prepared;
                         let version = uuid::Uuid::new_v4();
-                        match register_version(
-                            &mut worker,
-                            &job,
-                            version,
-                            size,
-                            hash,
-                            Some(&content_type),
+                        match crate::shared::telemetry::operation(
+                            "Storage: register resource version",
+                            job_attributes(&job),
+                            register_version(
+                                &mut worker,
+                                &job,
+                                version,
+                                size,
+                                hash,
+                                Some(&content_type),
+                            ),
                         )
                         .await
                         {
                             Err(error) => Err(error),
-                            Ok(()) => match upload_verified(
-                                &mut worker,
-                                &job,
-                                version,
-                                file,
-                                size,
-                                hash,
-                                Some(hash_ms),
-                                &content_type,
-                                &bucket,
-                                store.as_ref(),
-                                &settings.s3_prefix,
+                            Ok(()) => match crate::shared::telemetry::operation(
+                                "Storage: upload resource to S3",
+                                job_attributes(&job),
+                                upload_verified(
+                                    &mut worker,
+                                    &job,
+                                    version,
+                                    file,
+                                    size,
+                                    hash,
+                                    Some(hash_ms),
+                                    &content_type,
+                                    &bucket,
+                                    store.as_ref(),
+                                    &settings.s3_prefix,
+                                ),
                             )
                             .await
                             {
                                 Err(error) => Err(error),
-                                Ok(_) => publish_version(&mut worker, &job, version).await,
+                                Ok(_) => {
+                                    crate::shared::telemetry::operation(
+                                        "Storage: publish resource version",
+                                        job_attributes(&job),
+                                        publish_version(&mut worker, &job, version),
+                                    )
+                                    .await
+                                }
                             },
                         }
                     }
@@ -278,11 +325,27 @@ pub(super) async fn worker_loop(
                 continue;
             }
             let result = if job.operation == "delete" {
-                commit_delete(&mut worker, &job).await.map(|_| ())
+                crate::shared::telemetry::operation(
+                    "Storage: delete archive",
+                    job_attributes(&job),
+                    commit_delete(&mut worker, &job),
+                )
+                .await
+                .map(|_| ())
             } else if job.operation == "move_archive" {
-                commit_archive_move(&mut worker, &job).await
+                crate::shared::telemetry::operation(
+                    "Storage: move archive",
+                    job_attributes(&job),
+                    commit_archive_move(&mut worker, &job),
+                )
+                .await
             } else {
-                commit_file_move(&mut worker, &job).await
+                crate::shared::telemetry::operation(
+                    "Storage: move resource",
+                    job_attributes(&job),
+                    commit_file_move(&mut worker, &job),
+                )
+                .await
             };
             match result {
                 Ok(()) => {
@@ -327,9 +390,28 @@ pub(super) async fn worker_loop(
         let prep_job = job.clone();
         let prep_pool = lookup_pool.clone();
         let runtime = tokio::runtime::Handle::current();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare(&prep_settings, &prep_job, prep_pool, runtime)
-        })
+        let prepared = crate::shared::telemetry::operation(
+            "Storage: prepare archive",
+            job_attributes(&job),
+            async move {
+                let context = Context::current();
+                let scope = tracing::Span::current();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _context = context.attach();
+                    let _scope = scope.enter();
+                    prepare(&prep_settings, &prep_job, prep_pool, runtime)
+                })
+                .await;
+                if matches!(&result, Ok(Err(_))) {
+                    Context::current()
+                        .span()
+                        .set_status(opentelemetry::trace::Status::error(
+                            "archive preparation failed",
+                        ));
+                }
+                result
+            },
+        )
         .await?;
         if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
             if let Err(error) = incoming.discard_hot_local(id).await {
@@ -339,6 +421,11 @@ pub(super) async fn worker_loop(
         match prepared {
             Ok(prepared) => {
                 let staged_bytes = prepared.spool.bytes();
+                super::observability::prepared(
+                    prepared.metrics.source_read_bytes,
+                    staged_bytes,
+                    prepared.metrics.prepare_ms,
+                );
                 let manifest_memory = manifest_memory_estimate(&prepared.manifest);
                 if !pending.is_empty()
                     && (pending.len() >= 64

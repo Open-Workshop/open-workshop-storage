@@ -1,13 +1,12 @@
-fn init_tracing() -> anyhow::Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .map_err(|error| anyhow::anyhow!("RUST_LOG must be configured: {error}"))?;
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    init_tracing()?;
+    let telemetry = tokio::task::spawn_blocking(|| {
+        open_workshop_storage::shared::telemetry::init("open-workshop-storage-loader")
+    })
+    .await?;
+    open_workshop_storage::shared::telemetry::init_logging(
+        telemetry.as_ref().and_then(|p| p.logs()),
+    )?;
     let mut args = std::env::args_os().skip(1);
     if let Some(arg) = args.next() {
         if arg != "--dedup" || args.next().is_some() {

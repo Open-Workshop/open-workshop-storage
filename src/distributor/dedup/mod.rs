@@ -8,6 +8,7 @@ pub mod hot_pack;
 pub mod hot_popularity;
 pub mod hot_settings;
 pub mod http;
+mod observability;
 pub mod plan;
 pub mod reader;
 pub mod signed;

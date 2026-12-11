@@ -16,6 +16,10 @@ async fn signed_service_can_shrink_reserved_maximum_before_upload() -> anyhow::R
     spec.operation = "put_file".into();
     spec.attributes = serde_json::json!({"queue_priority":"service","reservation_max_bytes":10});
     admission.register(id, 10, [1; 32], &spec).await?;
+    assert_eq!(
+        admission.metrics_snapshot().await?,
+        (2, 10, [(1, 10), (0, 0), (0, 0)])
+    );
     assert!(
         admission
             .shrink_service_reservation(id, 4, [1; 32], &spec)
@@ -24,6 +28,10 @@ async fn signed_service_can_shrink_reserved_maximum_before_upload() -> anyhow::R
         "waiting cannot receive bytes"
     );
     assert_eq!(admission.admit_next().await?.unwrap().id, id);
+    assert_eq!(
+        admission.metrics_snapshot().await?,
+        (2, 10, [(0, 0), (1, 10), (0, 0)])
+    );
     assert!(admission
         .shrink_service_reservation(id, 4, [2; 32], &spec)
         .await
@@ -37,6 +45,10 @@ async fn signed_service_can_shrink_reserved_maximum_before_upload() -> anyhow::R
         .await?;
     admission.register(id, 10, [1; 32], &spec).await?;
     admission.register(other, 6, [3; 32], &test_spec()).await?;
+    assert_eq!(
+        admission.metrics_snapshot().await?,
+        (2, 10, [(1, 6), (1, 4), (0, 0)])
+    );
     assert_eq!(admission.admit_next().await?.unwrap().id, other);
     let uploads = super::super::hot_uploads::HotUploads::open(pool.clone()).await?;
     uploads.begin(id, [1; 32], 4).await?;
