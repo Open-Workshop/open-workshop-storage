@@ -2,11 +2,29 @@ use super::*;
 use opentelemetry::{trace::TraceContextExt, Context, KeyValue};
 
 fn job_attributes(job: &Job) -> Vec<KeyValue> {
+    // Promotion is a separate durable queue job, whose ID is derived from the
+    // upload ID. Correlate it with the original user-visible upload while
+    // retaining the actual queue ID for diagnosis and retries.
+    let upload_id = match job.operation.as_str() {
+        "move_archive" => job.source.strip_prefix("prepared/archive/"),
+        "move_file" => job.source.strip_prefix("prepared/file/"),
+        _ => None,
+    }
+    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    .map(|id| id.to_string());
     vec![
-        KeyValue::new("ow.storage.job.id", job.id.clone()),
+        KeyValue::new(
+            "ow.storage.job.id",
+            upload_id.unwrap_or_else(|| job.id.clone()),
+        ),
+        KeyValue::new("ow.storage.queue_job.id", job.id.clone()),
         KeyValue::new("ow.storage.operation", job.operation.clone()),
     ]
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/loader/worker_correlation.rs"]
+mod correlation_tests;
 
 struct Prepared {
     spool: Staging,

@@ -101,6 +101,12 @@ callbacks do not pretend to be one synchronous request: search the job ID to
 find their separate operations. No JWT, query string, or request body is added
 by the Storage tracing middleware.
 
+Promotion of a prepared upload has its own durable queue ID. Worker spans for
+that step retain the original upload UUID in `ow.storage.job.id`, and expose
+the distinct internal queue UUID in `ow.storage.queue_job.id`. For non-promotion
+worker operations the two IDs are identical. These IDs are span attributes,
+not metric labels.
+
 ## Metrics
 
 Counters count attempts since process startup. Graph rates or interval deltas,
