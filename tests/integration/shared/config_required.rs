@@ -21,6 +21,7 @@ fn both_services_reject_start_without_config() {
 #[test]
 fn distributor_requires_each_shared_setting() {
     let settings = [
+        ("OW_STORAGE_SHUTDOWN_GRACE_SECONDS", "120"),
         ("MAIN_DIR", "/tmp/ow-config-test"),
         ("MANAGER_URL", "http://127.0.0.1:7776"),
         ("ACCESS_SERVICE_URL", "http://127.0.0.1:7777"),
@@ -66,6 +67,7 @@ fn distributor_requires_each_shared_setting() {
 fn distributor_requires_reader_limits_before_connecting() {
     let root = common::temp_dir("required-config");
     let common = [
+        ("OW_STORAGE_SHUTDOWN_GRACE_SECONDS", "120"),
         ("MANAGER_URL", "http://127.0.0.1:7776"),
         ("ACCESS_SERVICE_URL", "http://127.0.0.1:7777"),
         ("REDIS_PREFIX", "ow-test"),

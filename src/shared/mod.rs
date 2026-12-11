@@ -10,6 +10,7 @@ pub mod limits;
 pub mod openapi_docs;
 pub mod redis_store;
 pub mod runtime;
+pub mod shutdown;
 pub mod state;
 pub mod telemetry;
 #[cfg(feature = "dedup-storage")]

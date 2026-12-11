@@ -19,6 +19,14 @@ several processes inheriting the same ID from a shared environment file.
 Also configure `OW_STORAGE_OTEL_EXPORT_TIMEOUT_MS` as a positive integer; it
 sets the timeout for each enabled OTLP exporter in milliseconds.
 
+Distributor requires `OW_STORAGE_SHUTDOWN_GRACE_SECONDS`: on SIGTERM or
+Ctrl-C it stops accepting connections, waits up to this limit for active HTTP
+responses, and then shuts down its OTLP providers on a blocking thread. Allow
+the service manager enough time for this grace period **and** the exporter
+shutdown; a forced stop, an unavailable collector or an expired grace period
+can still lose telemetry or interrupt a transfer. This shutdown behavior is
+currently specific to Distributor; it is not yet implemented for Loader.
+
 When metrics are enabled on Loader, `OW_DEDUP_METRICS_SNAPSHOT_SECONDS` must
 also be configured: it controls how often the separate background task reads
 queue gauges from MySQL. It does not change processing or queue priorities.

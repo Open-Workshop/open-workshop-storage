@@ -97,9 +97,8 @@ async fn exports_all_three_signals_to_otlp_http() {
     })
     .await
     .unwrap();
-    tokio::task::spawn_blocking(move || providers.shutdown())
+    open_workshop_storage::shared::shutdown::finish_telemetry(Some(providers), Ok(()))
         .await
-        .unwrap()
         .unwrap();
     let received = received.lock().unwrap();
     for signal in ["traces", "metrics", "logs"] {
