@@ -8,6 +8,7 @@ import mimetypes
 import os
 import queue
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -318,7 +319,16 @@ def main():
             if not failures.empty():
                 raise RuntimeError('resource scanner failed') from failures.get()
             reconcile(db, args.run_id, args.socket, args.batch_size)
-            submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight)
+            try:
+                submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight)
+            except common.LoaderRequestError as error:
+                if error.status != 503 or error.method != 'POST' or error.path != '/jobs/files/put':
+                    raise
+                # The durable 'submitting' intent keeps the same request ID.
+                # A temporary database conflict must not restart this watcher.
+                print('Loader temporarily unavailable; retrying the same resource request', file=sys.stderr, flush=True)
+                time.sleep(2)
+                continue
             current = report(db, args.run_id)
             db.commit()
             if not scanner.is_alive():

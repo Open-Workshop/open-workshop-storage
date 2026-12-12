@@ -24,6 +24,12 @@ NAMESPACE = uuid.UUID("3dec0b1f-e7ca-48a6-af38-d46dcc8ff69a")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 
+class LoaderRequestError(RuntimeError):
+    def __init__(self, method, path, status):
+        super().__init__(f"Loader {method} {path}: HTTP {status}")
+        self.method, self.path, self.status = method, path, status
+
+
 class UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, path):
         super().__init__("localhost", timeout=30)
@@ -45,7 +51,7 @@ def loader_request(socket_path, method, path, payload=None):
         if len(raw) > 1024 * 1024:
             raise RuntimeError("Loader response exceeds limit")
         if response.status >= 400:
-            raise RuntimeError(f"Loader {method} {path}: HTTP {response.status}")
+            raise LoaderRequestError(method, path, response.status)
         return json.loads(raw)
     finally:
         conn.close()

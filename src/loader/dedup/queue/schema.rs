@@ -17,6 +17,17 @@ impl Queue {
         }
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
+            // Claims lock rows while API requests concurrently insert jobs.
+            // Under MySQL's default REPEATABLE READ, the status-index range
+            // acquires gap locks and can deadlock with those inserts.
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
         let actual: Option<String> = sqlx::query_scalar("SELECT DATABASE()")

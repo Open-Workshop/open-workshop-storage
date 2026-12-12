@@ -41,6 +41,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({}, 404)
             return
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if getattr(self.server, 'retry_once', False):
+            self.server.retry_once = False
+            self.reply({}, 503)
+            return
         job_id = data['request_id']
         previous = self.server.jobs.setdefault(job_id, {'id': job_id, 'status': 'queued', 'payload': data})
         if previous['payload'] != data:
@@ -78,6 +82,7 @@ class FileMigrationTest(unittest.TestCase):
                 sock = str(Path(temp) / 'loader.sock')
                 server = socketserver.UnixStreamServer(sock, Handler)
                 server.jobs, server.calls, server.drop_once, server.queued_jobs = {}, {}, False, 0
+                server.retry_once = True
                 server.complete_immediately = True
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -87,6 +92,7 @@ class FileMigrationTest(unittest.TestCase):
                     '--source-root', str(root), '--socket', sock, '--max-inflight', '2'],
                     env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('retrying the same resource request', result.stderr)
                 states = {x['status']: x['count'] for x in json.loads(result.stdout)['files']}
                 self.assertEqual(states, {'complete': 2})
                 self.assertEqual(len(server.jobs), 2)

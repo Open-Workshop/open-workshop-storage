@@ -1,4 +1,71 @@
 use super::*;
+use std::time::Duration;
+
+#[tokio::test]
+async fn queue_inserts_do_not_deadlock_with_concurrent_claims() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &name).await?;
+    let pool = queue.read_pool();
+    let isolation: String = sqlx::query_scalar("SELECT @@transaction_isolation")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(isolation, "READ-COMMITTED");
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let (archives, mut resources) = queue
+        .workers_for_storage("http://127.0.0.1:3900", "test-primary", "test-region")
+        .await?;
+    let prefix = uuid::Uuid::new_v4();
+    let mut producers = tokio::task::JoinSet::new();
+    for producer in 0..8 {
+        let queue = queue.clone();
+        producers.spawn(async move {
+            for index in 0..20 {
+                queue
+                    .enqueue_file(
+                        "put_file",
+                        &format!("resource/test/{prefix}/{producer}/{index}"),
+                        "source",
+                        &serde_json::json!({}),
+                        uuid::Uuid::new_v4(),
+                    )
+                    .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+    let consumer = tokio::spawn(async move {
+        let mut finished = 0;
+        while finished < 160 {
+            if let Some(job) = resources.next_ordered(false).await? {
+                resources.finish(&job.id, None).await?;
+                finished += 1;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        resources.shutdown().await?;
+        Ok::<(), anyhow::Error>(())
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(result) = producers.join_next().await {
+            result??;
+        }
+        consumer.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    archives.shutdown().await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn migration_lanes_exclude_overlapping_keys_but_claim_independent_jobs() -> anyhow::Result<()>
