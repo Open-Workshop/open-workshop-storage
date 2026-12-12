@@ -1,0 +1,65 @@
+{
+  "corpus": "isolated no-ARK sample, 1892 archives; stored Zstd level 3",
+  "levels": {
+    "6": {
+      "new_bytes": 2179865274,
+      "best_bytes": 2174355164,
+      "cpu_ns": 30401687054,
+      "eligible_pack_count": 933,
+      "eligible_pack_bytes": 143446904,
+      "eligible_pack_savings": 16445707,
+      "eligible_chunk_count": 14181,
+      "eligible_chunk_bytes": 217381503,
+      "eligible_chunk_savings": 25743561,
+      "sample_predictions": {
+        "tp": 896,
+        "fp": 25,
+        "tn": 925,
+        "fn": 37
+      }
+    },
+    "9": {
+      "new_bytes": 2159749036,
+      "best_bytes": 2159154201,
+      "cpu_ns": 41669682513,
+      "eligible_pack_count": 978,
+      "eligible_pack_bytes": 150480671,
+      "eligible_pack_savings": 19854092,
+      "eligible_chunk_count": 15682,
+      "eligible_chunk_bytes": 307495146,
+      "eligible_chunk_savings": 37295483,
+      "sample_predictions": {
+        "tp": 943,
+        "fp": 21,
+        "tn": 884,
+        "fn": 35
+      }
+    }
+  },
+  "totals": {
+    "packs": 1883,
+    "chunks": 44285,
+    "plain_bytes": 6270320665,
+    "stored_bytes": 2208223622
+  },
+  "wall_seconds": 131.59569700199995,
+  "archive_candidates": {
+    "6": {
+      "count": 954,
+      "logical_old_bytes": 165969630,
+      "logical_savings_bytes": 19232717,
+      "unique_chunk_count": 13218,
+      "unique_chunk_old_bytes": 144083287,
+      "unique_chunk_savings_bytes": 16466022
+    },
+    "9": {
+      "count": 997,
+      "logical_old_bytes": 172687422,
+      "logical_savings_bytes": 23089995,
+      "unique_chunk_count": 13562,
+      "unique_chunk_old_bytes": 150801079,
+      "unique_chunk_savings_bytes": 19862365
+    }
+  },
+  "note": "Per-pack results concern the old experiment pack layout, not current 16 MiB production packs. CPU is local WSL, not the storage server."
+}
