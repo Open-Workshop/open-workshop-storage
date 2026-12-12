@@ -1,5 +1,8 @@
 #![cfg(feature = "dedup-storage")]
 
+use object_store::{
+    aws::AmazonS3Builder, memory::InMemory, path::Path, ClientOptions, ObjectStoreExt,
+};
 use open_workshop_storage::loader::dedup::commit::{
     commit_archive, delete_archive_metadata, IngestMetrics,
 };
@@ -228,10 +231,21 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
 
     let stale_delete = worker.next().await?.unwrap();
     assert_eq!(stale_delete.id, stale_delete_id);
+    let unchanged_store = InMemory::new();
+    let replacement_object = Path::from(format!("objects/{new_id}"));
+    unchanged_store
+        .put(
+            &replacement_object,
+            bytes::Bytes::from_static(b"replacement").into(),
+        )
+        .await?;
     assert!(
-        delete_file(&mut worker, &stale_delete).await.is_err(),
+        delete_file(&mut worker, &stale_delete, &unchanged_store)
+            .await
+            .is_err(),
         "an old delete must not remove a replacement"
     );
+    assert!(unchanged_store.get(&replacement_object).await.is_ok());
     let current: Vec<u8> =
         sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=?")
             .bind(key.as_bytes())
@@ -251,7 +265,54 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     );
     let delete = worker.next().await?.unwrap();
     assert_eq!(delete.id, delete_id);
-    assert!(delete_file(&mut worker, &delete).await?);
+    let unavailable = AmazonS3Builder::new()
+        .with_endpoint("http://127.0.0.1:1")
+        .with_bucket_name("test")
+        .with_region("test")
+        .with_access_key_id("test")
+        .with_secret_access_key("test")
+        .with_allow_http(true)
+        .with_client_options(ClientOptions::new().with_timeout(std::time::Duration::from_secs(1)))
+        .build()?;
+    assert!(delete_file(&mut worker, &delete, &unavailable)
+        .await
+        .is_err());
+    let pending: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM ow_dedup_file_delete_intents WHERE job_id=? AND completed_at IS NULL),(SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?)")
+        .bind(&delete.id).bind(key.as_bytes()).fetch_one(&db).await?;
+    assert_eq!(
+        pending,
+        (1, 1),
+        "failure must retain intent and the logical file"
+    );
+    assert_eq!(queue.get(&delete.id).await?.unwrap().status, "running");
+    let store = InMemory::new();
+    let object = Path::from(format!("objects/{new_id}"));
+    store
+        .put(&object, bytes::Bytes::from_static(b"avatar").into())
+        .await?;
+    let trigger = format!("ow_test_delete_{}", uuid::Uuid::new_v4().simple());
+    let create_trigger = format!("CREATE TRIGGER {trigger} BEFORE UPDATE ON ow_dedup_file_versions FOR EACH ROW BEGIN IF OLD.id=UNHEX('{}') AND NEW.state='retired' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='simulated database failure'; END IF; END", new_id.simple());
+    sqlx::raw_sql(&create_trigger).execute(&db).await?;
+    let result = delete_file(&mut worker, &delete, &store).await;
+    sqlx::raw_sql(&format!("DROP TRIGGER {trigger}"))
+        .execute(&db)
+        .await?;
+    assert!(
+        result.is_err(),
+        "database failure must not complete deletion"
+    );
+    assert!(
+        store.get(&object).await.is_err(),
+        "S3 delete happened before database failure"
+    );
+    let pending: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM ow_dedup_file_delete_intents WHERE job_id=? AND completed_at IS NULL),(SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?)")
+        .bind(&delete.id).bind(key.as_bytes()).fetch_one(&db).await?;
+    assert_eq!(pending, (1, 1));
+    assert!(delete_file(&mut worker, &delete, &store).await?);
+    assert!(store.get(&object).await.is_err());
+    let completed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_file_delete_intents WHERE job_id=? AND completed_at IS NOT NULL")
+        .bind(&delete.id).fetch_one(&db).await?;
+    assert_eq!(completed, 1);
     assert_eq!(queue.get(&delete.id).await?.unwrap().status, "complete");
     assert_eq!(queue.result(&delete.id).await?.unwrap()["removed"], true);
     assert_eq!(queue.result(&first.id).await?.unwrap(), first_result);
@@ -280,7 +341,14 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         .await?;
     let repeated = worker.next().await?.unwrap();
     assert_eq!(repeated.id, repeated_id);
-    assert!(!delete_file(&mut worker, &repeated).await?);
+    assert!(
+        !delete_file(
+            &mut worker,
+            &repeated,
+            &object_store::memory::InMemory::new()
+        )
+        .await?
+    );
     assert_eq!(queue.result(&repeated.id).await?.unwrap()["removed"], false);
     assert_eq!(queue.get(&repeated.id).await?.unwrap().status, "complete");
     let archive_key = format!("whole-test/archive-{}", uuid::Uuid::new_v4());
@@ -318,7 +386,13 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     let wrong_delete = worker.next().await?.unwrap();
     assert_eq!(wrong_delete.id, wrong_delete_id);
     assert!(
-        delete_file(&mut worker, &wrong_delete).await.is_err(),
+        delete_file(
+            &mut worker,
+            &wrong_delete,
+            &object_store::memory::InMemory::new()
+        )
+        .await
+        .is_err(),
         "whole-file delete must not silently succeed on an archive key"
     );
     worker

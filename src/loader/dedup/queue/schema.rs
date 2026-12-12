@@ -200,6 +200,19 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // The S3 operation happens after recording the intent and before the
+        // job is marked complete. Keep it across worker restarts and retries.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_file_delete_intents (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            version_id BINARY(16) NOT NULL, s3_key VARBINARY(512) NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            completed_at TIMESTAMP(6) NULL,\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_file_metrics (\
             version_id BINARY(16) PRIMARY KEY, upload_ms BIGINT UNSIGNED NOT NULL,\

@@ -312,7 +312,7 @@ pub(super) async fn worker_loop(
                 crate::shared::telemetry::operation(
                     "Storage: delete resource",
                     job_attributes(&job),
-                    delete_file(&mut worker, &job),
+                    delete_file(&mut worker, &job, store.as_ref()),
                 )
                 .await
                 .map(|_| ())

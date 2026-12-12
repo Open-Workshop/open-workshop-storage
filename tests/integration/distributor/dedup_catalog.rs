@@ -710,15 +710,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing delete job"))?;
     anyhow::ensure!(delete_job.id == delete_id, "unexpected delete job");
-    assert!(delete_file(&mut worker, &delete_job).await?);
+    assert!(delete_file(&mut worker, &delete_job, store.as_ref()).await?);
     assert!(reader.catalog.whole(&whole_key).await?.is_none());
-    assert_eq!(
-        store
-            .get_range(&ObjectPath::from(object.key), 0..object.size)
-            .await?
-            .as_ref(),
-        bytes.as_slice()
-    );
+    assert!(store.get(&ObjectPath::from(object.key)).await.is_err());
     worker.shutdown().await?;
     drop(spool);
     std::fs::remove_dir(&root)?;

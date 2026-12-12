@@ -84,6 +84,12 @@ The job binds the current file version or archive generation; a replacement
 or creation after admission causes a conflict instead of deleting newer data.
 Archive generations are assigned lazily in a separate MySQL table and cascade
 away when the archive mapping is replaced or deleted. Packs remain untouched.
+For a whole resource the worker first records its immutable version and S3
+key as an intent, then deletes that key from S3, and only after S3 confirms
+commits the mapping removal and completed job. A lost response or failed
+database commit is retried against the same key. Previously retired versions
+from earlier replacements are not covered by this operation. If S3 bucket
+versioning is enabled, deleting a key may leave older S3 object versions.
 All other socket routes remain private. The
 reverse proxy must support WebSocket upgrades and expose only intended routes.
 The non-deploying template in `config/nginx-dedup-loader.conf.example` shows

@@ -2,10 +2,11 @@
 //!
 //! These operations require the same single-writer lock as archive ingest.
 //! Publishing, replacement, deletion and job completion are transactional.
-//! Retired objects are intentionally not physically removed: a future reader
-//! and compactor must first establish a protocol protecting active readers.
+//! Replaced objects are retired; explicit deletes remove the S3 object before
+//! publishing their final metadata result.
 
 use crate::loader::dedup::queue::{Job, Worker};
+use object_store::{path::Path, ObjectStore, ObjectStoreExt};
 use sqlx::{Acquire, MySql, Row, Transaction};
 
 mod move_file;
@@ -312,8 +313,111 @@ pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> 
     }
 }
 
-/// Remove the mapping only; the immutable prior S3 version remains retired.
-pub async fn delete_file(worker: &mut Worker, job: &Job) -> anyhow::Result<bool> {
+/// Persist the intended immutable object, delete it from S3, then commit the
+/// logical removal and completion. A lost S3 response is safe to retry.
+pub async fn delete_file(
+    worker: &mut Worker,
+    job: &Job,
+    store: &dyn ObjectStore,
+) -> anyhow::Result<bool> {
+    if job.status != "running" || job.operation != "delete_file" {
+        anyhow::bail!("expected a running file delete job");
+    }
+    worker.assert_lock().await?;
+    let mut tx = worker.connection.begin().await?;
+    let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? AND j.status='running' AND j.object_key=? AND o.kind='delete_file'")
+        .bind(&job.id).bind(job.object_key.as_bytes()).fetch_one(&mut *tx).await?;
+    if valid != 1 {
+        anyhow::bail!("file job is not running");
+    }
+    let current: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT version_id FROM ow_dedup_files WHERE object_key=? FOR UPDATE")
+            .bind(job.object_key.as_bytes())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let intent = sqlx::query(
+        "SELECT version_id,s3_key FROM ow_dedup_file_delete_intents WHERE job_id=? FOR UPDATE",
+    )
+    .bind(&job.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let intended: Option<(Vec<u8>, Vec<u8>)> = if let Some(row) = intent {
+        Some((row.try_get("version_id")?, row.try_get("s3_key")?))
+    } else if let Some(version) = &current {
+        if let Some(expected) = job.attributes.get("expected_version") {
+            let expected = expected
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("file version changed before deletion"))?;
+            if uuid::Uuid::parse_str(expected)?.as_bytes().as_slice() != version.as_slice() {
+                anyhow::bail!("file version changed before deletion");
+            }
+        }
+        let key: Vec<u8> = sqlx::query_scalar(
+            "SELECT s3_key FROM ow_dedup_file_versions WHERE id=? AND state='live' FOR UPDATE",
+        )
+        .bind(version)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO ow_dedup_file_delete_intents(job_id,version_id,s3_key) VALUES (?,?,?)",
+        )
+        .bind(&job.id)
+        .bind(version)
+        .bind(&key)
+        .execute(&mut *tx)
+        .await?;
+        Some((version.clone(), key))
+    } else {
+        if job
+            .attributes
+            .get("expected_version")
+            .is_some_and(|v| !v.is_null())
+        {
+            anyhow::bail!("file version changed before deletion");
+        }
+        None
+    };
+    if let Some((version, _)) = &intended {
+        if current.as_ref().is_some_and(|current| current != version) {
+            anyhow::bail!("file version changed before deletion");
+        }
+        let owner: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT object_key FROM ow_dedup_files WHERE version_id=? FOR UPDATE",
+        )
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owner
+            .as_deref()
+            .is_some_and(|owner| owner != job.object_key.as_bytes())
+        {
+            anyhow::bail!("file version was moved before deletion");
+        }
+    }
+    tx.commit().await?;
+
+    if let Some((version, key)) = &intended {
+        let id = uuid::Uuid::from_slice(version)?;
+        let key = std::str::from_utf8(key)?;
+        if key != format!("objects/{id}") {
+            anyhow::bail!("unexpected whole-file S3 key");
+        }
+        worker.assert_lock().await?;
+        match store.delete(&Path::from(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    worker.assert_lock().await?;
+    let mut guarded = job.clone();
+    guarded.attributes["expected_version"] = match current {
+        Some(version) => serde_json::Value::String(uuid::Uuid::from_slice(&version)?.to_string()),
+        None => serde_json::Value::Null,
+    };
+    commit_file_delete(worker, &guarded).await
+}
+
+async fn commit_file_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<bool> {
     if job.status != "running" || job.operation != "delete_file" {
         anyhow::bail!("expected a running file delete job");
     }
@@ -346,6 +450,8 @@ pub async fn delete_file(worker: &mut Worker, job: &Job) -> anyhow::Result<bool>
             if archive != 0 { anyhow::bail!("logical key belongs to an archive"); }
             false
         };
+        sqlx::query("UPDATE ow_dedup_file_delete_intents SET completed_at=CURRENT_TIMESTAMP(6) WHERE job_id=?")
+            .bind(&job.id).execute(&mut *tx).await?;
         crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
             "version": 1, "kind": "file", "operation": "delete_file",
             "object_key": job.object_key, "removed": removed

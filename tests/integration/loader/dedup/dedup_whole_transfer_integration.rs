@@ -198,9 +198,11 @@ async fn whole_files_are_streamed_verified_and_published() -> anyhow::Result<()>
             .await?;
         let delete = worker.next().await?.unwrap();
         assert_eq!(delete.id, delete_id);
-        assert!(delete_file(&mut worker, &delete).await?);
-        // This random prefix is exclusively owned by this test.
-        store.delete(&object).await?;
+        assert!(delete_file(&mut worker, &delete, &store).await?);
+        assert!(
+            store.get(&object).await.is_err(),
+            "deleted file remains in S3"
+        );
         sqlx::query("DELETE FROM ow_dedup_file_versions WHERE id=? AND state='retired'")
             .bind(id.as_bytes().to_vec())
             .execute(&db)

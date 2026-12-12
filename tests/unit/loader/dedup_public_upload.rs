@@ -157,7 +157,14 @@ async fn authenticated_file_delete_replays_the_same_queued_outcome() -> anyhow::
     let mut worker = queue.worker().await?;
     let job = worker.next().await?.unwrap();
     assert_eq!(job.id, id.to_string());
-    assert!(!crate::loader::dedup::whole::delete_file(&mut worker, &job).await?);
+    assert!(
+        !crate::loader::dedup::whole::delete_file(
+            &mut worker,
+            &job,
+            &object_store::memory::InMemory::new()
+        )
+        .await?
+    );
     let result = app
         .clone()
         .oneshot(request("mods/1/2.webp", "manage-secret"))
