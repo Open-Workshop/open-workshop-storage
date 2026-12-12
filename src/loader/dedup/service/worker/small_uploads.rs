@@ -1,0 +1,119 @@
+use super::*;
+use crate::loader::dedup::whole::{mark_verified_with_metrics, FileVersionMetrics};
+use crate::loader::dedup::whole_transfer::{upload_small_object, WholeTransferMetrics};
+use opentelemetry::trace::FutureExt;
+use tokio::task::JoinSet;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/loader/small_uploads.rs"]
+mod tests;
+
+pub(super) struct Completed {
+    job: Job,
+    version: uuid::Uuid,
+    hot: Option<uuid::Uuid>,
+    hash_ms: u64,
+    outcome: anyhow::Result<WholeTransferMetrics>,
+    context: Context,
+}
+
+pub(super) type Uploads = JoinSet<Completed>;
+
+pub(super) fn start(
+    uploads: &mut Uploads,
+    store: Arc<dyn ObjectStore>,
+    job: Job,
+    version: uuid::Uuid,
+    prepared: PreparedWhole,
+    hot: Option<uuid::Uuid>,
+) {
+    let context = Context::current();
+    uploads.spawn(async move {
+        let PreparedWhole {
+            file,
+            size,
+            hash,
+            hash_ms,
+            content_type,
+            _scratch,
+        } = prepared;
+        let outcome = crate::shared::telemetry::operation(
+            "Storage: upload resource to S3",
+            job_attributes(&job),
+            upload_small_object(store.as_ref(), version, file, size, hash, &content_type),
+        )
+        .with_context(context.clone())
+        .await;
+        drop(_scratch);
+        Completed {
+            job,
+            version,
+            hot,
+            hash_ms,
+            outcome,
+            context,
+        }
+    });
+}
+
+pub(super) async fn finish(
+    worker: &mut Worker,
+    incoming: &Option<Arc<incoming::Incoming>>,
+    completed: Result<Completed, tokio::task::JoinError>,
+) -> anyhow::Result<bool> {
+    // A panic loses its job metadata: stop the worker and let durable queue
+    // recovery reclaim all unfinished jobs after acquiring the lock again.
+    let Completed {
+        job,
+        version,
+        hot,
+        hash_ms,
+        outcome,
+        context,
+    } = completed?;
+    let result = async {
+        let metrics = outcome?;
+        mark_verified_with_metrics(
+            worker,
+            &job,
+            version,
+            &FileVersionMetrics {
+                upload_ms: metrics.upload_ms,
+                verify_ms: metrics.verify_ms,
+                part_count: metrics.parts,
+                source_bytes: metrics.source_bytes,
+                source_hash_ms: Some(hash_ms),
+            },
+        )
+        .await?;
+        crate::shared::telemetry::operation(
+            "Storage: publish resource version",
+            job_attributes(&job),
+            publish_version(worker, &job, version),
+        )
+        .await
+    }
+    .with_context(context)
+    .await;
+    if let (Some(incoming), Some(id)) = (incoming, hot) {
+        if let Err(error) = incoming.discard_hot_local(id).await {
+            tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+        }
+    }
+    match result {
+        Ok(()) => {
+            tracing::info!(job_id=%job.id, "whole-file operation complete");
+            Ok(false)
+        }
+        Err(error) if is_backend_failure(&error) => {
+            tracing::warn!(job_id=%job.id, %error, "resource upload deferred");
+            worker.defer(&job.id, &format!("{error:#}")).await?;
+            Ok(true)
+        }
+        Err(error) => {
+            tracing::warn!(job_id=%job.id, %error, "resource upload failed");
+            worker.finish(&job.id, Some(&format!("{error:#}"))).await?;
+            Ok(false)
+        }
+    }
+}

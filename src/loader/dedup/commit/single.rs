@@ -25,10 +25,14 @@ pub async fn commit_archive(
     source_bytes: u64,
     spool: &mut Staging,
     pack_limit: usize,
+    concurrency: usize,
     metrics: &IngestMetrics,
 ) -> anyhow::Result<()> {
     if !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit) {
         anyhow::bail!("pack size limit must be between 1 and 128 MiB");
+    }
+    if !(1..=16).contains(&concurrency) {
+        anyhow::bail!("invalid pack upload concurrency");
     }
     if job.status != "running" || !matches!(job.operation.as_str(), "ingest" | "replace") {
         anyhow::bail!("expected a running ingest or replacement job");
@@ -130,11 +134,6 @@ pub async fn commit_archive(
     let mut new_packs = Vec::new();
     let mut timings = UploadTimings::default();
     let mut uploads = FuturesUnordered::new();
-    let concurrency = if pack_limit <= PARALLEL_PACK_MAX_BYTES {
-        2
-    } else {
-        1
-    };
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut new_plain = 0u64;

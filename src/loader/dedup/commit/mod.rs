@@ -16,10 +16,6 @@ use crate::loader::dedup::staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-// Bound additional upload/readback buffers on the 2 GiB storage host. Large
-// custom packs retain serial behavior rather than multiplying memory usage.
-const PARALLEL_PACK_MAX_BYTES: usize = 16 * 1024 * 1024;
-
 mod batch;
 mod delete;
 mod move_archive;

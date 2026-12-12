@@ -62,6 +62,14 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_claim_lock (id TINYINT PRIMARY KEY) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT IGNORE INTO ow_dedup_claim_lock (id) VALUES (1)")
+            .execute(&pool)
+            .await?;
         // A tombstone prevents reusing an upload ID after its source was
         // released. Enqueue and release coordinate by locking this row.
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_incoming (\

@@ -83,6 +83,7 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
         1,
         &mut seed_spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await?;
@@ -142,7 +143,7 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
             metrics: &metrics,
         },
     ];
-    commit_batch(&mut worker, &store, &mut items, 1024 * 1024).await?;
+    commit_batch(&mut worker, &store, &mut items, 1024 * 1024, 2).await?;
     assert_eq!(queue.result(&id1).await?.unwrap()["source_bytes"], 12);
     assert_eq!(queue.result(&id2).await?.unwrap()["source_bytes"], 13);
     for (id, references) in [(existing_id, 3u64), (shared_id, 2u64)] {
@@ -237,7 +238,7 @@ async fn corrupt_batch_does_not_publish_any_archive() -> anyhow::Result<()> {
         },
     ];
     assert!(
-        commit_batch(&mut worker, &InMemory::new(), &mut items, 1024 * 1024)
+        commit_batch(&mut worker, &InMemory::new(), &mut items, 1024 * 1024, 2)
             .await
             .is_err()
     );
@@ -359,7 +360,7 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
             metrics: &metrics,
         },
     ];
-    let error = commit_batch(&mut worker, &offline, &mut items, 1024 * 1024)
+    let error = commit_batch(&mut worker, &offline, &mut items, 1024 * 1024, 2)
         .await
         .unwrap_err();
     assert!(error.chain().any(|e| e.is::<object_store::Error>()));
@@ -407,7 +408,14 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
             metrics: &metrics,
         },
     ];
-    commit_batch(&mut worker, &InMemory::new(), &mut retry_items, 1024 * 1024).await?;
+    commit_batch(
+        &mut worker,
+        &InMemory::new(),
+        &mut retry_items,
+        1024 * 1024,
+        2,
+    )
+    .await?;
     for job in [&retried1, &retried2] {
         let states:Vec<String> = sqlx::query_scalar("SELECT CAST(status AS CHAR) FROM ow_dedup_job_attempts WHERE job_id=? ORDER BY attempt")
             .bind(&job.id).fetch_all(&db).await?;

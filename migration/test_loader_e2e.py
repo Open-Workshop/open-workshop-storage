@@ -96,7 +96,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     "OW_DEDUP_S3_SECRET_KEY": os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     "OW_DEDUP_S3_PREFIX": prefix,
                     "OW_DEDUP_DISK_RESERVE_BYTES": "0", "OW_DEDUP_READ_BYTES_PER_SECOND": "100000000",
-                    "OW_DEDUP_PACK_BYTES": "1048576",
+                    "OW_DEDUP_PACK_BYTES": "1048576", "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "5242880", "OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES": "33554432",
                     "OW_DEDUP_CHUNK_MIN_BYTES": "32768",
                     "OW_DEDUP_CHUNK_AVERAGE_BYTES": "131072",
                     "OW_DEDUP_CHUNK_MAX_BYTES": "524288",
@@ -188,6 +188,33 @@ class LoaderEndToEnd(unittest.TestCase):
                     region_name=os.environ.get("AWS_DEFAULT_REGION", "garage"))
                 s3_key = (prefix + "/" if prefix else "") + whole_s3_key.decode()
                 self.assertEqual(s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=s3_key)["Body"].read(), whole_bytes)
+                # Exercise the actual resource worker with several independent
+                # small files in flight, not only its lower-level upload helper.
+                parallel = []
+                for index in range(6):
+                    payload = (f"parallel-{token}-{index}").encode()
+                    filename = f"parallel-{index}.webp"
+                    (file_source / filename).write_bytes(payload)
+                    job_id = str(uuid.uuid4())
+                    key = f"e2e/parallel/{token}/{index}"
+                    request = {"object_key": key, "source": filename, "request_id": job_id,
+                               "attributes": {"content_type": "image/webp"}}
+                    self.assertEqual(migration.loader_request(sock, "POST", "/jobs/files/put", request)["id"], job_id)
+                    parallel.append((job_id, key, payload))
+                for job_id, key, payload in parallel:
+                    deadline = time.monotonic() + (120 if remote else 30)
+                    while time.monotonic() < deadline:
+                        job = migration.loader_request(sock, "GET", "/jobs/" + job_id)
+                        if job["status"] in ("complete", "failed"):
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual(job["status"], "complete", job.get("error"))
+                    storage.commit()
+                    with storage.cursor() as cur:
+                        cur.execute("SELECT v.s3_key FROM ow_dedup_files f JOIN ow_dedup_file_versions v ON v.id=f.version_id WHERE f.object_key=%s", (key.encode(),))
+                        object_key = cur.fetchone()[0].decode()
+                    physical_key = (prefix + "/" if prefix else "") + object_key
+                    self.assertEqual(s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=physical_key)["Body"].read(), payload)
                 # Exercise the separate resource migrator against the real
                 # Loader and its distinct whole-file source root.
                 (file_source / 'avatar').mkdir()

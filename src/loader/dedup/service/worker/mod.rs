@@ -94,6 +94,7 @@ struct PreparedWhole {
 
 mod batch;
 mod prepare;
+mod small_uploads;
 
 use batch::{flush_staged, manifest_memory_estimate};
 #[cfg(test)]
@@ -128,20 +129,46 @@ pub(super) async fn worker_loop(
     let mut next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
     let mut next_recovery = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
+    let mut uploads = small_uploads::Uploads::new();
     let mut pending_bytes = 0u64;
     let mut pending_manifest_memory = 0usize;
     loop {
         if shutdown.is_cancelled() {
+            while let Some(completed) = uploads.join_next().await {
+                small_uploads::finish(&mut worker, &incoming, completed).await?;
+            }
             // Finish already prepared archives before releasing the writer lock.
             // Backend failures are durably deferred by flush_staged.
             flush_staged(
                 &mut worker,
                 store.as_ref(),
                 settings.pack_limit,
+                settings.pack_upload_concurrency,
                 &mut pending,
             )
             .await?;
             return worker.shutdown().await;
+        }
+        while let Some(completed) = uploads.try_join_next() {
+            if small_uploads::finish(&mut worker, &incoming, completed).await? {
+                pause_or_shutdown(
+                    Duration::from_secs(settings.worker_retry_seconds),
+                    &shutdown,
+                )
+                .await;
+            }
+        }
+        if uploads.len() >= settings.resource_upload_concurrency {
+            if let Some(completed) = uploads.join_next().await {
+                if small_uploads::finish(&mut worker, &incoming, completed).await? {
+                    pause_or_shutdown(
+                        Duration::from_secs(settings.worker_retry_seconds),
+                        &shutdown,
+                    )
+                    .await;
+                }
+            }
+            continue;
         }
         // Recovery precedes claiming work so a retried job never hides its
         // previous multipart upload by becoming running again.
@@ -220,6 +247,7 @@ pub(super) async fn worker_loop(
                 &mut worker,
                 store.as_ref(),
                 settings.pack_limit,
+                settings.pack_upload_concurrency,
                 &mut pending,
             )
             .await?
@@ -232,7 +260,20 @@ pub(super) async fn worker_loop(
             }
             pending_bytes = 0;
             pending_manifest_memory = 0;
-            pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown).await;
+            if uploads.is_empty() {
+                pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown)
+                    .await;
+            } else {
+                tokio::select! {
+                    completed = uploads.join_next() => {
+                        if let Some(completed) = completed {
+                            small_uploads::finish(&mut worker, &incoming, completed).await?;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)) => {}
+                    _ = shutdown.cancelled() => {}
+                }
+            }
             continue;
         };
         if shutdown.is_cancelled() {
@@ -287,6 +328,7 @@ pub(super) async fn worker_loop(
                 &mut worker,
                 store.as_ref(),
                 settings.pack_limit,
+                settings.pack_upload_concurrency,
                 &mut pending,
             )
             .await?;
@@ -345,6 +387,16 @@ pub(super) async fn worker_loop(
                 match prepared {
                     Err(error) => Err(error),
                     Ok(prepared) => {
+                        if prepared.size <= crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT {
+                            let version = uuid::Uuid::new_v4();
+                            match register_version(&mut worker, &job, version, prepared.size, prepared.hash, Some(&prepared.content_type)).await {
+                                Ok(()) => {
+                                    small_uploads::start(&mut uploads, store.clone(), job.clone(), version, prepared, local_hot);
+                                    return Ok(());
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
                         let PreparedWhole {
                             file,
                             size,
@@ -399,6 +451,7 @@ pub(super) async fn worker_loop(
                                 }
                             },
                         }
+                        }
                     }
                 }
             };
@@ -435,6 +488,7 @@ pub(super) async fn worker_loop(
                 &mut worker,
                 store.as_ref(),
                 settings.pack_limit,
+                settings.pack_upload_concurrency,
                 &mut pending,
             )
             .await?;
@@ -500,6 +554,7 @@ pub(super) async fn worker_loop(
                 &mut worker,
                 store.as_ref(),
                 settings.pack_limit,
+                settings.pack_upload_concurrency,
                 &mut pending,
             )
             .await?;
@@ -576,6 +631,7 @@ pub(super) async fn worker_loop(
                         &mut worker,
                         store.as_ref(),
                         settings.pack_limit,
+                        settings.pack_upload_concurrency,
                         &mut pending,
                     )
                     .await?;
@@ -606,6 +662,7 @@ pub(super) async fn worker_loop(
                         &mut worker,
                         store.as_ref(),
                         settings.pack_limit,
+                        settings.pack_upload_concurrency,
                         &mut pending,
                     )
                     .await?;

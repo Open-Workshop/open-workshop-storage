@@ -204,6 +204,8 @@ Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
 `OW_DEDUP_STAGING_LIMIT_BYTES` (per file), `OW_DEDUP_STAGING_TOTAL_BYTES`
 (shared by archive and resource preparation), `OW_DEDUP_MAX_SOURCE_BYTES`,
 `OW_DEDUP_MAX_UNPACKED_BYTES`, `OW_DEDUP_PACK_BYTES`,
+`OW_DEDUP_PACK_UPLOAD_CONCURRENCY` (1–16), `OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES`,
+`OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY` (1–16), `OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES`,
 `OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
 `OW_DEDUP_CHUNK_MAX_BYTES`, `OW_DEDUP_COMPRESSION_LEVEL` (1–3),
 `OW_DEDUP_MAX_ARCHIVE_ENTRIES`,
@@ -213,6 +215,16 @@ limits may apply on top of the source read ceiling. These safeguards do not repl
 or a test under real traffic. A separate S3 service must have its own I/O and
 memory limits. Reserve checks operate on the staging filesystem, so local S3
 data and staging should be on that same filesystem for the reserve to apply.
+The configured pack-upload memory budget must cover `(2 * concurrency + 1)`
+packs: the assembling pack and an upload and readback buffer per active pack.
+This limits these buffers, not the process's total memory consumption. Archive
+and whole-file lanes claim independent jobs concurrently, but overlapping
+logical keys (including move sources and destinations) must wait for one another.
+Within the resource lane, up to the configured count of files of at most 8 MiB
+can transfer concurrently. The resource-upload budget must cover two 8 MiB
+buffers per upload; it excludes image conversion and other process memory.
+The worker publishes each object only after verification. Larger files use
+the existing bounded multipart path and wait for its completion.
 The separate database-host disk guard must update `ow_dedup_control.updated_at`
 at least every 90 seconds; a stale heartbeat or `disk_paused=1` pauses work.
 On storage, an exclusive staging lock lets the Loader remove its own stale

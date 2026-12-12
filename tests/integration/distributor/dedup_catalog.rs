@@ -163,6 +163,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         source.len() as u64,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await?;

@@ -97,6 +97,7 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         data.len() as u64,
         &mut spool,
         1024 * 1024,
+        4,
         &IngestMetrics::default(),
     )
     .await?;
@@ -112,7 +113,7 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         "test must contain multiple delayed packs"
     );
     assert!(
-        wall_ms + 500 < put_ms + get_ms,
+        wall_ms.saturating_mul(2) < put_ms + get_ms,
         "expected overlap: wall={wall_ms}, network sum={}",
         put_ms + get_ms
     );
@@ -226,6 +227,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             123,
             &mut spool,
             1024 * 1024,
+            2,
             &IngestMetrics {
                 hash_ms: 17,
                 prepare_ms: 23,
@@ -257,6 +259,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 123,
                 &mut spool,
                 1024 * 1024,
+                2,
                 &IngestMetrics::default(),
             )
             .await?;
@@ -376,6 +379,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         456,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default()
     )
     .await
@@ -405,6 +409,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         456,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default()
     )
     .await
@@ -439,6 +444,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         456,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await?;
@@ -543,6 +549,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             5000,
             &mut spool,
             1024 * 1024,
+            2,
             &IngestMetrics::default(),
         )
         .await?;

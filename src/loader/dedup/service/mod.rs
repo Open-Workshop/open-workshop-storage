@@ -143,21 +143,9 @@ pub async fn run(
     } else {
         format!("{}/{}", settings.s3_bucket, settings.s3_prefix)
     };
-    let (worker, resource_worker) = if std::env::var("OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS").as_deref()
-        == Ok("1")
-    {
-        let (archives, resources) = queue
-            .workers_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
-            .await?;
-        (archives, Some(resources))
-    } else {
-        (
-            queue
-                .worker_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
-                .await?,
-            None,
-        )
-    };
+    let (worker, resource_worker) = queue
+        .workers_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
+        .await?;
     for entry in std::fs::read_dir(&settings.staging_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -334,26 +322,21 @@ pub async fn run(
         crate::shared::telemetry::trace_request,
     ));
     let resources = async {
-        match resource_worker {
-            Some(worker) => {
-                worker::worker_loop(
-                    worker,
-                    lookup_pool.clone(),
-                    settings.clone(),
-                    store.clone(),
-                    bucket.clone(),
-                    worker::Sources {
-                        incoming: incoming.clone(),
-                        hot: hot.clone(),
-                    },
-                    shutdown.clone(),
-                )
-                .await
-            }
-            None => {
-                shutdown.cancelled().await;
-                Ok(())
-            }
+        {
+            let worker = resource_worker;
+            worker::worker_loop(
+                worker,
+                lookup_pool.clone(),
+                settings.clone(),
+                store.clone(),
+                bucket.clone(),
+                worker::Sources {
+                    incoming: incoming.clone(),
+                    hot: hot.clone(),
+                },
+                shutdown.clone(),
+            )
+            .await
         }
     };
     let worker = worker::worker_loop(

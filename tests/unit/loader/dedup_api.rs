@@ -483,6 +483,10 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        pack_upload_concurrency: 2,
+        pack_upload_memory_limit: 1024 * 1024 * 1024,
+        resource_upload_concurrency: 2,
+        resource_upload_memory_limit: 33554432,
         chunk_params: ChunkParams {
             min: 32768,
             average: 131072,

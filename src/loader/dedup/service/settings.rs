@@ -27,6 +27,10 @@ pub struct Settings {
     pub max_source: u64,
     pub max_unpacked: u64,
     pub pack_limit: usize,
+    pub pack_upload_concurrency: usize,
+    pub pack_upload_memory_limit: usize,
+    pub resource_upload_concurrency: usize,
+    pub resource_upload_memory_limit: usize,
     pub chunk_params: ChunkParams,
     pub compression_level: i32,
     pub max_archive_entries: usize,
@@ -102,6 +106,16 @@ impl Settings {
             max_source: number("OW_DEDUP_MAX_SOURCE_BYTES")?,
             max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES")?,
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES")?)?,
+            pack_upload_concurrency: usize::try_from(number("OW_DEDUP_PACK_UPLOAD_CONCURRENCY")?)?,
+            pack_upload_memory_limit: usize::try_from(number(
+                "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES",
+            )?)?,
+            resource_upload_concurrency: usize::try_from(number(
+                "OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY",
+            )?)?,
+            resource_upload_memory_limit: usize::try_from(number(
+                "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES",
+            )?)?,
             chunk_params: ChunkParams {
                 min: usize::try_from(number("OW_DEDUP_CHUNK_MIN_BYTES")?)?,
                 average: usize::try_from(number("OW_DEDUP_CHUNK_AVERAGE_BYTES")?)?,
@@ -200,6 +214,32 @@ impl Settings {
         }
         if !(1024 * 1024..=128 * 1024 * 1024).contains(&settings.pack_limit) {
             anyhow::bail!("pack size limit must be between 1 and 128 MiB");
+        }
+        if !(1..=16).contains(&settings.pack_upload_concurrency) {
+            anyhow::bail!("OW_DEDUP_PACK_UPLOAD_CONCURRENCY must be between 1 and 16");
+        }
+        // Account for an assembling pack, each upload and each readback.
+        let required = settings
+            .pack_upload_concurrency
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(settings.pack_limit))
+            .ok_or_else(|| anyhow::anyhow!("pack upload memory limit overflow"))?;
+        if required > settings.pack_upload_memory_limit {
+            anyhow::bail!("OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES is too small for the configured pack size and concurrency");
+        }
+        if !(1..=16).contains(&settings.resource_upload_concurrency) {
+            anyhow::bail!("OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY must be between 1 and 16");
+        }
+        let small_upload_budget = settings
+            .resource_upload_concurrency
+            .checked_mul(crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT as usize)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("resource upload memory limit overflow"))?;
+        if small_upload_budget > settings.resource_upload_memory_limit {
+            anyhow::bail!(
+                "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES is too small for the configured concurrency"
+            );
         }
         if settings.s3_prefix.len() > 128
             || (!settings.s3_prefix.is_empty()

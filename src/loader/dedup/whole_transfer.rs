@@ -22,6 +22,7 @@ use crate::loader::dedup::whole::{
 use crate::shared::s3_telemetry;
 
 const MIN_PART: u64 = 8 * 1024 * 1024;
+pub(crate) const SMALL_UPLOAD_LIMIT: u64 = MIN_PART;
 const MAX_PART: u64 = 64 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 
@@ -160,6 +161,65 @@ async fn verify_object(
         anyhow::bail!("S3 whole-file verification failed");
     }
     Ok(())
+}
+
+/// Transfer one already-registered immutable small object without borrowing
+/// the queue connection. Publication remains the serialized worker's job.
+pub(crate) async fn upload_small_object(
+    store: &dyn ObjectStore,
+    id: uuid::Uuid,
+    source: std::fs::File,
+    expected_size: u64,
+    expected_hash: [u8; 32],
+    content_type: &str,
+) -> anyhow::Result<WholeTransferMetrics> {
+    if expected_size > SMALL_UPLOAD_LIMIT
+        || content_type.is_empty()
+        || content_type.len() > 255
+        || content_type.bytes().any(|b| b.is_ascii_control())
+    {
+        anyhow::bail!("invalid small object upload");
+    }
+    let path = Path::from(format!("objects/{id}"));
+    let mut source = tokio::fs::File::from_std(source);
+    source.seek(std::io::SeekFrom::Start(0)).await?;
+    let start = Instant::now();
+    let mut data = Vec::with_capacity(expected_size as usize);
+    (&mut source)
+        .take(expected_size + 1)
+        .read_to_end(&mut data)
+        .await?;
+    if data.len() as u64 != expected_size || Sha256::digest(&data).as_slice() != expected_hash {
+        anyhow::bail!("source changed during whole-file upload");
+    }
+    let mut attributes = Attributes::new();
+    attributes.insert(Attribute::ContentType, content_type.to_owned().into());
+    let result = store
+        .put_opts(
+            &path,
+            Bytes::from(data).into(),
+            PutOptions {
+                mode: PutMode::Create,
+                attributes,
+                ..Default::default()
+            },
+        )
+        .await;
+    let upload_ms = elapsed_ms(start);
+    let verification = Instant::now();
+    let check = verify_object(store, &path, expected_size, &expected_hash).await;
+    let verify_ms = elapsed_ms(verification);
+    match (result, check) {
+        (_, Ok(())) => {}
+        (Err(error), Err(_)) => return Err(error.into()),
+        (Ok(_), Err(error)) => return Err(error),
+    }
+    Ok(WholeTransferMetrics {
+        upload_ms,
+        verify_ms,
+        parts: 0,
+        source_bytes: expected_size,
+    })
 }
 
 /// Upload and verify a previously registered file version. `bucket` and

@@ -1,6 +1,116 @@
 use super::*;
 
 #[tokio::test]
+async fn migration_lanes_exclude_overlapping_keys_but_claim_independent_jobs() -> anyhow::Result<()>
+{
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &name).await?;
+    let pool = queue.read_pool();
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let key = format!("test/{}", uuid::Uuid::new_v4());
+    let other = format!("test/{}", uuid::Uuid::new_v4());
+    let archive = queue
+        .enqueue(&key, "archive-source", &serde_json::json!({}))
+        .await?;
+    let same = queue
+        .enqueue_file(
+            "put_file",
+            &key,
+            "file-source",
+            &serde_json::json!({}),
+            uuid::Uuid::new_v4(),
+        )
+        .await?;
+    let independent = queue
+        .enqueue_file(
+            "put_file",
+            &other,
+            "file-source",
+            &serde_json::json!({}),
+            uuid::Uuid::new_v4(),
+        )
+        .await?;
+    // Explicit timestamps make the order independent of clock resolution.
+    sqlx::query(
+        "UPDATE ow_dedup_jobs SET created_at=CURRENT_TIMESTAMP(6)-INTERVAL 2 SECOND WHERE id=?",
+    )
+    .bind(&archive)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE ow_dedup_jobs SET created_at=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",
+    )
+    .bind(&same)
+    .execute(&pool)
+    .await?;
+    let (mut archives, mut resources) = queue
+        .workers_for_storage("http://127.0.0.1:3900", "test-primary", "test-region")
+        .await?;
+    let (a, r) = tokio::join!(archives.next_ordered(false), resources.next_ordered(false));
+    assert_eq!(a?.expect("archive claimed").id, archive);
+    assert_eq!(r?.expect("independent resource claimed").id, independent);
+    resources.finish(&independent, None).await?;
+    assert!(resources.next_ordered(false).await?.is_none());
+    archives.finish(&archive, None).await?;
+    assert_eq!(
+        resources
+            .next_ordered(false)
+            .await?
+            .expect("blocked resource claimed after archive")
+            .id,
+        same
+    );
+    resources.finish(&same, None).await?;
+    let prepared = format!("prepared/file/{}", uuid::Uuid::new_v4());
+    let prepare = queue
+        .enqueue(&prepared, "archive-source", &serde_json::json!({}))
+        .await?;
+    let moved = queue
+        .enqueue_file_move(&prepared, "resource/test-move", false, uuid::Uuid::new_v4())
+        .await?;
+    sqlx::query(
+        "UPDATE ow_dedup_jobs SET created_at=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",
+    )
+    .bind(&prepare)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        archives
+            .next_ordered(false)
+            .await?
+            .expect("prepare claimed")
+            .id,
+        prepare
+    );
+    assert!(
+        resources.next_ordered(false).await?.is_none(),
+        "move must wait for its source"
+    );
+    archives.finish(&prepare, None).await?;
+    assert_eq!(
+        resources
+            .next_ordered(false)
+            .await?
+            .expect("move claimed")
+            .id,
+        moved
+    );
+    resources.finish(&moved, None).await?;
+    archives.shutdown().await?;
+    resources.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn signed_service_can_shrink_reserved_maximum_before_upload() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());

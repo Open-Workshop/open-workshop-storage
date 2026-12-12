@@ -138,6 +138,7 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         0,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await;
@@ -369,6 +370,7 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         0,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await?;

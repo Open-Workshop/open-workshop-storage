@@ -99,6 +99,10 @@ async fn shutdown_waits_for_an_inflight_private_upload() -> anyhow::Result<()> {
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        pack_upload_concurrency: 2,
+        pack_upload_memory_limit: 1024 * 1024 * 1024,
+        resource_upload_concurrency: 2,
+        resource_upload_memory_limit: 33554432,
         chunk_params: super::ChunkParams {
             min: 32768,
             average: 131072,

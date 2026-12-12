@@ -64,6 +64,7 @@ async fn put_archive(
         data.len() as u64,
         &mut spool,
         1024 * 1024,
+        2,
         &IngestMetrics::default(),
     )
     .await?;

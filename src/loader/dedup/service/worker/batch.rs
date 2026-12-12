@@ -22,6 +22,7 @@ pub(super) async fn flush_staged(
     worker: &mut Worker,
     store: &dyn ObjectStore,
     pack_limit: usize,
+    concurrency: usize,
     pending: &mut Vec<StagedJob>,
 ) -> anyhow::Result<bool> {
     if pending.is_empty() {
@@ -29,6 +30,8 @@ pub(super) async fn flush_staged(
     }
     let attributes = vec![
         KeyValue::new("ow.storage.batch.jobs", pending.len() as i64),
+        KeyValue::new("ow.storage.pack.upload_concurrency", concurrency as i64),
+        KeyValue::new("ow.storage.pack.limit_bytes", pack_limit as i64),
         KeyValue::new(
             "ow.storage.job.ids",
             opentelemetry::Value::Array(opentelemetry::Array::String(
@@ -51,6 +54,7 @@ pub(super) async fn flush_staged(
                     item.prepared.source_bytes,
                     &mut item.prepared.spool,
                     pack_limit,
+                    concurrency,
                     &item.prepared.metrics,
                 )
                 .await
@@ -66,7 +70,7 @@ pub(super) async fn flush_staged(
                         metrics: &item.prepared.metrics,
                     })
                     .collect();
-                commit_batch(worker, store, &mut items, pack_limit).await
+                commit_batch(worker, store, &mut items, pack_limit, concurrency).await
             };
         if result.is_err() {
             Context::current().span().set_status(opentelemetry::trace::Status::error("batch commit failed"));
@@ -109,6 +113,7 @@ pub(super) async fn flush_staged(
                     item.prepared.source_bytes,
                     &mut item.prepared.spool,
                     pack_limit,
+                    concurrency,
                     &item.prepared.metrics,
                 )
                     .await;

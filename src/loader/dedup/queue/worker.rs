@@ -189,9 +189,13 @@ impl Worker {
         let lane = self.lane_name();
         let worker_lane = self.lane;
         let mut tx = self.connection.begin().await?;
+        // Serialize the short claim decision across lanes. The job itself
+        // runs outside this lock, and the disk guard uses a different row.
+        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
         if hot_queue {
-            // Serialize registration and expiry with the ordering decision;
-            // a not-yet-committed earlier ticket must not be overtaken.
+            // Hot-ticket registration must also serialize with this choice.
             sqlx::query("SELECT id FROM ow_hot_admission_lock WHERE id=1 FOR UPDATE")
                 .fetch_one(&mut *tx)
                 .await?;
@@ -206,9 +210,18 @@ impl Worker {
             WorkerLane::Archives => " AND (o.kind IS NULL OR o.kind NOT IN ('put_file','replace_file','delete_file','move_file'))",
             WorkerLane::Resources => " AND o.kind IN ('put_file','replace_file','delete_file','move_file')",
         };
+        // A move touches both its source and destination; other operations
+        // touch their object key. Never claim overlapping running operations.
+        // Preserve submission order for overlapping queued migration jobs.
+        let earlier = if hot_queue {
+            "c.status='running'"
+        } else {
+            "(c.status='running' OR (c.status='queued' AND (c.created_at<j.created_at OR (c.created_at=j.created_at AND c.id<j.id))))"
+        };
+        let conflict_filter = format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c LEFT JOIN ow_dedup_job_operations co ON co.job_id=c.id WHERE c.id<>j.id AND {earlier} AND (c.object_key=j.object_key OR (o.kind IN ('move_archive','move_file') AND c.object_key=j.source) OR (co.kind IN ('move_archive','move_file') AND c.source=j.object_key) OR (o.kind IN ('move_archive','move_file') AND co.kind IN ('move_archive','move_file') AND c.source=j.source)))");
         let query = query.replacen(
             " WHERE j.status='queued'",
-            &format!(" WHERE j.status='queued'{lane_filter}"),
+            &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter}"),
             1,
         );
         let row = sqlx::query(&query).fetch_optional(&mut *tx).await?;

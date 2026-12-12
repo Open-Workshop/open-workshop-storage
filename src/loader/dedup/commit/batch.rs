@@ -8,10 +8,12 @@ pub async fn commit_batch(
     store: &dyn ObjectStore,
     items: &mut [BatchItem<'_>],
     pack_limit: usize,
+    concurrency: usize,
 ) -> anyhow::Result<()> {
     if items.len() < 2
         || items.len() > 64
         || !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit)
+        || !(1..=16).contains(&concurrency)
     {
         anyhow::bail!("invalid ingest batch limits");
     }
@@ -167,11 +169,6 @@ pub async fn commit_batch(
     }
     let mut packs = Vec::new();
     let mut uploads = FuturesUnordered::new();
-    let concurrency = if pack_limit <= PARALLEL_PACK_MAX_BYTES {
-        2
-    } else {
-        1
-    };
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut timings = UploadTimings::default();
