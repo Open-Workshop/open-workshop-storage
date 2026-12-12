@@ -1,0 +1,22 @@
+# Example: include the upstream in http and the location in the TLS server.
+# Adjust the endpoint and memory budget for the actual host before use.
+upstream ow_dedup_distributor {
+    server 127.0.0.1:__DISTRIBUTOR_PORT__;
+    keepalive 16;
+}
+
+location ^~ /download/ {
+    proxy_pass http://ow_dedup_distributor;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # At most approximately 4 MiB of response buffers per active download;
+    # nginx allocates buffers on demand. No spill to disk in this example.
+    proxy_buffering on;
+    proxy_buffer_size 64k;
+    proxy_buffers 32 128k;
+    proxy_busy_buffers_size 256k;
+    proxy_max_temp_file_size 0;
+}

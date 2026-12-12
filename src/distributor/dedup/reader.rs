@@ -10,7 +10,8 @@ use object_store::{
 use tokio::sync::Semaphore;
 
 use crate::distributor::dedup::{
-    catalog::Catalog, hot_cache::HotHandle, hot_settings::HotSettings, signed::SignedUrls,
+    catalog::Catalog, hot_cache::HotHandle, hot_settings::HotSettings, integrity::IntegrityPolicy,
+    signed::SignedUrls,
 };
 
 pub struct Reader {
@@ -22,6 +23,7 @@ pub struct Reader {
     pub plan_budget_bytes: usize,
     pub max_blurhash_bytes: u64,
     pub hot: Option<Arc<HotHandle>>,
+    pub integrity: Arc<IntegrityPolicy>,
 }
 
 impl Reader {
@@ -51,6 +53,22 @@ impl Reader {
         // Validate every bound before opening the database or S3. The second
         // argument is a safety ceiling, never a fallback for missing config.
         let concurrency = required_bounded_setting("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 64)?;
+        let integrity_percent: u8 = required("OW_DISTRIBUTOR_CHUNK_VERIFY_PERCENT")?
+            .parse()
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "OW_DISTRIBUTOR_CHUNK_VERIFY_PERCENT must be an integer from 0 to 100"
+                )
+            })?;
+        if integrity_percent > 100 {
+            anyhow::bail!("OW_DISTRIBUTOR_CHUNK_VERIFY_PERCENT must be from 0 to 100");
+        }
+        let integrity_concurrency =
+            required_bounded_setting("OW_DISTRIBUTOR_CHUNK_VERIFY_CONCURRENCY", 64)?;
+        let integrity = Arc::new(IntegrityPolicy::new(
+            integrity_percent,
+            integrity_concurrency,
+        )?);
         let chunk_lookup_batch = required_bounded_setting(
             "OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH",
             super::catalog::MAX_CHUNK_LOOKUP_BATCH,
@@ -144,6 +162,7 @@ impl Reader {
             plan_budget_bytes,
             max_blurhash_bytes,
             hot,
+            integrity,
         })))
     }
 }

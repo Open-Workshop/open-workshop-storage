@@ -187,6 +187,9 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
             plan_budget_bytes: 1024 * 1024,
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
+            integrity: Arc::new(
+                open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
+            ),
         });
         let app = build_dedup_distributor_router(state, reader);
         let batch = serde_json::json!({"paths":[format!("/download/{key}")]}).to_string();
@@ -298,6 +301,9 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
             plan_budget_bytes: 1024 * 1024,
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
+            integrity: Arc::new(
+                open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
+            ),
         });
         let app_a = build_dedup_distributor_router(
             common::test_state_with_config(config.clone()),

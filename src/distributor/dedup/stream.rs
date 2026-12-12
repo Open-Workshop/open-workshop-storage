@@ -266,10 +266,32 @@ pub fn body_with_hot_context(
     hot: Option<HotRead>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Body {
+    body_with_policy(plan, store, hot, permit, None)
+}
+
+/// A policy is mandatory for catalog-backed archive frames.
+pub fn body_with_integrity(
+    plan: ArchivePlan,
+    store: Arc<dyn ObjectStore>,
+    hot: Option<HotRead>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    integrity: Arc<super::integrity::IntegrityPolicy>,
+) -> Body {
+    body_with_policy(plan, store, hot, permit, Some(integrity))
+}
+
+fn body_with_policy(
+    plan: ArchivePlan,
+    store: Arc<dyn ObjectStore>,
+    hot: Option<HotRead>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    integrity: Option<Arc<super::integrity::IntegrityPolicy>>,
+) -> Body {
     let source = stream::iter(plan.segments)
         .map(move |segment| {
             let store = store.clone();
             let hot = hot.clone();
+            let integrity = integrity.clone();
             async move {
                 let bytes = match segment {
                     Segment::Inline(bytes) => bytes,
@@ -296,6 +318,31 @@ pub fn body_with_hot_context(
                             ),
                         )
                         .await?
+                    }
+                    Segment::VerifiedRange { key, start, length, frames, output_start, output_end } => {
+                        crate::shared::telemetry::operation(
+                            "Storage: verify archive chunks",
+                            vec![KeyValue::new("ow.storage.read.range_bytes", i64::try_from(length).unwrap_or(i64::MAX))],
+                            async {
+                                let bytes = read_range(
+                                    store.as_ref(),
+                                    hot.as_ref().map(|h| (h.store.as_ref(), h.index.as_ref(), h.events.as_ref(), h.timeout)),
+                                    &key, start, length,
+                                ).await?;
+                                let policy = integrity.ok_or_else(|| io::Error::other("chunk verification policy is required"))?;
+                                let result = super::integrity::verify(bytes, frames, policy).await.and_then(|bytes| {
+                                    let first = usize::try_from(output_start).map_err(io::Error::other)?;
+                                    let last = usize::try_from(output_end).map_err(io::Error::other)?;
+                                    if first >= last || last > bytes.len() { return Err(io::Error::other("invalid verified range slice")); }
+                                    Ok(bytes.slice(first..last))
+                                });
+                                if let Err(error) = &result {
+                                    super::observability::chunk_integrity_failure();
+                                    tracing::error!(pack_key=%key, range_start=start, range_bytes=length, %error, "archive chunk integrity verification failed");
+                                }
+                                result
+                            },
+                        ).await?
                     }
                 };
                 Ok::<_, io::Error>(bytes)

@@ -99,6 +99,8 @@ struct Instruments {
     duration: Histogram<f64>,
     events_dropped: Counter<u64>,
     deliveries: Counter<u64>,
+    integrity_failures: Counter<u64>,
+    integrity_samples: Counter<u64>,
     blurhash_images: Counter<u64>,
     blurhash_requests: Counter<u64>,
     blurhash_duration: Histogram<f64>,
@@ -117,6 +119,8 @@ fn instruments() -> &'static Instruments {
             duration: meter.f64_histogram("ow.storage.s3.read.duration").with_description("S3 range read duration").with_unit("ms").build(),
             events_dropped: meter.u64_counter("ow.storage.hot_cache.events.dropped").with_description("Hot cache bookkeeping events that could not be queued").build(),
             deliveries: meter.u64_counter("ow.storage.resource.deliveries").with_description("Resource responses by delivery method; redirects do not measure subsequent client downloads").build(),
+            integrity_failures: meter.u64_counter("ow.storage.chunk.integrity_failures").with_description("Archive chunk verification failures during downloads").build(),
+            integrity_samples: meter.u64_counter("ow.storage.chunk.integrity_samples").with_description("Chunks selected or skipped for integrity verification").build(),
             blurhash_images: meter.u64_counter("ow.blurhash.images").with_description("Unique image outcomes per completed BlurHash request").build(),
             blurhash_requests: meter.u64_counter("ow.blurhash.requests").with_description("Completed BlurHash batches by outcome").build(),
             blurhash_duration: meter.f64_histogram("ow.blurhash.request.duration").with_description("Completed BlurHash batch request duration").with_unit("ms").build(),
@@ -200,6 +204,16 @@ pub(super) fn delivery(method: &'static str) {
     instruments()
         .deliveries
         .add(1, &[KeyValue::new("method", method)]);
+}
+
+pub(super) fn chunk_integrity_failure() {
+    instruments().integrity_failures.add(1, &[]);
+}
+
+pub(super) fn chunk_integrity_samples(selected: usize, skipped: usize) {
+    let counter = &instruments().integrity_samples;
+    counter.add(selected as u64, &[KeyValue::new("decision", "selected")]);
+    counter.add(skipped as u64, &[KeyValue::new("decision", "skipped")]);
 }
 
 pub(super) fn dropped(event: &'static str) {

@@ -136,7 +136,7 @@ fn plans_archive_from_shared_frames_without_recompressing_content() {
     assert_eq!(
         plan.segments
             .iter()
-            .filter(|s| matches!(s, Segment::Range { .. }))
+            .filter(|s| matches!(s, Segment::VerifiedRange { .. }))
             .count(),
         1
     );
@@ -145,7 +145,10 @@ fn plans_archive_from_shared_frames_without_recompressing_content() {
     for segment in plan.segments {
         match segment {
             Segment::Inline(bytes) => result.extend_from_slice(&bytes),
-            Segment::Range { key, start, length } => {
+            Segment::Range { key, start, length }
+            | Segment::VerifiedRange {
+                key, start, length, ..
+            } => {
                 assert_eq!(key, "packs/a");
                 result.extend_from_slice(&pack[start as usize..(start + length) as usize]);
             }
@@ -166,6 +169,120 @@ fn plans_archive_from_shared_frames_without_recompressing_content() {
         plan::build(&manifest, &HashMap::new(), 1024, 16384),
         Err(plan::PlanError::MissingChunk)
     ));
+}
+
+#[tokio::test]
+async fn corrupted_chunk_interrupts_stream_even_on_partial_ranges() {
+    use axum::body::Body;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+    use open_workshop_storage::distributor::dedup::{
+        plan::{ArchivePlan, Segment, VerifiedFrame},
+        stream,
+    };
+    use open_workshop_storage::shared::dedup_format::ChunkId;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let first = b"first chunk";
+    let second = b"second chunk";
+    let first_frame = zstd::bulk::compress(first, 1).unwrap();
+    let second_frame = zstd::bulk::compress(second, 1).unwrap();
+    let bytes = [first_frame.as_slice(), second_frame.as_slice()].concat();
+    let frames = vec![
+        VerifiedFrame {
+            id: ChunkId(Sha256::digest(first).into()),
+            plain_size: first.len() as u32,
+            offset: 0,
+            length: first_frame.len() as u32,
+        },
+        VerifiedFrame {
+            id: ChunkId(Sha256::digest(second).into()),
+            plain_size: second.len() as u32,
+            offset: first_frame.len() as u64,
+            length: second_frame.len() as u32,
+        },
+    ];
+    let memory = Arc::new(InMemory::new());
+    let key = Path::from("packs/integrity");
+    memory
+        .put(&key, Bytes::copy_from_slice(&bytes).into())
+        .await
+        .unwrap();
+    let store: Arc<dyn ObjectStore> = memory.clone();
+    let plan = ArchivePlan {
+        segments: vec![Segment::VerifiedRange {
+            key: key.to_string(),
+            start: 0,
+            length: bytes.len() as u64,
+            frames,
+            output_start: 0,
+            output_end: bytes.len() as u64,
+        }],
+        compressed_bytes: bytes.len() as u64,
+        unpacked_bytes: (first.len() + second.len()) as u64,
+    };
+    let policy = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2).unwrap(),
+    );
+    let actual =
+        stream::body_with_integrity(plan.clone(), store.clone(), None, None, policy.clone())
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+    assert_eq!(actual.as_ref(), bytes);
+    let start = 2;
+    let end = bytes.len() as u64 - 2;
+    let partial = stream::body_with_integrity(
+        plan.slice(start, end).unwrap(),
+        store.clone(),
+        None,
+        None,
+        policy.clone(),
+    )
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    assert_eq!(partial.as_ref(), &bytes[start as usize..end as usize]);
+
+    let corrupt = zstd::bulk::compress(b"broken chunk", 1).unwrap();
+    assert_eq!(corrupt.len(), second_frame.len());
+    let corrupt_bytes = [first_frame.as_slice(), corrupt.as_slice()].concat();
+    memory
+        .put(&key, Bytes::from(corrupt_bytes).into())
+        .await
+        .unwrap();
+    let broken: Body =
+        stream::body_with_integrity(plan.clone(), store.clone(), None, None, policy.clone());
+    assert!(
+        broken.collect().await.is_err(),
+        "incorrect decoded data must fail the stream"
+    );
+    let partial = plan
+        .slice(first_frame.len() as u64 + 1, bytes.len() as u64 - 1)
+        .unwrap();
+    assert!(
+        stream::body_with_integrity(partial, store.clone(), None, None, policy)
+            .collect()
+            .await
+            .is_err(),
+        "partial requests must verify the whole touched frame"
+    );
+    let disabled = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 2).unwrap(),
+    );
+    assert!(
+        stream::body_with_integrity(plan, store, None, None, disabled)
+            .collect()
+            .await
+            .is_ok()
+    );
+    assert!(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(101, 2).is_err()
+    );
 }
 
 #[tokio::test]

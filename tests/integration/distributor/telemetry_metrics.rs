@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
 use open_workshop_storage::distributor::dedup::{
     hot_pack::{Builder, CacheHit, Index, SourceRange},
-    plan::{ArchivePlan, Segment},
+    plan::{ArchivePlan, Segment, VerifiedFrame},
     stream,
 };
 use opentelemetry::global;
@@ -31,14 +31,12 @@ impl PushMetricExporter for Capture {
             for metric in scope.metrics() {
                 if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
                     for point in sum.data_points() {
-                        if let Some(source) =
-                            point.attributes().find(|kv| kv.key.as_str() == "source")
-                        {
-                            captured.insert(
-                                (metric.name().to_owned(), source.value.to_string()),
-                                point.value(),
-                            );
-                        }
+                        let source = point
+                            .attributes()
+                            .find(|kv| matches!(kv.key.as_str(), "source" | "decision"))
+                            .map(|attribute| attribute.value.to_string())
+                            .unwrap_or_default();
+                        captured.insert((metric.name().to_owned(), source), point.value());
                     }
                 }
             }
@@ -107,24 +105,25 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
     );
     assert_eq!(body.collect().await.unwrap().to_bytes(), "abcdefgh");
     provider.force_flush().unwrap();
-    let values = captured.lock().unwrap();
-    assert_eq!(
-        values.get(&("ow.storage.s3.read.bytes".into(), "hot".into())),
-        Some(&4)
-    );
-    assert_eq!(
-        values.get(&("ow.storage.s3.read.bytes".into(), "primary".into())),
-        Some(&4)
-    );
-    assert_eq!(
-        values.get(&("ow.storage.s3.reads".into(), "hot".into())),
-        Some(&1)
-    );
-    assert_eq!(
-        values.get(&("ow.storage.s3.reads".into(), "primary".into())),
-        Some(&1)
-    );
-    drop(values);
+    {
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.get(&("ow.storage.s3.read.bytes".into(), "hot".into())),
+            Some(&4)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.s3.read.bytes".into(), "primary".into())),
+            Some(&4)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.s3.reads".into(), "hot".into())),
+            Some(&1)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.s3.reads".into(), "primary".into())),
+            Some(&1)
+        );
+    }
 
     let mut builder = Builder::new(8, 2).unwrap();
     for (offset, data) in [(0, &b"abcd"[..]), (4, &b"efgh"[..])] {
@@ -165,7 +164,7 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
     assert_eq!(
         stream::body_with_hot_cache(
             plan,
-            cold,
+            cold.clone(),
             Some((hot, Arc::new(index), Duration::from_secs(1))),
             None
         )
@@ -176,15 +175,117 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
         "abcdefgh"
     );
     provider.force_flush().unwrap();
-    let values = captured.lock().unwrap();
-    assert_eq!(
-        values.get(&("ow.storage.s3.reads".into(), "hot".into())),
-        Some(&2)
+    {
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.get(&("ow.storage.s3.reads".into(), "hot".into())),
+            Some(&2)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.s3.read.bytes".into(), "hot".into())),
+            Some(&12)
+        );
+    }
+    let bad_frame = zstd::bulk::compress(b"bad", 1).unwrap();
+    cold.put(
+        &Path::from("broken"),
+        Bytes::copy_from_slice(&bad_frame).into(),
+    )
+    .await
+    .unwrap();
+    let broken = ArchivePlan {
+        segments: vec![Segment::VerifiedRange {
+            key: "broken".into(),
+            start: 0,
+            length: bad_frame.len() as u64,
+            frames: vec![VerifiedFrame {
+                id: open_workshop_storage::shared::dedup_format::ChunkId([0; 32]),
+                plain_size: 3,
+                offset: 0,
+                length: bad_frame.len() as u32,
+            }],
+            output_start: 0,
+            output_end: bad_frame.len() as u64,
+        }],
+        compressed_bytes: bad_frame.len() as u64,
+        unpacked_bytes: 3,
+    };
+    let policy = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2).unwrap(),
     );
-    assert_eq!(
-        values.get(&("ow.storage.s3.read.bytes".into(), "hot".into())),
-        Some(&12)
+    assert!(
+        stream::body_with_integrity(broken, cold.clone(), None, None, policy)
+            .collect()
+            .await
+            .is_err()
     );
-    drop(values);
+    provider.force_flush().unwrap();
+    {
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.get(&("ow.storage.chunk.integrity_failures".into(), "".into())),
+            Some(&1)
+        );
+    }
+    use sha2::{Digest, Sha256};
+    let frame = zstd::bulk::compress(b"data", 1).unwrap();
+    let packed = frame.repeat(1000);
+    cold.put(&Path::from("sample"), Bytes::from(packed.clone()).into())
+        .await
+        .unwrap();
+    let frames = (0..1000)
+        .map(|i| VerifiedFrame {
+            id: open_workshop_storage::shared::dedup_format::ChunkId(
+                Sha256::digest(b"data").into(),
+            ),
+            plain_size: 4,
+            offset: (i * frame.len()) as u64,
+            length: frame.len() as u32,
+        })
+        .collect();
+    let sampled = ArchivePlan {
+        segments: vec![Segment::VerifiedRange {
+            key: "sample".into(),
+            start: 0,
+            length: packed.len() as u64,
+            frames,
+            output_start: 0,
+            output_end: packed.len() as u64,
+        }],
+        compressed_bytes: packed.len() as u64,
+        unpacked_bytes: 4000,
+    };
+    let policy = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(50, 2).unwrap(),
+    );
+    assert!(
+        stream::body_with_integrity(sampled, cold, None, None, policy)
+            .collect()
+            .await
+            .is_ok()
+    );
+    provider.force_flush().unwrap();
+    {
+        let values = captured.lock().unwrap();
+        let selected = values
+            .get(&(
+                "ow.storage.chunk.integrity_samples".into(),
+                "selected".into(),
+            ))
+            .copied()
+            .unwrap();
+        let skipped = values
+            .get(&(
+                "ow.storage.chunk.integrity_samples".into(),
+                "skipped".into(),
+            ))
+            .copied()
+            .unwrap();
+        assert_eq!(selected + skipped, 1001);
+        assert!(
+            (300..=700).contains(&selected),
+            "50% sampling selected {selected} of 1000"
+        );
+    }
     provider.shutdown().unwrap();
 }

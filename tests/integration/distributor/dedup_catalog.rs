@@ -260,6 +260,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         plan_budget_bytes: 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: None,
+        integrity: Arc::new(
+            open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
+        ),
     });
     let app_state = common::test_state_with_config(config);
     let app = build_dedup_distributor_router(app_state.clone(), reader.clone());
@@ -310,6 +313,27 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         Some(b"test.txt".as_slice())
     );
     assert!(link.header().entry_type().is_symlink());
+    let location = &resolved
+        .chunks
+        .values()
+        .next()
+        .expect("chunk location")
+        .location;
+    let pack_path = ObjectPath::from(location.pack_key.clone());
+    let original_pack = store.get(&pack_path).await?.bytes().await?;
+    let mut damaged_pack = original_pack.to_vec();
+    damaged_pack[location.offset as usize] ^= 0xff;
+    store
+        .put(&pack_path, bytes::Bytes::from(damaged_pack).into())
+        .await?;
+    let damaged = common::call(&app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(damaged.status(), StatusCode::OK);
+    let damaged_result = damaged.into_body().collect().await;
+    store.put(&pack_path, original_pack.clone().into()).await?;
+    assert!(
+        damaged_result.is_err(),
+        "corrupt chunk must interrupt the response"
+    );
     let partial = common::call_with_headers(
         &app,
         Method::GET,
@@ -408,6 +432,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         plan_budget_bytes: 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: Some(HotHandle::from_cache(hot_cache.clone())),
+        integrity: Arc::new(
+            open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
+        ),
     });
     let hot_app = build_dedup_distributor_router(app_state.clone(), hot_reader);
     for _ in 0..2 {
@@ -455,10 +482,11 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
 
     assert!(delete_archive_metadata(&mut worker, &key).await?);
     assert!(reader.catalog.archive(&key).await?.is_none());
-    let compressed = stream::body(plan, store.clone())
-        .collect()
-        .await?
-        .to_bytes();
+    let compressed =
+        stream::body_with_integrity(plan, store.clone(), None, None, reader.integrity.clone())
+            .collect()
+            .await?
+            .to_bytes();
     let tar = zstd::stream::decode_all(Cursor::new(compressed))?;
     let mut archive = tar::Archive::new(Cursor::new(tar));
     let mut member = archive

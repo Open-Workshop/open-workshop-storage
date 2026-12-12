@@ -85,7 +85,10 @@ fn etag(plan: &ArchivePlan) -> String {
                 hash.update((bytes.len() as u64).to_le_bytes());
                 hash.update(bytes);
             }
-            Segment::Range { key, start, length } => {
+            Segment::Range { key, start, length }
+            | Segment::VerifiedRange {
+                key, start, length, ..
+            } => {
                 hash.update([1]);
                 hash.update((key.len() as u64).to_le_bytes());
                 hash.update(key.as_bytes());
@@ -303,7 +306,13 @@ pub async fn download(
             Some(cache) => Some(cache.read_context().await),
             None => None,
         };
-        stream::body_with_hot_context(plan, reader.store.clone(), hot, Some(permit))
+        stream::body_with_integrity(
+            plan,
+            reader.store.clone(),
+            hot,
+            Some(permit),
+            reader.integrity.clone(),
+        )
     };
     response
         .body(body)

@@ -20,12 +20,28 @@ pub struct StoredChunk {
 }
 
 #[derive(Clone, Debug)]
+pub struct VerifiedFrame {
+    pub id: ChunkId,
+    pub plain_size: u32,
+    pub offset: u64,
+    pub length: u32,
+}
+
+#[derive(Clone, Debug)]
 pub enum Segment {
     Inline(Bytes),
     Range {
         key: String,
         start: u64,
         length: u64,
+    },
+    VerifiedRange {
+        key: String,
+        start: u64,
+        length: u64,
+        frames: Vec<VerifiedFrame>,
+        output_start: u64,
+        output_end: u64,
     },
 }
 
@@ -79,6 +95,28 @@ impl Builder {
                     .checked_add(key.len())
                     .ok_or(PlanError::Overflow)?;
                 *length
+            }
+            Segment::VerifiedRange {
+                key,
+                frames,
+                output_start,
+                output_end,
+                ..
+            } => {
+                self.inline_bytes = self
+                    .inline_bytes
+                    .checked_add(key.len())
+                    .and_then(|n| {
+                        n.checked_add(
+                            frames
+                                .len()
+                                .checked_mul(std::mem::size_of::<VerifiedFrame>())?,
+                        )
+                    })
+                    .ok_or(PlanError::Overflow)?;
+                output_end
+                    .checked_sub(*output_start)
+                    .ok_or(PlanError::InvalidSlice)?
             }
         };
         let plan_bytes = self
@@ -152,10 +190,10 @@ pub fn build(
         unpacked_bytes = unpacked_bytes
             .checked_add(file.content.plain_size)
             .ok_or(PlanError::Overflow)?;
-        let mut pending: Option<(String, u64, u64)> = None;
+        let mut pending: Option<(String, u64, u64, Vec<VerifiedFrame>)> = None;
         for chunk in &file.content.chunks {
             let stored = chunks.get(&chunk.id).ok_or(PlanError::MissingChunk)?;
-            if stored.plain_size != chunk.plain_size {
+            if stored.plain_size != chunk.plain_size || chunk.plain_size > manifest.parameters[2] {
                 return Err(PlanError::MissingChunk);
             }
             let location = &stored.location;
@@ -167,7 +205,7 @@ pub fn build(
                 .offset
                 .checked_add(size)
                 .ok_or(RangeError::Overflow)?;
-            let can_merge = pending.as_ref().is_some_and(|(key, start, length)| {
+            let can_merge = pending.as_ref().is_some_and(|(key, start, length, _)| {
                 key == &location.pack_key
                     && start.checked_add(*length) == Some(location.offset)
                     && length
@@ -175,18 +213,66 @@ pub fn build(
                         .is_some_and(|v| v <= max_range_bytes)
             });
             if can_merge {
-                if let Some((_, _, length)) = &mut pending {
+                if let Some((_, _, length, frames)) = &mut pending {
+                    let pending_bytes = frames
+                        .len()
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<VerifiedFrame>()))
+                        .and_then(|n| n.checked_add(builder.inline_bytes))
+                        .and_then(|n| {
+                            n.checked_add(
+                                builder
+                                    .segments
+                                    .len()
+                                    .checked_add(1)?
+                                    .checked_mul(std::mem::size_of::<Segment>())?,
+                            )
+                        })
+                        .ok_or(PlanError::Overflow)?;
+                    if pending_bytes > builder.metadata_budget {
+                        return Err(PlanError::MemoryLimit);
+                    }
+                    frames.push(VerifiedFrame {
+                        id: chunk.id,
+                        plain_size: chunk.plain_size,
+                        offset: *length,
+                        length: location.stored_size,
+                    });
                     *length += size;
                 }
             } else {
-                if let Some((key, start, length)) = pending.take() {
-                    builder.push(Segment::Range { key, start, length })?;
+                if let Some((key, start, length, frames)) = pending.take() {
+                    builder.push(Segment::VerifiedRange {
+                        key,
+                        start,
+                        length,
+                        frames,
+                        output_start: 0,
+                        output_end: length,
+                    })?;
                 }
-                pending = Some((location.pack_key.clone(), location.offset, size));
+                pending = Some((
+                    location.pack_key.clone(),
+                    location.offset,
+                    size,
+                    vec![VerifiedFrame {
+                        id: chunk.id,
+                        plain_size: chunk.plain_size,
+                        offset: 0,
+                        length: location.stored_size,
+                    }],
+                ));
             }
         }
-        if let Some((key, start, length)) = pending {
-            builder.push(Segment::Range { key, start, length })?;
+        if let Some((key, start, length, frames)) = pending {
+            builder.push(Segment::VerifiedRange {
+                key,
+                start,
+                length,
+                frames,
+                output_start: 0,
+                output_end: length,
+            })?;
         }
         if let Some(padding) = tar_frames::file_padding(file.content.plain_size)? {
             builder.push(Segment::Inline(padding))?;
@@ -221,6 +307,13 @@ impl ArchivePlan {
             let length = match segment {
                 Segment::Inline(bytes) => bytes.len() as u64,
                 Segment::Range { length, .. } => *length,
+                Segment::VerifiedRange {
+                    output_start,
+                    output_end,
+                    ..
+                } => output_end
+                    .checked_sub(*output_start)
+                    .ok_or(PlanError::InvalidSlice)?,
             };
             let next = offset.checked_add(length).ok_or(PlanError::Overflow)?;
             let begin = start.max(offset);
@@ -241,6 +334,50 @@ impl ArchivePlan {
                         start: original.checked_add(from).ok_or(PlanError::Overflow)?,
                         length: to - from,
                     },
+                    Segment::VerifiedRange {
+                        key,
+                        start: original,
+                        frames,
+                        output_start,
+                        ..
+                    } => {
+                        let requested_start =
+                            output_start.checked_add(from).ok_or(PlanError::Overflow)?;
+                        let requested_end =
+                            output_start.checked_add(to).ok_or(PlanError::Overflow)?;
+                        let selected: Vec<_> = frames
+                            .iter()
+                            .filter(|frame| {
+                                frame.offset < requested_end
+                                    && frame
+                                        .offset
+                                        .checked_add(u64::from(frame.length))
+                                        .is_some_and(|end| end > requested_start)
+                            })
+                            .cloned()
+                            .collect();
+                        let first = selected.first().ok_or(PlanError::InvalidSlice)?.offset;
+                        let last = selected.last().ok_or(PlanError::InvalidSlice)?;
+                        let end = last
+                            .offset
+                            .checked_add(u64::from(last.length))
+                            .ok_or(PlanError::Overflow)?;
+                        let frames = selected
+                            .into_iter()
+                            .map(|mut frame| {
+                                frame.offset -= first;
+                                frame
+                            })
+                            .collect();
+                        Segment::VerifiedRange {
+                            key: key.clone(),
+                            start: original.checked_add(first).ok_or(PlanError::Overflow)?,
+                            length: end - first,
+                            frames,
+                            output_start: requested_start - first,
+                            output_end: requested_end - first,
+                        }
+                    }
                 };
                 segments.push(selected);
             }

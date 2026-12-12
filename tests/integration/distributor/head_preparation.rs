@@ -158,6 +158,9 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         plan_budget_bytes: 128 * 1024 * 1024,
         max_blurhash_bytes: 1024 * 1024,
         hot: None,
+        integrity: Arc::new(
+            open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
+        ),
     });
     let app = build_dedup_distributor_router(common::test_state_with_config(config), reader);
     let mysql_pid = std::env::var("OW_HEAD_TEST_MYSQL_PID").ok();

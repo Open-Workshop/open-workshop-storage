@@ -237,11 +237,21 @@ can exceed elapsed wall time when uploads overlap. Chunk references, manifest,
 pack state and job completion are committed in one database transaction. A
 crash may leave pending S3 objects or spool files.
 Old unreferenced pending packs are cleaned after a grace period; archive
-replacement and deletion update references transactionally and retain retired
-data for a future reader-safe compactor. See `migration/README.md` for the
+replacement and deletion update references transactionally and retain published
+packs until a reader-safe deletion protocol exists. See `migration/README.md` for the
 separate whole-file format and migration clients. S3 durability is not a
 substitute for a tested independent backup of object data and the MySQL index;
 before removing originals, establish and test recovery of both together.
+
+Published archive chunks are not physically deleted yet. The future deletion
+path must durably record its intention, publish it through NATS before deleting,
+and recheck references because the chunk can become needed again. Receivers
+must also check the database; no acknowledgement from consuming services is
+required. Publication must be retryable after a crash or broker outage. Since
+multiple chunks share a pack and readers may already have resolved it, pack
+removal also needs an explicit protocol protecting in-flight reads. Once S3
+confirms deletion, Loader can commit the final database state. None of these
+future chunk-deletion or NATS steps is implemented by resource deletion above.
 
 ZIP symbolic links are stored as raw link-target bytes and metadata, without
 following them. Such archives use manifest version 2; a future reader must

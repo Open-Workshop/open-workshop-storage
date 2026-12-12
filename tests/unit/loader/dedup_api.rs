@@ -591,10 +591,18 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .await?
         .ok_or_else(|| anyhow::anyhow!("archive missing"))?;
     let planned = plan::build(&archive.manifest, &archive.chunks, 1024 * 1024, 1024 * 1024)?;
-    let compressed = stream::body(planned, store.clone())
-        .collect()
-        .await?
-        .to_bytes();
+    let compressed = stream::body_with_integrity(
+        planned,
+        store.clone(),
+        None,
+        None,
+        Arc::new(crate::distributor::dedup::integrity::IntegrityPolicy::new(
+            100, 2,
+        )?),
+    )
+    .collect()
+    .await?
+    .to_bytes();
     let decoded = zstd::stream::decode_all(Cursor::new(compressed))?;
     let mut archive = tar::Archive::new(Cursor::new(decoded));
     let mut member = archive
@@ -642,10 +650,18 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .await?
         .ok_or_else(|| anyhow::anyhow!("moved archive missing"))?;
     let moved_plan = plan::build(&moved.manifest, &moved.chunks, 1024 * 1024, 1024 * 1024)?;
-    let moved_bytes = stream::body(moved_plan, store.clone())
-        .collect()
-        .await?
-        .to_bytes();
+    let moved_bytes = stream::body_with_integrity(
+        moved_plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(crate::distributor::dedup::integrity::IntegrityPolicy::new(
+            100, 2,
+        )?),
+    )
+    .collect()
+    .await?
+    .to_bytes();
     let moved_tar = zstd::stream::decode_all(Cursor::new(moved_bytes))?;
     let mut moved_archive = tar::Archive::new(Cursor::new(moved_tar));
     let mut moved_entry = moved_archive

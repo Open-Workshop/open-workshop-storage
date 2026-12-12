@@ -110,6 +110,8 @@ fn distributor_requires_reader_limits_before_connecting() {
     ];
     let limits = [
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "4"),
+        ("OW_DISTRIBUTOR_CHUNK_VERIFY_PERCENT", "50"),
+        ("OW_DISTRIBUTOR_CHUNK_VERIFY_CONCURRENCY", "2"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "3000"),
         ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "4194304"),
         ("OW_DISTRIBUTOR_PLAN_BYTES", "16777216"),
@@ -134,6 +136,9 @@ fn distributor_requires_reader_limits_before_connecting() {
     for (key, invalid) in [
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "0"),
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "65"),
+        ("OW_DISTRIBUTOR_CHUNK_VERIFY_PERCENT", "101"),
+        ("OW_DISTRIBUTOR_CHUNK_VERIFY_CONCURRENCY", "0"),
+        ("OW_DISTRIBUTOR_CHUNK_VERIFY_CONCURRENCY", "65"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "0"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "10001"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "not-a-number"),

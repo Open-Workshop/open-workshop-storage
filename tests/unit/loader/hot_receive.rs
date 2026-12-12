@@ -655,10 +655,18 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         1024 * 1024,
         1024 * 1024,
     )?;
-    let compressed = crate::distributor::dedup::stream::body(plan, main_store.clone())
-        .collect()
-        .await?
-        .to_bytes();
+    let compressed = crate::distributor::dedup::stream::body_with_integrity(
+        plan,
+        main_store.clone(),
+        None,
+        None,
+        Arc::new(crate::distributor::dedup::integrity::IntegrityPolicy::new(
+            100, 2,
+        )?),
+    )
+    .collect()
+    .await?
+    .to_bytes();
     let mut tar = tar::Archive::new(Cursor::new(zstd::stream::decode_all(Cursor::new(
         compressed,
     ))?));

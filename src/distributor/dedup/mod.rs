@@ -8,6 +8,7 @@ pub mod hot_pack;
 pub mod hot_popularity;
 pub mod hot_settings;
 pub mod http;
+pub mod integrity;
 mod observability;
 pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_cache_metrics};
 pub mod plan;
