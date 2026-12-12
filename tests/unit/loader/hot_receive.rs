@@ -642,6 +642,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         &config.endpoint,
         &format!("{main_bucket}/{prefix}"),
         &config.region,
+        3000,
     )
     .await?;
     let archive = catalog

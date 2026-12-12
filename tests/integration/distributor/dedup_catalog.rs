@@ -88,6 +88,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         "http://127.0.0.1:3900",
         &bucket_identity,
         &region,
+        3000,
     )
     .await?;
     assert!(Catalog::connect(
@@ -95,7 +96,8 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &database,
         "http://127.0.0.1:3900",
         "wrong-bucket",
-        "garage"
+        "garage",
+        3000,
     )
     .await
     .is_err());
@@ -378,6 +380,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         "http://127.0.0.1:3900",
         &bucket_identity,
         &region,
+        3000,
     )
     .await?;
     let credentials = s3::creds::Credentials::new(Some("test"), Some("test"), None, None, None)?;

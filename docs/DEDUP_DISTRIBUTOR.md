@@ -37,4 +37,6 @@
 
 Обязательно задаются ограничения `OW_DISTRIBUTOR_MAX_ARCHIVE_READERS` (максимум 64), `OW_DISTRIBUTOR_MAX_RANGE_BYTES` (максимум 16 МиБ), `OW_DISTRIBUTOR_PLAN_BYTES` (максимум 128 МиБ), `OW_DISTRIBUTOR_BLURHASH_MAX_BYTES`, `OW_DISTRIBUTOR_SIGNED_URL_SECONDS` и `OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS`. Пример значений — в `config/distributor.env.example`. Диапазон должен быть не меньше наибольшего сжатого блока; слишком маленький предел приводит к отказу в выдаче. Один клиент дополнительно может удерживать до двух предварительно загруженных диапазонов и передаваемый HTTP-серверу блок. При исчерпании слотов возвращается 503.
 
+`OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH` обязательно задаёт число идентификаторов блоков в одном запросе MySQL (от 1 до 10 000). Большее значение уменьшает число запросов, но увеличивает размер SQL-пакета; при небольшом `max_allowed_packet` MySQL может потребоваться уменьшить значение.
+
 Локальная интеграционная проверка `dedup_catalog` включается только переменными `OW_DEDUP_READER_TEST_DATABASE_URL` и `OW_DEDUP_READER_TEST_DATABASE_NAME`; имя отдельной тестовой базы обязано оканчиваться на `_test`. Для настоящего локального Garage задайте также `OW_DEDUP_READER_REAL_S3=1`, `AWS_ENDPOINT_URL=http://127.0.0.1:3900` и настройки выделенного тестового бакета. Тест намеренно отказывается от удалённого S3.

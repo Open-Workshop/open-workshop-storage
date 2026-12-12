@@ -12,10 +12,12 @@ use crate::shared::dedup_format::{
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const LOOKUP_BATCH: usize = 300;
+pub const MAX_CHUNK_LOOKUP_BATCH: usize = 10_000;
 const MAX_CHUNK_OCCURRENCES: usize = 1_000_000;
 
 pub struct Catalog {
     pool: MySqlPool,
+    chunk_lookup_batch: usize,
 }
 
 /// A live, immutable whole-file version. Physical keys are internal and must
@@ -42,7 +44,11 @@ impl Catalog {
         endpoint: &str,
         bucket_and_prefix: &str,
         region: &str,
+        chunk_lookup_batch: usize,
     ) -> anyhow::Result<Self> {
+        if !(1..=MAX_CHUNK_LOOKUP_BATCH).contains(&chunk_lookup_batch) {
+            anyhow::bail!("invalid chunk lookup batch size");
+        }
         if !database.starts_with("ow_dedup_")
             || database.len() > 48
             || !database
@@ -75,7 +81,10 @@ impl Catalog {
         {
             anyhow::bail!("dedup database is bound to a different S3 storage identity");
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            chunk_lookup_batch,
+        })
     }
 
     /// Look up only published, verified immutable whole-file versions.
@@ -197,7 +206,7 @@ impl Catalog {
         }
         let ids: Vec<_> = ids.into_iter().collect();
         let mut chunks = HashMap::with_capacity(ids.len());
-        for batch in ids.chunks(LOOKUP_BATCH) {
+        for batch in ids.chunks(self.chunk_lookup_batch) {
             let mut query: QueryBuilder<MySql> = QueryBuilder::new("SELECT c.digest,c.plain_bytes,c.pack_offset,c.stored_bytes,p.s3_key,p.stored_bytes AS pack_bytes FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id WHERE p.state='committed' AND c.digest IN (");
             let mut separated = query.separated(",");
             for id in batch {

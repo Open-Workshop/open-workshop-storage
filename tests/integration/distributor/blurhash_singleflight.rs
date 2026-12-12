@@ -113,7 +113,7 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
     let mut worker = queue
         .worker_for_storage(&server.base_url, "test", "test")
         .await?;
-    let catalog = Catalog::connect(&url, &database, &server.base_url, "test", "test").await?;
+    let catalog = Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000).await?;
     let key = format!("resource/mods/42/{}.png", uuid::Uuid::new_v4());
     let id = queue
         .enqueue_file(
@@ -178,7 +178,8 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         }
         let state = common::test_state_with_config(config);
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test").await?,
+            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
+                .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),
@@ -288,7 +289,8 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         config.blurhash_redis_url = Some(shared_redis_url);
         config.redis_prefix = format!("ow-blurhash-test-{}", uuid::Uuid::new_v4());
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test").await?,
+            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
+                .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),

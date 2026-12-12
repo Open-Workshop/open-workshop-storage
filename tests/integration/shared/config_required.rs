@@ -110,6 +110,7 @@ fn distributor_requires_reader_limits_before_connecting() {
     ];
     let limits = [
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "4"),
+        ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "3000"),
         ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "4194304"),
         ("OW_DISTRIBUTOR_PLAN_BYTES", "16777216"),
         ("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", "8388608"),
@@ -133,6 +134,9 @@ fn distributor_requires_reader_limits_before_connecting() {
     for (key, invalid) in [
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "0"),
         ("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", "65"),
+        ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "0"),
+        ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "10001"),
+        ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "not-a-number"),
         ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "not-a-number"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_distributor"));

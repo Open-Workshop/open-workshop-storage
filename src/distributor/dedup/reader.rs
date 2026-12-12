@@ -51,6 +51,10 @@ impl Reader {
         // Validate every bound before opening the database or S3. The second
         // argument is a safety ceiling, never a fallback for missing config.
         let concurrency = required_bounded_setting("OW_DISTRIBUTOR_MAX_ARCHIVE_READERS", 64)?;
+        let chunk_lookup_batch = required_bounded_setting(
+            "OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH",
+            super::catalog::MAX_CHUNK_LOOKUP_BATCH,
+        )?;
         let max_range_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_MAX_RANGE_BYTES", 16 * 1024 * 1024)? as u64;
         let plan_budget_bytes =
@@ -97,6 +101,7 @@ impl Reader {
             &endpoint,
             &bound_bucket,
             &region,
+            chunk_lookup_batch,
         )
         .await?;
         let credentials =

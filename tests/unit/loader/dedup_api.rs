@@ -583,6 +583,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         &endpoint,
         &format!("{bucket_name}/{prefix}"),
         &region,
+        3000,
     )
     .await?;
     let archive = catalog
