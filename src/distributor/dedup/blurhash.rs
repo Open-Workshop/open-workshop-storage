@@ -58,9 +58,35 @@ async fn compute(
         return outcome;
     }
     let queued = Instant::now();
-    let Ok(permit) = state.blurhash_compute_limit.clone().acquire_owned().await else {
-        return outcome;
+    let flight = state.blurhash_flights.acquire(&cache_key);
+    let (mut shared, waited_for_key) = match flight.calculation.try_lock() {
+        Ok(shared) => (shared, false),
+        Err(_) => (flight.calculation.lock().await, true),
     };
+    if let Some(value) = shared.as_ref() {
+        outcome.compute_queue_us = queued.elapsed().as_micros() as u64;
+        // This request waited for a calculation, rather than a pre-existing cache hit.
+        outcome.source = "computed";
+        outcome.value = Some(value.clone());
+        return outcome;
+    }
+    let (permit, waited_for_slot) = match state.blurhash_compute_limit.clone().try_acquire_owned() {
+        Ok(permit) => (permit, false),
+        Err(tokio::sync::TryAcquireError::Closed) => return outcome,
+        Err(tokio::sync::TryAcquireError::NoPermits) => {
+            let Ok(permit) = state.blurhash_compute_limit.clone().acquire_owned().await else {
+                return outcome;
+            };
+            (permit, true)
+        }
+    };
+    if waited_for_key || waited_for_slot {
+        let mut rechecked = lookup_cache(&state, &cache_key).await;
+        if rechecked.value.is_some() {
+            rechecked.compute_queue_us = queued.elapsed().as_micros() as u64;
+            return rechecked;
+        }
+    }
     outcome.compute_queue_us = queued.elapsed().as_micros() as u64;
     let compute_started = Instant::now();
     let started = Instant::now();
@@ -107,6 +133,7 @@ async fn compute(
         return outcome;
     };
     outcome.encode_us = encode_us;
+    *shared = Some(value.clone());
     store_cache(&state, &cache_key, &value).await;
     outcome.source = "computed";
     outcome.value = Some(value);

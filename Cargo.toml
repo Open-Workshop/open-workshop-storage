@@ -215,6 +215,10 @@ path = "tests/integration/distributor/dedup_tar_frames.rs"
 name = "dedup_catalog"
 path = "tests/integration/distributor/dedup_catalog.rs"
 [[test]]
+name = "blurhash_singleflight"
+path = "tests/integration/distributor/blurhash_singleflight.rs"
+required-features = ["dedup-storage"]
+[[test]]
 name = "config_required"
 path = "tests/integration/shared/config_required.rs"
 required-features = ["dedup-storage"]

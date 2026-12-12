@@ -44,6 +44,8 @@ pub struct AppState {
     blurhash_cache: Option<Cache<String, (String, u32, u32)>>,
     pub blurhash_metadata_limit: Arc<Semaphore>,
     pub blurhash_compute_limit: Arc<Semaphore>,
+    #[cfg(feature = "dedup-storage")]
+    pub(crate) blurhash_flights: Arc<crate::distributor::blurhash_flights::Flights>,
     redis_backend: Option<Arc<RedisBackend>>,
     blurhash_redis_backend: Option<Arc<RedisBackend>>,
     blurhash_popularity: Option<PopularityReporter>,
@@ -128,6 +130,8 @@ impl AppState {
             blurhash_cache,
             blurhash_metadata_limit: Arc::new(Semaphore::new(8)),
             blurhash_compute_limit: Arc::new(Semaphore::new(config.blurhash_compute_concurrency)),
+            #[cfg(feature = "dedup-storage")]
+            blurhash_flights: Arc::new(crate::distributor::blurhash_flights::Flights::default()),
             redis_backend,
             blurhash_redis_backend,
             blurhash_popularity,
