@@ -1,0 +1,1562 @@
+{
+  "source": "local snapshot; historical download counts taken separately",
+  "excluded_game_ids": [
+    6
+  ],
+  "snapshot_totals": {
+    "archives": 135317,
+    "source_archive_bytes": 963801101750,
+    "chunk_occurrences": 15270820,
+    "distinct_per_archive_references": 13173905
+  },
+  "sample_modulus": 10,
+  "sample_bucket": 1,
+  "train_split": "stable 80/20 by archive key",
+  "pack_limit_bytes": 16777216,
+  "max_s3_range_bytes": 4194304,
+  "archives": 13584,
+  "sample_chunk_occurrences": 1603539,
+  "sample_archives_with_known_game": 13584,
+  "sample_unique_chunks": 1384144,
+  "lookahead_max_chunks": 64,
+  "lookahead_max_compressed_bytes": 8388608,
+  "training_distinct_adjacent_pairs": 567884,
+  "training_distinct_coaccess_pairs": 4033718,
+  "coaccess_neighbors": 4,
+  "baseline": {
+    "all": {
+      "archives": 13584,
+      "gets_total_one_each": 844503,
+      "gets_mean": 62.16894876325088,
+      "gets_median": 5.0,
+      "gets_p95": 173,
+      "gets_mean_weighted_lifetime_downloads": 115.30763286857855,
+      "lifetime_download_weight_sum": 147533
+    },
+    "train": {
+      "archives": 10885,
+      "gets_total_one_each": 590596,
+      "gets_mean": 54.257785943959576,
+      "gets_median": 5,
+      "gets_p95": 178,
+      "gets_mean_weighted_lifetime_downloads": 122.59742247553973,
+      "lifetime_download_weight_sum": 118253
+    },
+    "holdout": {
+      "archives": 2699,
+      "gets_total_one_each": 253907,
+      "gets_mean": 94.07447202667655,
+      "gets_median": 5,
+      "gets_p95": 159,
+      "gets_mean_weighted_lifetime_downloads": 85.86639344262295,
+      "lifetime_download_weight_sum": 29280
+    },
+    "by_game": {
+      "1": {
+        "archives": 4976,
+        "gets_total_one_each": 24843,
+        "gets_mean": 4.992564308681672,
+        "gets_median": 2.0,
+        "gets_p95": 7,
+        "gets_mean_weighted_lifetime_downloads": 5.060188157166574,
+        "lifetime_download_weight_sum": 45175
+      },
+      "10": {
+        "archives": 978,
+        "gets_total_one_each": 67415,
+        "gets_mean": 68.93149284253579,
+        "gets_median": 9.0,
+        "gets_p95": 193,
+        "gets_mean_weighted_lifetime_downloads": 102.04900591794667,
+        "lifetime_download_weight_sum": 15039
+      },
+      "2": {
+        "archives": 5072,
+        "gets_total_one_each": 451725,
+        "gets_mean": 89.0625,
+        "gets_median": 15.0,
+        "gets_p95": 332,
+        "gets_mean_weighted_lifetime_downloads": 167.69887782089626,
+        "lifetime_download_weight_sum": 80914
+      },
+      "3": {
+        "archives": 2061,
+        "gets_total_one_each": 48879,
+        "gets_mean": 23.716157205240176,
+        "gets_median": 5,
+        "gets_p95": 57,
+        "gets_mean_weighted_lifetime_downloads": 37.341094647716965,
+        "lifetime_download_weight_sum": 3307
+      },
+      "5": {
+        "archives": 172,
+        "gets_total_one_each": 219537,
+        "gets_mean": 1276.3779069767443,
+        "gets_median": 37.0,
+        "gets_p95": 2984,
+        "gets_mean_weighted_lifetime_downloads": 900.5015994881638,
+        "lifetime_download_weight_sum": 1563
+      },
+      "7": {
+        "archives": 325,
+        "gets_total_one_each": 32104,
+        "gets_mean": 98.78153846153846,
+        "gets_median": 5,
+        "gets_p95": 534,
+        "gets_mean_weighted_lifetime_downloads": 96.55635179153094,
+        "lifetime_download_weight_sum": 1535
+      }
+    }
+  },
+  "baseline_lookahead": {
+    "0": {
+      "all": {
+        "archives": 13584,
+        "gets_total_one_each": 114339,
+        "gets_mean": 8.417181978798586,
+        "gets_median": 1.0,
+        "gets_p95": 24,
+        "gets_mean_weighted_lifetime_downloads": 11.495136681284865,
+        "fetched_bytes_one_each": 101773304710,
+        "payload_bytes_one_each": 102996743542
+      },
+      "train": {
+        "archives": 10885,
+        "gets_total_one_each": 90805,
+        "gets_mean": 8.342214056040422,
+        "gets_median": 1,
+        "gets_p95": 25,
+        "gets_mean_weighted_lifetime_downloads": 12.01218573735973,
+        "fetched_bytes_one_each": 74247727170,
+        "payload_bytes_one_each": 75197840450
+      },
+      "holdout": {
+        "archives": 2699,
+        "gets_total_one_each": 23534,
+        "gets_mean": 8.719525750277882,
+        "gets_median": 1,
+        "gets_p95": 23,
+        "gets_mean_weighted_lifetime_downloads": 9.40693306010929,
+        "fetched_bytes_one_each": 27525577540,
+        "payload_bytes_one_each": 27798903092
+      },
+      "by_game": {
+        "1": {
+          "archives": 4976,
+          "gets_total_one_each": 8401,
+          "fetched_bytes_one_each": 1012911090,
+          "payload_bytes_one_each": 1072932330
+        },
+        "10": {
+          "archives": 978,
+          "gets_total_one_each": 5925,
+          "fetched_bytes_one_each": 5908037225,
+          "payload_bytes_one_each": 5926041200
+        },
+        "2": {
+          "archives": 5072,
+          "gets_total_one_each": 52316,
+          "fetched_bytes_one_each": 27884679201,
+          "payload_bytes_one_each": 28261178468
+        },
+        "3": {
+          "archives": 2061,
+          "gets_total_one_each": 12116,
+          "fetched_bytes_one_each": 6684566687,
+          "payload_bytes_one_each": 6720935120
+        },
+        "5": {
+          "archives": 172,
+          "gets_total_one_each": 14608,
+          "fetched_bytes_one_each": 26958715497,
+          "payload_bytes_one_each": 27182588174
+        },
+        "7": {
+          "archives": 325,
+          "gets_total_one_each": 20973,
+          "fetched_bytes_one_each": 33324395010,
+          "payload_bytes_one_each": 33833068250
+        }
+      }
+    },
+    "65536": {
+      "all": {
+        "archives": 13584,
+        "gets_total_one_each": 92280,
+        "gets_mean": 6.793286219081272,
+        "gets_median": 1.0,
+        "gets_p95": 17,
+        "gets_mean_weighted_lifetime_downloads": 8.462201676912962,
+        "fetched_bytes_one_each": 102094603589,
+        "payload_bytes_one_each": 102996743542
+      },
+      "train": {
+        "archives": 10885,
+        "gets_total_one_each": 72025,
+        "gets_mean": 6.6169039963252185,
+        "gets_median": 1,
+        "gets_p95": 18,
+        "gets_mean_weighted_lifetime_downloads": 8.78049605506837,
+        "fetched_bytes_one_each": 74520276295,
+        "payload_bytes_one_each": 75197840450
+      },
+      "holdout": {
+        "archives": 2699,
+        "gets_total_one_each": 20255,
+        "gets_mean": 7.504631344942571,
+        "gets_median": 1,
+        "gets_p95": 16,
+        "gets_mean_weighted_lifetime_downloads": 7.176707650273224,
+        "fetched_bytes_one_each": 27574327294,
+        "payload_bytes_one_each": 27798903092
+      },
+      "by_game": {
+        "1": {
+          "archives": 4976,
+          "gets_total_one_each": 7318,
+          "fetched_bytes_one_each": 1037028696,
+          "payload_bytes_one_each": 1072932330
+        },
+        "10": {
+          "archives": 978,
+          "gets_total_one_each": 5051,
+          "fetched_bytes_one_each": 5917183622,
+          "payload_bytes_one_each": 5926041200
+        },
+        "2": {
+          "archives": 5072,
+          "gets_total_one_each": 37566,
+          "fetched_bytes_one_each": 28089488396,
+          "payload_bytes_one_each": 28261178468
+        },
+        "3": {
+          "archives": 2061,
+          "gets_total_one_each": 9791,
+          "fetched_bytes_one_each": 6723124018,
+          "payload_bytes_one_each": 6720935120
+        },
+        "5": {
+          "archives": 172,
+          "gets_total_one_each": 12021,
+          "fetched_bytes_one_each": 26984202831,
+          "payload_bytes_one_each": 27182588174
+        },
+        "7": {
+          "archives": 325,
+          "gets_total_one_each": 20533,
+          "fetched_bytes_one_each": 33343576026,
+          "payload_bytes_one_each": 33833068250
+        }
+      }
+    },
+    "262144": {
+      "all": {
+        "archives": 13584,
+        "gets_total_one_each": 84256,
+        "gets_mean": 6.202591283863368,
+        "gets_median": 1.0,
+        "gets_p95": 16,
+        "gets_mean_weighted_lifetime_downloads": 7.682843838327696,
+        "fetched_bytes_one_each": 103232737199,
+        "payload_bytes_one_each": 102996743542
+      },
+      "train": {
+        "archives": 10885,
+        "gets_total_one_each": 65358,
+        "gets_mean": 6.0044097381717965,
+        "gets_median": 1,
+        "gets_p95": 16,
+        "gets_mean_weighted_lifetime_downloads": 7.9497518033369134,
+        "fetched_bytes_one_each": 75465982058,
+        "payload_bytes_one_each": 75197840450
+      },
+      "holdout": {
+        "archives": 2699,
+        "gets_total_one_each": 18898,
+        "gets_mean": 7.001852537977029,
+        "gets_median": 1,
+        "gets_p95": 15,
+        "gets_mean_weighted_lifetime_downloads": 6.604883879781421,
+        "fetched_bytes_one_each": 27766755141,
+        "payload_bytes_one_each": 27798903092
+      },
+      "by_game": {
+        "1": {
+          "archives": 4976,
+          "gets_total_one_each": 6995,
+          "fetched_bytes_one_each": 1078913715,
+          "payload_bytes_one_each": 1072932330
+        },
+        "10": {
+          "archives": 978,
+          "gets_total_one_each": 4910,
+          "fetched_bytes_one_each": 5937136854,
+          "payload_bytes_one_each": 5926041200
+        },
+        "2": {
+          "archives": 5072,
+          "gets_total_one_each": 33316,
+          "fetched_bytes_one_each": 28679688292,
+          "payload_bytes_one_each": 28261178468
+        },
+        "3": {
+          "archives": 2061,
+          "gets_total_one_each": 8680,
+          "fetched_bytes_one_each": 6881065239,
+          "payload_bytes_one_each": 6720935120
+        },
+        "5": {
+          "archives": 172,
+          "gets_total_one_each": 11665,
+          "fetched_bytes_one_each": 27037538917,
+          "payload_bytes_one_each": 27182588174
+        },
+        "7": {
+          "archives": 325,
+          "gets_total_one_each": 18690,
+          "fetched_bytes_one_each": 33618394182,
+          "payload_bytes_one_each": 33833068250
+        }
+      }
+    }
+  },
+  "candidates": {
+    "1": {
+      "minimum_training_pair_count": 1,
+      "moved_chunks": 593708,
+      "moved_compressed_bytes": 64450313952,
+      "new_packs": 4477,
+      "minimum_source_range_gets_in_pack_order": 38171,
+      "affected_original_packs": 9435,
+      "affected_original_pack_bytes": 122374515871,
+      "accepted_directed_edges": 555554,
+      "metrics": {
+        "all": {
+          "archives": 13584,
+          "gets_total_one_each": 835481,
+          "gets_mean": 61.50478504122497,
+          "gets_median": 5.0,
+          "gets_p95": 170,
+          "gets_mean_weighted_lifetime_downloads": 114.9399591955698,
+          "lifetime_download_weight_sum": 147533
+        },
+        "train": {
+          "archives": 10885,
+          "gets_total_one_each": 581406,
+          "gets_mean": 53.41350482315112,
+          "gets_median": 5,
+          "gets_p95": 172,
+          "gets_mean_weighted_lifetime_downloads": 122.08596822067939,
+          "lifetime_download_weight_sum": 118253
+        },
+        "holdout": {
+          "archives": 2699,
+          "gets_total_one_each": 254075,
+          "gets_mean": 94.13671730270471,
+          "gets_median": 5,
+          "gets_p95": 161,
+          "gets_mean_weighted_lifetime_downloads": 86.07940573770492,
+          "lifetime_download_weight_sum": 29280
+        },
+        "by_game": {
+          "1": {
+            "archives": 4976,
+            "gets_total_one_each": 23375,
+            "gets_mean": 4.697548231511254,
+            "gets_median": 2.0,
+            "gets_p95": 5,
+            "gets_mean_weighted_lifetime_downloads": 4.6751079136690645,
+            "lifetime_download_weight_sum": 45175
+          },
+          "10": {
+            "archives": 978,
+            "gets_total_one_each": 67275,
+            "gets_mean": 68.78834355828221,
+            "gets_median": 9.0,
+            "gets_p95": 193,
+            "gets_mean_weighted_lifetime_downloads": 101.82512135115367,
+            "lifetime_download_weight_sum": 15039
+          },
+          "2": {
+            "archives": 5072,
+            "gets_total_one_each": 450980,
+            "gets_mean": 88.91561514195584,
+            "gets_median": 15.0,
+            "gets_p95": 331,
+            "gets_mean_weighted_lifetime_downloads": 167.486232296018,
+            "lifetime_download_weight_sum": 80914
+          },
+          "3": {
+            "archives": 2061,
+            "gets_total_one_each": 48699,
+            "gets_mean": 23.62882096069869,
+            "gets_median": 5,
+            "gets_p95": 57,
+            "gets_mean_weighted_lifetime_downloads": 37.22316298760206,
+            "lifetime_download_weight_sum": 3307
+          },
+          "5": {
+            "archives": 172,
+            "gets_total_one_each": 218879,
+            "gets_mean": 1272.5523255813953,
+            "gets_median": 36.0,
+            "gets_p95": 2984,
+            "gets_mean_weighted_lifetime_downloads": 897.2751119641715,
+            "lifetime_download_weight_sum": 1563
+          },
+          "7": {
+            "archives": 325,
+            "gets_total_one_each": 26273,
+            "gets_mean": 80.84,
+            "gets_median": 4,
+            "gets_p95": 485,
+            "gets_mean_weighted_lifetime_downloads": 89.49315960912053,
+            "lifetime_download_weight_sum": 1535
+          }
+        }
+      },
+      "lookahead": {
+        "0": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 131585,
+            "gets_mean": 9.686763839811544,
+            "gets_median": 2.0,
+            "gets_p95": 29,
+            "gets_mean_weighted_lifetime_downloads": 14.909240644465983,
+            "fetched_bytes_one_each": 101793044553,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 107687,
+            "gets_mean": 9.893155718879191,
+            "gets_median": 2,
+            "gets_p95": 31,
+            "gets_mean_weighted_lifetime_downloads": 16.194625083507397,
+            "fetched_bytes_one_each": 74267467013,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 23898,
+            "gets_mean": 8.854390515005557,
+            "gets_median": 1,
+            "gets_p95": 23,
+            "gets_mean_weighted_lifetime_downloads": 9.717964480874317,
+            "fetched_bytes_one_each": 27525577540,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 10462,
+              "fetched_bytes_one_each": 1012907493,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 7686,
+              "fetched_bytes_one_each": 5908037225,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 63005,
+              "fetched_bytes_one_each": 27884679201,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 15229,
+              "fetched_bytes_one_each": 6684566687,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 16517,
+              "fetched_bytes_one_each": 26958588743,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 18686,
+              "fetched_bytes_one_each": 33344265204,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "65536": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 108434,
+            "gets_mean": 7.982479387514723,
+            "gets_median": 2.0,
+            "gets_p95": 22,
+            "gets_mean_weighted_lifetime_downloads": 11.463028610548148,
+            "fetched_bytes_one_each": 102181594751,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 87785,
+            "gets_mean": 8.064768029398255,
+            "gets_median": 2,
+            "gets_p95": 23,
+            "gets_mean_weighted_lifetime_downloads": 12.450432547165823,
+            "fetched_bytes_one_each": 74609296431,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 20649,
+            "gets_mean": 7.650611337532419,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 7.475204918032787,
+            "fetched_bytes_one_each": 27572298320,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 9302,
+              "fetched_bytes_one_each": 1043963587,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 6739,
+              "fetched_bytes_one_each": 5921672187,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 47297,
+              "fetched_bytes_one_each": 28137125705,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 13031,
+              "fetched_bytes_one_each": 6724431652,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 13708,
+              "fetched_bytes_one_each": 26998020769,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 18357,
+              "fetched_bytes_one_each": 33356380851,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "262144": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 96530,
+            "gets_mean": 7.1061542991755005,
+            "gets_median": 2.0,
+            "gets_p95": 19,
+            "gets_mean_weighted_lifetime_downloads": 9.609416198409848,
+            "fetched_bytes_one_each": 103899063475,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 77347,
+            "gets_mean": 7.105833716123105,
+            "gets_median": 2,
+            "gets_p95": 20,
+            "gets_mean_weighted_lifetime_downloads": 10.307324127083456,
+            "fetched_bytes_one_each": 76116319815,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 19183,
+            "gets_mean": 7.107447202667655,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 6.79077868852459,
+            "fetched_bytes_one_each": 27782743660,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 8746,
+              "fetched_bytes_one_each": 1114670511,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 6029,
+              "fetched_bytes_one_each": 6027083889,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 40801,
+              "fetched_bytes_one_each": 29069365554,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 11370,
+              "fetched_bytes_one_each": 6982220699,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12557,
+              "fetched_bytes_one_each": 27147808373,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 17027,
+              "fetched_bytes_one_each": 33557914449,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        }
+      }
+    },
+    "2": {
+      "minimum_training_pair_count": 2,
+      "moved_chunks": 38404,
+      "moved_compressed_bytes": 3552708573,
+      "new_packs": 235,
+      "minimum_source_range_gets_in_pack_order": 4429,
+      "affected_original_packs": 1457,
+      "affected_original_pack_bytes": 21413396031,
+      "accepted_directed_edges": 33946,
+      "metrics": {
+        "all": {
+          "archives": 13584,
+          "gets_total_one_each": 845110,
+          "gets_mean": 62.21363368669022,
+          "gets_median": 5.0,
+          "gets_p95": 172,
+          "gets_mean_weighted_lifetime_downloads": 115.26444930964598,
+          "lifetime_download_weight_sum": 147533
+        },
+        "train": {
+          "archives": 10885,
+          "gets_total_one_each": 591210,
+          "gets_mean": 54.314193844740466,
+          "gets_median": 5,
+          "gets_p95": 176,
+          "gets_mean_weighted_lifetime_downloads": 122.55264559884316,
+          "lifetime_download_weight_sum": 118253
+        },
+        "holdout": {
+          "archives": 2699,
+          "gets_total_one_each": 253900,
+          "gets_mean": 94.0718784735087,
+          "gets_median": 5,
+          "gets_p95": 159,
+          "gets_mean_weighted_lifetime_downloads": 85.82964480874317,
+          "lifetime_download_weight_sum": 29280
+        },
+        "by_game": {
+          "1": {
+            "archives": 4976,
+            "gets_total_one_each": 24159,
+            "gets_mean": 4.855104501607717,
+            "gets_median": 2.0,
+            "gets_p95": 6,
+            "gets_mean_weighted_lifetime_downloads": 4.816181516325401,
+            "lifetime_download_weight_sum": 45175
+          },
+          "10": {
+            "archives": 978,
+            "gets_total_one_each": 67402,
+            "gets_mean": 68.91820040899796,
+            "gets_median": 9.0,
+            "gets_p95": 193,
+            "gets_mean_weighted_lifetime_downloads": 102.02673050069818,
+            "lifetime_download_weight_sum": 15039
+          },
+          "2": {
+            "archives": 5072,
+            "gets_total_one_each": 451603,
+            "gets_mean": 89.03844637223975,
+            "gets_median": 15.0,
+            "gets_p95": 331,
+            "gets_mean_weighted_lifetime_downloads": 167.66458214894826,
+            "lifetime_download_weight_sum": 80914
+          },
+          "3": {
+            "archives": 2061,
+            "gets_total_one_each": 48873,
+            "gets_mean": 23.71324599708879,
+            "gets_median": 5,
+            "gets_p95": 58,
+            "gets_mean_weighted_lifetime_downloads": 37.33383731478681,
+            "lifetime_download_weight_sum": 3307
+          },
+          "5": {
+            "archives": 172,
+            "gets_total_one_each": 219491,
+            "gets_mean": 1276.110465116279,
+            "gets_median": 37.0,
+            "gets_p95": 2984,
+            "gets_mean_weighted_lifetime_downloads": 900.3550863723608,
+            "lifetime_download_weight_sum": 1563
+          },
+          "7": {
+            "archives": 325,
+            "gets_total_one_each": 33582,
+            "gets_mean": 103.32923076923078,
+            "gets_median": 5,
+            "gets_p95": 548,
+            "gets_mean_weighted_lifetime_downloads": 101.77785016286644,
+            "lifetime_download_weight_sum": 1535
+          }
+        }
+      },
+      "lookahead": {
+        "0": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 117627,
+            "gets_mean": 8.65923144876325,
+            "gets_median": 1.0,
+            "gets_p95": 26,
+            "gets_mean_weighted_lifetime_downloads": 12.377840889834816,
+            "fetched_bytes_one_each": 101773304710,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 94025,
+            "gets_mean": 8.63803399173174,
+            "gets_median": 1,
+            "gets_p95": 26,
+            "gets_mean_weighted_lifetime_downloads": 13.114398789037065,
+            "fetched_bytes_one_each": 74247727170,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 23602,
+            "gets_mean": 8.74472026676547,
+            "gets_median": 1,
+            "gets_p95": 23,
+            "gets_mean_weighted_lifetime_downloads": 9.403107923497268,
+            "fetched_bytes_one_each": 27525577540,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 8113,
+              "fetched_bytes_one_each": 1012911090,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 5988,
+              "fetched_bytes_one_each": 5908037225,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 53549,
+              "fetched_bytes_one_each": 27884679201,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 12449,
+              "fetched_bytes_one_each": 6684566687,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 15709,
+              "fetched_bytes_one_each": 26958715497,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 21819,
+              "fetched_bytes_one_each": 33324395010,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "65536": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 95498,
+            "gets_mean": 7.0301825677267376,
+            "gets_median": 1.0,
+            "gets_p95": 18,
+            "gets_mean_weighted_lifetime_downloads": 9.191584255725838,
+            "fetched_bytes_one_each": 102109811629,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 75152,
+            "gets_mean": 6.904180064308681,
+            "gets_median": 1,
+            "gets_p95": 19,
+            "gets_mean_weighted_lifetime_downloads": 9.687847242776082,
+            "fetched_bytes_one_each": 74535826919,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 20346,
+            "gets_mean": 7.5383475361244905,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 7.187329234972678,
+            "fetched_bytes_one_each": 27573984710,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 7157,
+              "fetched_bytes_one_each": 1035255663,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 5119,
+              "fetched_bytes_one_each": 5917255560,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 38708,
+              "fetched_bytes_one_each": 28095249207,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 10197,
+              "fetched_bytes_one_each": 6722660340,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12965,
+              "fetched_bytes_one_each": 26995403632,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 21352,
+              "fetched_bytes_one_each": 33343987227,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "262144": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 86626,
+            "gets_mean": 6.37706124852768,
+            "gets_median": 1.0,
+            "gets_p95": 17,
+            "gets_mean_weighted_lifetime_downloads": 7.987277422678316,
+            "fetched_bytes_one_each": 103364025295,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 67645,
+            "gets_mean": 6.214515388148829,
+            "gets_median": 1,
+            "gets_p95": 17,
+            "gets_mean_weighted_lifetime_downloads": 8.322351229989938,
+            "fetched_bytes_one_each": 75596121650,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 18981,
+            "gets_mean": 7.032604668395702,
+            "gets_median": 1,
+            "gets_p95": 15,
+            "gets_mean_weighted_lifetime_downloads": 6.634016393442623,
+            "fetched_bytes_one_each": 27767903645,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 6866,
+              "fetched_bytes_one_each": 1071808393,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 4970,
+              "fetched_bytes_one_each": 5938841023,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 34246,
+              "fetched_bytes_one_each": 28718429036,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 9028,
+              "fetched_bytes_one_each": 6888245586,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12054,
+              "fetched_bytes_one_each": 27110560216,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 19462,
+              "fetched_bytes_one_each": 33636141041,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        }
+      }
+    },
+    "directed_log_weight": {
+      "minimum_weighted_score": 2,
+      "scoring": "one plus log(1 + lifetime downloads) per occurrence",
+      "moved_chunks": 332504,
+      "moved_compressed_bytes": 38215072294,
+      "new_packs": 2655,
+      "minimum_source_range_gets_in_pack_order": 25090,
+      "affected_original_packs": 6328,
+      "affected_original_pack_bytes": 80768996827,
+      "accepted_directed_edges": 304436,
+      "metrics": {
+        "all": {
+          "archives": 13584,
+          "gets_total_one_each": 841883,
+          "gets_mean": 61.97607479387515,
+          "gets_median": 5.0,
+          "gets_p95": 171,
+          "gets_mean_weighted_lifetime_downloads": 114.85796398093986,
+          "lifetime_download_weight_sum": 147533
+        },
+        "train": {
+          "archives": 10885,
+          "gets_total_one_each": 587984,
+          "gets_mean": 54.017822691777674,
+          "gets_median": 5,
+          "gets_p95": 173,
+          "gets_mean_weighted_lifetime_downloads": 122.05639603223597,
+          "lifetime_download_weight_sum": 118253
+        },
+        "holdout": {
+          "archives": 2699,
+          "gets_total_one_each": 253899,
+          "gets_mean": 94.0715079659133,
+          "gets_median": 5,
+          "gets_p95": 160,
+          "gets_mean_weighted_lifetime_downloads": 85.78568989071039,
+          "lifetime_download_weight_sum": 29280
+        },
+        "by_game": {
+          "1": {
+            "archives": 4976,
+            "gets_total_one_each": 23498,
+            "gets_mean": 4.722266881028939,
+            "gets_median": 2.0,
+            "gets_p95": 5,
+            "gets_mean_weighted_lifetime_downloads": 4.634111787493082,
+            "lifetime_download_weight_sum": 45175
+          },
+          "10": {
+            "archives": 978,
+            "gets_total_one_each": 67295,
+            "gets_mean": 68.80879345603272,
+            "gets_median": 9.0,
+            "gets_p95": 193,
+            "gets_mean_weighted_lifetime_downloads": 101.82512135115367,
+            "lifetime_download_weight_sum": 15039
+          },
+          "2": {
+            "archives": 5072,
+            "gets_total_one_each": 451052,
+            "gets_mean": 88.92981072555204,
+            "gets_median": 15.0,
+            "gets_p95": 331,
+            "gets_mean_weighted_lifetime_downloads": 167.44848851867414,
+            "lifetime_download_weight_sum": 80914
+          },
+          "3": {
+            "archives": 2061,
+            "gets_total_one_each": 48840,
+            "gets_mean": 23.697234352256185,
+            "gets_median": 5,
+            "gets_p95": 57,
+            "gets_mean_weighted_lifetime_downloads": 37.21288176595101,
+            "lifetime_download_weight_sum": 3307
+          },
+          "5": {
+            "archives": 172,
+            "gets_total_one_each": 219008,
+            "gets_mean": 1273.3023255813953,
+            "gets_median": 37.0,
+            "gets_p95": 2984,
+            "gets_mean_weighted_lifetime_downloads": 897.2661548304543,
+            "lifetime_download_weight_sum": 1563
+          },
+          "7": {
+            "archives": 325,
+            "gets_total_one_each": 32190,
+            "gets_mean": 99.04615384615384,
+            "gets_median": 5,
+            "gets_p95": 548,
+            "gets_mean_weighted_lifetime_downloads": 84.83973941368077,
+            "lifetime_download_weight_sum": 1535
+          }
+        }
+      },
+      "lookahead": {
+        "0": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 129776,
+            "gets_mean": 9.55359246171967,
+            "gets_median": 1.0,
+            "gets_p95": 28,
+            "gets_mean_weighted_lifetime_downloads": 14.828560389878875,
+            "fetched_bytes_one_each": 101784036293,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 106095,
+            "gets_mean": 9.746899402847957,
+            "gets_median": 2,
+            "gets_p95": 29,
+            "gets_mean_weighted_lifetime_downloads": 16.16819869263359,
+            "fetched_bytes_one_each": 74258458753,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 23681,
+            "gets_mean": 8.77399036680252,
+            "gets_median": 1,
+            "gets_p95": 23,
+            "gets_mean_weighted_lifetime_downloads": 9.418169398907104,
+            "fetched_bytes_one_each": 27525577540,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 9903,
+              "fetched_bytes_one_each": 1013941585,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 7206,
+              "fetched_bytes_one_each": 5908037225,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 61965,
+              "fetched_bytes_one_each": 27884679201,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 13073,
+              "fetched_bytes_one_each": 6684566687,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 16467,
+              "fetched_bytes_one_each": 26958588743,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 21162,
+              "fetched_bytes_one_each": 33334222852,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "65536": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 106741,
+            "gets_mean": 7.857847467608952,
+            "gets_median": 1.0,
+            "gets_p95": 21,
+            "gets_mean_weighted_lifetime_downloads": 11.395016708126317,
+            "fetched_bytes_one_each": 102166747767,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 86308,
+            "gets_mean": 7.92907671107028,
+            "gets_median": 2,
+            "gets_p95": 22,
+            "gets_mean_weighted_lifetime_downloads": 12.434001674376125,
+            "fetched_bytes_one_each": 74592507875,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 20433,
+            "gets_mean": 7.570581696924787,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 7.1988729508196725,
+            "fetched_bytes_one_each": 27574239892,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 8868,
+              "fetched_bytes_one_each": 1039942982,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 6296,
+              "fetched_bytes_one_each": 5919960802,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 46358,
+              "fetched_bytes_one_each": 28133323149,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 10834,
+              "fetched_bytes_one_each": 6723169835,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 13656,
+              "fetched_bytes_one_each": 26998124342,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 20729,
+              "fetched_bytes_one_each": 33352226657,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "262144": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 95106,
+            "gets_mean": 7.001325088339223,
+            "gets_median": 1.0,
+            "gets_p95": 19,
+            "gets_mean_weighted_lifetime_downloads": 9.571336582323955,
+            "fetched_bytes_one_each": 103826198699,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 76061,
+            "gets_mean": 6.987689480937069,
+            "gets_median": 2,
+            "gets_p95": 19,
+            "gets_mean_weighted_lifetime_downloads": 10.293844553626547,
+            "fetched_bytes_one_each": 76055489714,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 19045,
+            "gets_mean": 7.056317154501667,
+            "gets_median": 1,
+            "gets_p95": 15,
+            "gets_mean_weighted_lifetime_downloads": 6.653346994535519,
+            "fetched_bytes_one_each": 27770708985,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 8349,
+              "fetched_bytes_one_each": 1105707300,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 5739,
+              "fetched_bytes_one_each": 6001299487,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 39954,
+              "fetched_bytes_one_each": 29048256939,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 9542,
+              "fetched_bytes_one_each": 6909947080,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12515,
+              "fetched_bytes_one_each": 27146372597,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 19007,
+              "fetched_bytes_one_each": 33614615296,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        }
+      }
+    },
+    "coaccess_2": {
+      "minimum_training_pair_count": 2,
+      "moved_chunks": 91466,
+      "moved_compressed_bytes": 4211745274,
+      "new_packs": 279,
+      "minimum_source_range_gets_in_pack_order": 15774,
+      "affected_original_packs": 3494,
+      "affected_original_pack_bytes": 45087730700,
+      "accepted_undirected_edges": 82841,
+      "metrics": {
+        "all": {
+          "archives": 13584,
+          "gets_total_one_each": 931326,
+          "gets_mean": 68.56051236749117,
+          "gets_median": 5.0,
+          "gets_p95": 194,
+          "gets_mean_weighted_lifetime_downloads": 121.64492689771102,
+          "lifetime_download_weight_sum": 147533
+        },
+        "train": {
+          "archives": 10885,
+          "gets_total_one_each": 672497,
+          "gets_mean": 61.781993569131835,
+          "gets_median": 5,
+          "gets_p95": 199,
+          "gets_mean_weighted_lifetime_downloads": 129.78715127734603,
+          "lifetime_download_weight_sum": 118253
+        },
+        "holdout": {
+          "archives": 2699,
+          "gets_total_one_each": 258829,
+          "gets_mean": 95.89811041126343,
+          "gets_median": 5,
+          "gets_p95": 171,
+          "gets_mean_weighted_lifetime_downloads": 88.7609631147541,
+          "lifetime_download_weight_sum": 29280
+        },
+        "by_game": {
+          "1": {
+            "archives": 4976,
+            "gets_total_one_each": 40854,
+            "gets_mean": 8.210209003215434,
+            "gets_median": 2.0,
+            "gets_p95": 7,
+            "gets_mean_weighted_lifetime_downloads": 8.84759269507471,
+            "lifetime_download_weight_sum": 45175
+          },
+          "10": {
+            "archives": 978,
+            "gets_total_one_each": 68144,
+            "gets_mean": 69.67689161554192,
+            "gets_median": 9.0,
+            "gets_p95": 193,
+            "gets_mean_weighted_lifetime_downloads": 103.0057184653235,
+            "lifetime_download_weight_sum": 15039
+          },
+          "2": {
+            "archives": 5072,
+            "gets_total_one_each": 464166,
+            "gets_mean": 91.5153785488959,
+            "gets_median": 15.0,
+            "gets_p95": 343,
+            "gets_mean_weighted_lifetime_downloads": 172.23736312628222,
+            "lifetime_download_weight_sum": 80914
+          },
+          "3": {
+            "archives": 2061,
+            "gets_total_one_each": 51473,
+            "gets_mean": 24.97476952935468,
+            "gets_median": 5,
+            "gets_p95": 60,
+            "gets_mean_weighted_lifetime_downloads": 40.61566374357424,
+            "lifetime_download_weight_sum": 3307
+          },
+          "5": {
+            "archives": 172,
+            "gets_total_one_each": 239331,
+            "gets_mean": 1391.4593023255813,
+            "gets_median": 46.5,
+            "gets_p95": 4518,
+            "gets_mean_weighted_lifetime_downloads": 1054.87587971849,
+            "lifetime_download_weight_sum": 1563
+          },
+          "7": {
+            "archives": 325,
+            "gets_total_one_each": 67358,
+            "gets_mean": 207.25538461538463,
+            "gets_median": 5,
+            "gets_p95": 1421,
+            "gets_mean_weighted_lifetime_downloads": 181.33355048859934,
+            "lifetime_download_weight_sum": 1535
+          }
+        }
+      },
+      "lookahead": {
+        "0": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 117131,
+            "gets_mean": 8.622717903415783,
+            "gets_median": 1.0,
+            "gets_p95": 26,
+            "gets_mean_weighted_lifetime_downloads": 12.404038418523314,
+            "fetched_bytes_one_each": 101768202299,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 93969,
+            "gets_mean": 8.632889297197979,
+            "gets_median": 1,
+            "gets_p95": 27,
+            "gets_mean_weighted_lifetime_downloads": 13.167183919224037,
+            "fetched_bytes_one_each": 74242624759,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 23162,
+            "gets_mean": 8.581696924786959,
+            "gets_median": 1,
+            "gets_p95": 23,
+            "gets_mean_weighted_lifetime_downloads": 9.321926229508197,
+            "fetched_bytes_one_each": 27525577540,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 8173,
+              "fetched_bytes_one_each": 1012907493,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 5967,
+              "fetched_bytes_one_each": 5908037225,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 54782,
+              "fetched_bytes_one_each": 27884679201,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 11035,
+              "fetched_bytes_one_each": 6684566687,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 14542,
+              "fetched_bytes_one_each": 26958715497,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 22632,
+              "fetched_bytes_one_each": 33319296196,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "65536": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 95340,
+            "gets_mean": 7.018551236749117,
+            "gets_median": 1.0,
+            "gets_p95": 18,
+            "gets_mean_weighted_lifetime_downloads": 9.137514996644818,
+            "fetched_bytes_one_each": 102087369874,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 75163,
+            "gets_mean": 6.905190629306385,
+            "gets_median": 1,
+            "gets_p95": 19,
+            "gets_mean_weighted_lifetime_downloads": 9.618656609134652,
+            "fetched_bytes_one_each": 74517458575,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 20177,
+            "gets_mean": 7.475731752500926,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 7.194330601092896,
+            "fetched_bytes_one_each": 27569911299,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 7281,
+              "fetched_bytes_one_each": 1031529415,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 5128,
+              "fetched_bytes_one_each": 5915963533,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 39333,
+              "fetched_bytes_one_each": 28099095497,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 9204,
+              "fetched_bytes_one_each": 6713124729,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12555,
+              "fetched_bytes_one_each": 26981933961,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 21839,
+              "fetched_bytes_one_each": 33345722739,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        },
+        "262144": {
+          "all": {
+            "archives": 13584,
+            "gets_total_one_each": 87360,
+            "gets_mean": 6.431095406360424,
+            "gets_median": 1.0,
+            "gets_p95": 17,
+            "gets_mean_weighted_lifetime_downloads": 8.214311374404371,
+            "fetched_bytes_one_each": 103238808538,
+            "payload_bytes_one_each": 102996743542
+          },
+          "train": {
+            "archives": 10885,
+            "gets_total_one_each": 68454,
+            "gets_mean": 6.288837850252642,
+            "gets_median": 1,
+            "gets_p95": 17,
+            "gets_mean_weighted_lifetime_downloads": 8.597177238632424,
+            "fetched_bytes_one_each": 75488758172,
+            "payload_bytes_one_each": 75197840450
+          },
+          "holdout": {
+            "archives": 2699,
+            "gets_total_one_each": 18906,
+            "gets_mean": 7.004816598740274,
+            "gets_median": 1,
+            "gets_p95": 16,
+            "gets_mean_weighted_lifetime_downloads": 6.668032786885246,
+            "fetched_bytes_one_each": 27750050366,
+            "payload_bytes_one_each": 27798903092
+          },
+          "by_game": {
+            "1": {
+              "archives": 4976,
+              "gets_total_one_each": 6968,
+              "fetched_bytes_one_each": 1071969243,
+              "payload_bytes_one_each": 1072932330
+            },
+            "10": {
+              "archives": 978,
+              "gets_total_one_each": 4969,
+              "fetched_bytes_one_each": 5939405058,
+              "payload_bytes_one_each": 5926041200
+            },
+            "2": {
+              "archives": 5072,
+              "gets_total_one_each": 35029,
+              "fetched_bytes_one_each": 28698700119,
+              "payload_bytes_one_each": 28261178468
+            },
+            "3": {
+              "archives": 2061,
+              "gets_total_one_each": 8384,
+              "fetched_bytes_one_each": 6831520130,
+              "payload_bytes_one_each": 6720935120
+            },
+            "5": {
+              "archives": 172,
+              "gets_total_one_each": 12221,
+              "fetched_bytes_one_each": 27031232565,
+              "payload_bytes_one_each": 27182588174
+            },
+            "7": {
+              "archives": 325,
+              "gets_total_one_each": 19789,
+              "fetched_bytes_one_each": 33665981423,
+              "payload_bytes_one_each": 33833068250
+            }
+          }
+        }
+      }
+    }
+  },
+  "elapsed_seconds": 141.23,
+  "limitations": [
+    "cold complete archive downloads; no cache, no network timing or actual S3 requests",
+    "lookahead spans files, uses bounded windows, chooses the cheaper request count per archive and assumes the selected frames fit the specified compressed-byte budget; in-flight range buffers are additional",
+    "only sample chunks are candidates; archives outside sample are not evaluated",
+    "historical download counters are not current request frequency",
+    "old packs remain until live chunks and readers are safely handled; affected bytes are not reclaimed bytes"
+  ]
+}

@@ -1,0 +1,1 @@
+{"cases": [{"chunks": 17, "baseline_gets": 16, "prefetch_gets": 3, "baseline_bytes": 332373, "prefetch_bytes": 332373}, {"chunks": 12, "baseline_gets": 9, "prefetch_gets": 2, "baseline_bytes": 373514, "prefetch_bytes": 373514}, {"chunks": 35, "baseline_gets": 34, "prefetch_gets": 3, "baseline_bytes": 546273, "prefetch_bytes": 546273}], "sha256_verified": true}
