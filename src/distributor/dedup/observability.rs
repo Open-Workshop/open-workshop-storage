@@ -1,5 +1,11 @@
 //! Low-cardinality metrics for actual S3 reads, independent of trace sampling.
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::Duration,
+};
 
 use opentelemetry::{
     global,
@@ -101,6 +107,8 @@ struct Instruments {
     deliveries: Counter<u64>,
     integrity_failures: Counter<u64>,
     integrity_samples: Counter<u64>,
+    lookahead_ranges: Counter<u64>,
+    lookahead_bytes: Counter<u64>,
     blurhash_images: Counter<u64>,
     blurhash_requests: Counter<u64>,
     blurhash_duration: Histogram<f64>,
@@ -113,6 +121,13 @@ fn instruments() -> &'static Instruments {
     static INSTRUMENTS: OnceLock<Instruments> = OnceLock::new();
     INSTRUMENTS.get_or_init(|| {
         let meter = global::meter("open-workshop-storage.distributor");
+        meter.u64_observable_gauge("ow.storage.read_ahead.resident").with_description("Bytes held in active read-ahead buffers, excluding HTTP and transient S3 copies").with_unit("By").with_callback(|observer| {
+            if LOOKAHEAD_CAPACITY.load(Ordering::Relaxed) != 0 { observer.observe(LOOKAHEAD_RESIDENT.load(Ordering::Relaxed), &[]); }
+        }).build();
+        meter.u64_observable_gauge("ow.storage.read_ahead.capacity").with_description("Process-wide read-ahead reservation budget").with_unit("By").with_callback(|observer| {
+            let capacity = LOOKAHEAD_CAPACITY.load(Ordering::Relaxed);
+            if capacity != 0 { observer.observe(capacity, &[]); }
+        }).build();
         Instruments {
             reads: meter.u64_counter("ow.storage.s3.reads").with_description("S3 range read attempts").build(),
             bytes: meter.u64_counter("ow.storage.s3.read.bytes").with_description("Bytes from complete S3 range reads").with_unit("By").build(),
@@ -121,6 +136,8 @@ fn instruments() -> &'static Instruments {
             deliveries: meter.u64_counter("ow.storage.resource.deliveries").with_description("Resource responses by delivery method; redirects do not measure subsequent client downloads").build(),
             integrity_failures: meter.u64_counter("ow.storage.chunk.integrity_failures").with_description("Archive chunk verification failures during downloads").build(),
             integrity_samples: meter.u64_counter("ow.storage.chunk.integrity_samples").with_description("Chunks selected or skipped for integrity verification").build(),
+            lookahead_ranges: meter.u64_counter("ow.storage.read_ahead.ranges").with_description("Buffered physical range fetches and logical range outputs").build(),
+            lookahead_bytes: meter.u64_counter("ow.storage.read_ahead.bytes").with_description("Bytes fetched, emitted to HTTP, or left unused in read-ahead buffers").with_unit("By").build(),
             blurhash_images: meter.u64_counter("ow.blurhash.images").with_description("Unique image outcomes per completed BlurHash request").build(),
             blurhash_requests: meter.u64_counter("ow.blurhash.requests").with_description("Completed BlurHash batches by outcome").build(),
             blurhash_duration: meter.f64_histogram("ow.blurhash.request.duration").with_description("Completed BlurHash batch request duration").with_unit("ms").build(),
@@ -129,6 +146,43 @@ fn instruments() -> &'static Instruments {
             hot_capacity: meter.u64_gauge("ow.storage.hot_cache.capacity").with_description("Configured hot-cache capacity").with_unit("By").build(),
         }
     })
+}
+
+pub(super) fn lookahead_fetched(bytes: u64) {
+    let m = instruments();
+    LOOKAHEAD_RESIDENT.fetch_add(bytes, Ordering::Relaxed);
+    m.lookahead_ranges
+        .add(1, &[KeyValue::new("kind", "fetched")]);
+    m.lookahead_bytes
+        .add(bytes, &[KeyValue::new("kind", "fetched")]);
+}
+
+pub(super) fn lookahead_served(bytes: u64, reused: bool) {
+    let m = instruments();
+    m.lookahead_ranges.add(
+        1,
+        &[KeyValue::new(
+            "kind",
+            if reused { "reused" } else { "served" },
+        )],
+    );
+    m.lookahead_bytes
+        .add(bytes, &[KeyValue::new("kind", "emitted")]);
+}
+
+static LOOKAHEAD_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static LOOKAHEAD_CAPACITY: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn lookahead_capacity(bytes: u64) {
+    instruments();
+    LOOKAHEAD_CAPACITY.store(bytes, Ordering::Relaxed);
+}
+
+pub(super) fn lookahead_released(bytes: u64, unused: u64) {
+    let m = instruments();
+    m.lookahead_bytes
+        .add(unused, &[KeyValue::new("kind", "unused")]);
+    LOOKAHEAD_RESIDENT.fetch_sub(bytes, Ordering::Relaxed);
 }
 
 pub(super) fn hot_usage(limit: u64, states: &[(String, u64, u64)]) {

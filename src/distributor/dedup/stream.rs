@@ -67,7 +67,7 @@ async fn cold_range(
     Ok(bytes)
 }
 
-async fn read_range(
+pub(super) async fn read_range(
     store: &dyn ObjectStore,
     hot: Option<HotRange<'_>>,
     key: &str,

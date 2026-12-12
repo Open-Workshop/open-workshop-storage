@@ -1,0 +1,326 @@
+use super::*;
+use async_trait::async_trait;
+use futures_util::stream::BoxStream;
+use http_body_util::BodyExt;
+use object_store::{memory::InMemory, path::Path, *};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Debug, Default)]
+struct CountStore {
+    inner: InMemory,
+    reads: AtomicUsize,
+    ranges: Mutex<Vec<String>>,
+}
+impl std::fmt::Display for CountStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "count-store")
+    }
+}
+#[async_trait]
+impl ObjectStore for CountStore {
+    async fn put_opts(
+        &self,
+        p: &Path,
+        v: PutPayload,
+        o: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(p, v, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &Path,
+        o: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.ranges.lock().unwrap().push(format!("{:?}", o.range));
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(p)
+    }
+    fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+fn settings(bytes: usize) -> Settings {
+    Settings {
+        chunks: 64,
+        window_bytes: bytes,
+        concurrency: 2,
+        max_range_bytes: bytes as u64,
+        budget: Arc::new(Semaphore::new(bytes)),
+    }
+}
+fn piece(start: u64, length: u64) -> Segment {
+    Segment::Range {
+        key: "pack".into(),
+        start,
+        length,
+    }
+}
+
+#[tokio::test]
+async fn unordered_ranges_merge_without_gaps_and_keep_output_order() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(
+            &Path::from("pack"),
+            Bytes::from_static(b"abcdefghij").into(),
+        )
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![
+            Segment::Inline(Bytes::from_static(b"H")),
+            piece(6, 2),
+            piece(0, 2),
+            Segment::Inline(Bytes::from_static(b"!")),
+            piece(2, 2),
+            piece(6, 2),
+            piece(9, 1),
+        ],
+        compressed_bytes: 11,
+        unpacked_bytes: 0,
+    };
+    let result = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        settings(16),
+    )
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    assert_eq!(&result[..], b"Hghab!cdghj");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+    let ranges = store.ranges.lock().unwrap();
+    assert!(ranges.iter().any(|r| r.contains("0..4")));
+    assert!(ranges.iter().any(|r| r.contains("6..8")));
+    assert!(ranges.iter().any(|r| r.contains("9..10")));
+}
+
+#[tokio::test]
+async fn verified_partial_frames_are_checked_and_sliced() {
+    use super::super::plan::VerifiedFrame;
+    use crate::shared::dedup_format::ChunkId;
+    use sha2::{Digest, Sha256};
+    let raw = b"verified contents";
+    let frame = zstd::bulk::compress(raw, 1).unwrap();
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from(frame.clone()).into())
+        .await
+        .unwrap();
+    let make = |id| Segment::VerifiedRange {
+        key: "pack".into(),
+        start: 0,
+        length: frame.len() as u64,
+        frames: vec![VerifiedFrame {
+            id: ChunkId(id),
+            plain_size: raw.len() as u32,
+            offset: 0,
+            length: frame.len() as u32,
+        }],
+        output_start: 2,
+        output_end: (frame.len() - 2) as u64,
+    };
+    let mut plan = ArchivePlan {
+        segments: vec![make(Sha256::digest(raw).into())],
+        compressed_bytes: (frame.len() - 4) as u64,
+        unpacked_bytes: raw.len() as u64,
+    };
+    let checked = Arc::new(IntegrityPolicy::new(100, 1).unwrap());
+    let result = body(
+        plan.clone(),
+        store.clone(),
+        None,
+        None,
+        checked.clone(),
+        settings(1024),
+    )
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    assert_eq!(&result[..], &frame[2..frame.len() - 2]);
+    plan.segments = vec![make([0; 32])];
+    assert!(body(plan, store, None, None, checked, settings(1024))
+        .collect()
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn cancellation_releases_process_budget() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcdefgh").into())
+        .await
+        .unwrap();
+    let config = settings(8);
+    let budget = config.budget.clone();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 4), piece(4, 4)],
+        compressed_bytes: 8,
+        unpacked_bytes: 0,
+    };
+    let mut body = body(
+        plan,
+        store,
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        config,
+    );
+    assert!(body.frame().await.unwrap().is_ok());
+    drop(body);
+    tokio::task::yield_now().await;
+    assert_eq!(budget.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn adjacent_windows_share_a_single_window_budget_without_deadlock() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcdefgh").into())
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 4), piece(4, 4)],
+        compressed_bytes: 8,
+        unpacked_bytes: 0,
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        body(
+            plan,
+            store,
+            None,
+            None,
+            Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+            settings(4),
+        )
+        .collect(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .to_bytes();
+    assert_eq!(&result[..], b"abcdefgh");
+}
+
+#[tokio::test]
+async fn simultaneous_downloads_finish_with_one_shared_reservation() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcdefgh").into())
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 4), piece(4, 4)],
+        compressed_bytes: 8,
+        unpacked_bytes: 0,
+    };
+    let config = settings(8);
+    let budget = config.budget.clone();
+    let policy = Arc::new(IntegrityPolicy::new(0, 1).unwrap());
+    let first = body(
+        plan.clone(),
+        store.clone(),
+        None,
+        None,
+        policy.clone(),
+        config.clone(),
+    )
+    .collect();
+    let second = body(plan, store, None, None, policy, config).collect();
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    assert_eq!(&a.unwrap().to_bytes()[..], b"abcdefgh");
+    assert_eq!(&b.unwrap().to_bytes()[..], b"abcdefgh");
+    assert_eq!(budget.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn merged_read_uses_hot_cache_and_cold_ranges_together() {
+    use crate::distributor::dedup::hot_pack::{Builder, CacheHit, Index, SourceRange};
+    let cold = Arc::new(CountStore::default());
+    cold.inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcdXXXX").into())
+        .await
+        .unwrap();
+    let hot = Arc::new(InMemory::new());
+    let mut builder = Builder::new(4, 1).unwrap();
+    builder
+        .add(
+            SourceRange {
+                object_key: "pack".into(),
+                offset: 4,
+                length: 4,
+            },
+            b"efgh",
+        )
+        .unwrap();
+    let pack = builder.seal().unwrap();
+    hot.put(&Path::from("hot"), pack.bytes.into())
+        .await
+        .unwrap();
+    let mut index = Index::new(8, 8).unwrap();
+    index
+        .insert(CacheHit {
+            pack_id: uuid::Uuid::new_v4(),
+            pack_key: Path::from("hot"),
+            entry: pack.entries[0].clone(),
+        })
+        .unwrap();
+    let context = HotRead {
+        store: hot,
+        index: Arc::new(index),
+        events: None,
+        timeout: std::time::Duration::from_secs(1),
+    };
+    let plan = ArchivePlan {
+        segments: vec![piece(4, 4), piece(0, 4)],
+        compressed_bytes: 8,
+        unpacked_bytes: 0,
+    };
+    let result = body(
+        plan,
+        cold.clone(),
+        Some(context),
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        settings(8),
+    )
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    assert_eq!(&result[..], b"efghabcd");
+    assert_eq!(cold.reads.load(Ordering::SeqCst), 1);
+    assert!(cold.ranges.lock().unwrap()[0].contains("0..4"));
+}

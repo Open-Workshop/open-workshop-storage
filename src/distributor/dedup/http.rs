@@ -14,7 +14,6 @@ use crate::distributor::{
     dedup::{
         plan::{self, ArchivePlan, Segment},
         reader::Reader,
-        stream,
     },
     requests::{DownloadPath, DownloadQuery},
 };
@@ -306,12 +305,13 @@ pub async fn download(
             Some(cache) => Some(cache.read_context().await),
             None => None,
         };
-        stream::body_with_integrity(
+        super::lookahead::body(
             plan,
             reader.store.clone(),
             hot,
             Some(permit),
             reader.integrity.clone(),
+            reader.lookahead.clone(),
         )
     };
     response

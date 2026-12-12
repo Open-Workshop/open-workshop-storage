@@ -60,7 +60,11 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         let endpoint = std::env::var("AWS_ENDPOINT_URL")?;
         let bucket = std::env::var("GARAGE_DEFAULT_BUCKET")?;
         anyhow::ensure!(
-            endpoint == "http://127.0.0.1:3900" && bucket == "ow-storage-dev",
+            endpoint == "http://127.0.0.1:3900"
+                && matches!(
+                    bucket.as_str(),
+                    "ow-storage-dev" | "ow-read-ahead-integration-test"
+                ),
             "refusing nonlocal S3 test"
         );
         let s3 = AmazonS3Builder::new()
@@ -257,6 +261,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         signed,
         requests: Arc::new(Semaphore::new(1)),
         max_range_bytes: 1024 * 1024,
+        lookahead: open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+            64,
+            1024 * 1024,
+            2,
+            1024 * 1024,
+            2 * 1024 * 1024,
+        )?,
         plan_budget_bytes: 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: None,
@@ -429,6 +440,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         ),
         requests: Arc::new(Semaphore::new(2)),
         max_range_bytes: 1024 * 1024,
+        lookahead: open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+            64,
+            1024 * 1024,
+            2,
+            1024 * 1024,
+            2 * 1024 * 1024,
+        )?,
         plan_budget_bytes: 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: Some(HotHandle::from_cache(hot_cache.clone())),

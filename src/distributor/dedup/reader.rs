@@ -24,6 +24,7 @@ pub struct Reader {
     pub max_blurhash_bytes: u64,
     pub hot: Option<Arc<HotHandle>>,
     pub integrity: Arc<IntegrityPolicy>,
+    pub lookahead: super::lookahead::Settings,
 }
 
 impl Reader {
@@ -75,6 +76,26 @@ impl Reader {
         )?;
         let max_range_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_MAX_RANGE_BYTES", 16 * 1024 * 1024)? as u64;
+        let lookahead_chunks = required_bounded_setting("OW_DISTRIBUTOR_READ_AHEAD_CHUNKS", 4096)?;
+        let lookahead_window_bytes =
+            required_bounded_setting("OW_DISTRIBUTOR_READ_AHEAD_WINDOW_BYTES", 64 * 1024 * 1024)?;
+        let lookahead_concurrency =
+            required_bounded_setting("OW_DISTRIBUTOR_READ_AHEAD_CONCURRENCY", 16)?;
+        let lookahead_budget =
+            required_bounded_setting("OW_DISTRIBUTOR_READ_AHEAD_TOTAL_BYTES", 1024 * 1024 * 1024)?;
+        if lookahead_window_bytes < max_range_bytes as usize
+            || lookahead_budget < lookahead_window_bytes
+        {
+            anyhow::bail!("OW_DISTRIBUTOR_READ_AHEAD_TOTAL_BYTES must be at least OW_DISTRIBUTOR_READ_AHEAD_WINDOW_BYTES, which must be at least OW_DISTRIBUTOR_MAX_RANGE_BYTES");
+        }
+        let lookahead = super::lookahead::Settings::new(
+            lookahead_chunks,
+            lookahead_window_bytes,
+            lookahead_concurrency,
+            max_range_bytes,
+            lookahead_budget,
+        )?;
+        super::observability::lookahead_capacity(lookahead_budget as u64);
         let plan_budget_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
         let max_blurhash_bytes =
@@ -163,6 +184,7 @@ impl Reader {
             max_blurhash_bytes,
             hot,
             integrity,
+            lookahead,
         })))
     }
 }

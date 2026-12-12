@@ -33,7 +33,7 @@ impl PushMetricExporter for Capture {
                     for point in sum.data_points() {
                         let source = point
                             .attributes()
-                            .find(|kv| matches!(kv.key.as_str(), "source" | "decision"))
+                            .find(|kv| matches!(kv.key.as_str(), "source" | "decision" | "kind"))
                             .map(|attribute| attribute.value.to_string())
                             .unwrap_or_default();
                         captured.insert((metric.name().to_owned(), source), point.value());
@@ -122,6 +122,111 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
         assert_eq!(
             values.get(&("ow.storage.s3.reads".into(), "primary".into())),
             Some(&1)
+        );
+    }
+
+    let lookahead_plan = ArchivePlan {
+        segments: vec![
+            Segment::Range {
+                key: "pack".into(),
+                start: 4,
+                length: 4,
+            },
+            Segment::Range {
+                key: "pack".into(),
+                start: 0,
+                length: 4,
+            },
+            Segment::Range {
+                key: "pack".into(),
+                start: 4,
+                length: 4,
+            },
+        ],
+        compressed_bytes: 12,
+        unpacked_bytes: 12,
+    };
+    let limits =
+        open_workshop_storage::distributor::dedup::lookahead::Settings::new(8, 16, 2, 16, 16)
+            .unwrap();
+    let policy = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 1).unwrap(),
+    );
+    let result = open_workshop_storage::distributor::dedup::lookahead::body(
+        lookahead_plan,
+        cold.clone(),
+        None,
+        None,
+        policy,
+        limits,
+    )
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    assert_eq!(result, "efghabcdefgh");
+    provider.force_flush().unwrap();
+    {
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.ranges".into(), "fetched".into())),
+            Some(&1)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.ranges".into(), "served".into())),
+            Some(&1)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.ranges".into(), "reused".into())),
+            Some(&2)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.bytes".into(), "fetched".into())),
+            Some(&8)
+        );
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.bytes".into(), "emitted".into())),
+            Some(&12)
+        );
+    }
+
+    let cancelled = ArchivePlan {
+        segments: vec![
+            Segment::Range {
+                key: "pack".into(),
+                start: 0,
+                length: 4,
+            },
+            Segment::Range {
+                key: "pack".into(),
+                start: 4,
+                length: 4,
+            },
+        ],
+        compressed_bytes: 8,
+        unpacked_bytes: 8,
+    };
+    let limits =
+        open_workshop_storage::distributor::dedup::lookahead::Settings::new(8, 8, 2, 8, 8).unwrap();
+    let policy = Arc::new(
+        open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 1).unwrap(),
+    );
+    let mut body = open_workshop_storage::distributor::dedup::lookahead::body(
+        cancelled,
+        cold.clone(),
+        None,
+        None,
+        policy,
+        limits,
+    );
+    assert!(body.frame().await.unwrap().is_ok());
+    drop(body);
+    provider.force_flush().unwrap();
+    {
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.get(&("ow.storage.read_ahead.bytes".into(), "unused".into())),
+            Some(&4)
         );
     }
 

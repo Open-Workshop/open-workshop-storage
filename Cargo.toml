@@ -94,6 +94,11 @@ path = "tests/integration/distributor/telemetry_metrics.rs"
 required-features = ["dedup-storage"]
 
 [[test]]
+name = "telemetry_lookahead_context"
+path = "tests/integration/distributor/telemetry_lookahead_context.rs"
+required-features = ["dedup-storage"]
+
+[[test]]
 name = "telemetry_blurhash_cache"
 path = "tests/integration/distributor/telemetry_blurhash_cache.rs"
 required-features = ["dedup-storage"]

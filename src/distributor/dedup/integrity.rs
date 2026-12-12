@@ -52,6 +52,17 @@ pub(super) async fn verify(
     frames: Vec<VerifiedFrame>,
     policy: Arc<IntegrityPolicy>,
 ) -> io::Result<Bytes> {
+    verify_with_reservation(bytes, frames, policy, None).await
+}
+
+/// A blocking verification may outlive its cancelled HTTP request. Keep the
+/// buffer reservation until every such task has released the shared bytes.
+pub(super) async fn verify_with_reservation(
+    bytes: Bytes,
+    frames: Vec<VerifiedFrame>,
+    policy: Arc<IntegrityPolicy>,
+    reservation: Option<Arc<dyn Send + Sync>>,
+) -> io::Result<Bytes> {
     let mut cursor = 0u64;
     for frame in &frames {
         if frame.offset != cursor {
@@ -74,10 +85,12 @@ pub(super) async fn verify(
         .map(|frame| {
             let bytes = bytes.clone();
             let permits = policy.permits.clone();
+            let reservation = reservation.clone();
             async move {
                 let permit = permits.acquire_owned().await.map_err(io::Error::other)?;
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
+                    let _reservation = reservation;
                     verify_frame(&bytes, &frame)
                 })
                 .await

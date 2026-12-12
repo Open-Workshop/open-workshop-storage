@@ -114,6 +114,10 @@ fn distributor_requires_reader_limits_before_connecting() {
         ("OW_DISTRIBUTOR_CHUNK_VERIFY_CONCURRENCY", "2"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "3000"),
         ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "4194304"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_CHUNKS", "64"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_WINDOW_BYTES", "8388608"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_CONCURRENCY", "2"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_TOTAL_BYTES", "67108864"),
         ("OW_DISTRIBUTOR_PLAN_BYTES", "16777216"),
         ("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", "8388608"),
         ("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", "60"),
@@ -143,6 +147,10 @@ fn distributor_requires_reader_limits_before_connecting() {
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "10001"),
         ("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "not-a-number"),
         ("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "not-a-number"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_CHUNKS", "0"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_WINDOW_BYTES", "0"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_CONCURRENCY", "0"),
+        ("OW_DISTRIBUTOR_READ_AHEAD_TOTAL_BYTES", "1"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_distributor"));
         command.env_clear().env("MAIN_DIR", root.path());

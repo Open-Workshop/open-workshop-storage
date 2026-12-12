@@ -52,6 +52,9 @@ def counter(metric, condition, dimensions, series):
 
 
 PANELS = [
+    ("Буфер архивов · память, МиБ", "Последнее значение активных буферов и настроенный лимит резерва; временные копии S3 и данные, уже переданные HTTP, сюда не входят. При нескольких процессах значения суммируются.", f'{BASE} | STATS used = SUM(LAST_OVER_TIME(ow.storage.read_ahead.resident)), limit = SUM(LAST_OVER_TIME(ow.storage.read_ahead.capacity)) BY bucket = TBUCKET(1 hour) | EVAL files_pct = used / 1048576.0, bytes_pct = limit / 1048576.0 | WHERE files_pct IS NOT NULL OR bytes_pct IS NOT NULL | SORT bucket', "МиБ", "multiline"),
+    ("Буфер архивов · диапазоны", "Фактически прочитанные объединённые диапазоны и выданные логические диапазоны; повторно использованные показаны отдельно. Это не число S3 GET: горячий кэш может разделить чтение.", counter("ow.storage.read_ahead.ranges", 'attributes.kind == "fetched" OR attributes.kind == "served" OR attributes.kind == "reused"', 'kind = attributes.kind', 'CASE(kind == "fetched", "Загружено", kind == "reused", "Повторно из буфера", "Выдано впервые")'), "Диапазоны", "line"),
+    ("Буфер архивов · байты", "Завершённые чтения, байты, выданные HTTP, и неиспользованные байты. Прерванное S3-чтение не учитывается; повторные выдачи считаются снова, а HTTP не гарантирует доставку клиенту. Неиспользованное учитывается при освобождении буфера.", counter("ow.storage.read_ahead.bytes", 'attributes.kind == "fetched" OR attributes.kind == "emitted" OR attributes.kind == "unused"', 'kind = attributes.kind', 'CASE(kind == "fetched", "Загружено", kind == "emitted", "Выдано HTTP", "Не использовано")'), "Байты", "line"),
     ("Очередь Loader · задания", "Ожидающие и выполняемые задания. Максимум среди наблюдателей общей БД; последний час может включать уже остановленный процесс.", gauge("ow.storage.loader.queue.jobs"), "Задания", "line"),
     ("Очередь загрузок · файлы", "Ждущие файлы ещё не занимают горячее S3. Максимум среди наблюдателей общей очереди; занятую долю лимитов смотри ниже.", gauge("ow.storage.loader.hot_queue.files"), "Файлы", "line"),
     ("Очередь загрузок · ГиБ", "Размеры ожидающих, зарезервированных и принятых файлов. Ждущие файлы ещё не занимают S3; максимум среди наблюдателей.", gauge("ow.storage.loader.hot_queue.bytes", 1073741824), "ГиБ", "line"),
@@ -86,8 +89,9 @@ def main():
         layer = next(iter(state["datasourceStates"]["textBased"]["layers"].values()))
         layer["query"]["esql"] = query
         if style == "multiline":
-            layer["columns"][1].update({"fieldName": "files_pct", "label": "Файлы"})
-            layer["columns"][2].update({"fieldName": "bytes_pct", "label": "Объём"})
+            labels = ("Буферы", "Лимит") if title == "Буфер архивов · память, МиБ" else ("Файлы", "Объём")
+            layer["columns"][1].update({"fieldName": "files_pct", "label": labels[0]})
+            layer["columns"][2].update({"fieldName": "bytes_pct", "label": labels[1]})
             # Lens otherwise labels the shared Y axis with the first series
             # name ("Файлы"), which is misleading for the volume percentage.
             state["visualization"]["axisTitlesVisibilitySettings"]["yLeft"] = False

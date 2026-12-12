@@ -155,6 +155,13 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         signed: None,
         requests: Arc::new(Semaphore::new(4)),
         max_range_bytes: 16 * 1024 * 1024,
+        lookahead: open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+            64,
+            16 * 1024 * 1024,
+            2,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+        )?,
         plan_budget_bytes: 128 * 1024 * 1024,
         max_blurhash_bytes: 1024 * 1024,
         hot: None,

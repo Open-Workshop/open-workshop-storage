@@ -1,0 +1,372 @@
+//! Bounded lookahead across archive segments without reading gaps in S3.
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
+use axum::body::Body;
+use bytes::Bytes;
+use futures_util::{
+    future::{BoxFuture, FutureExt, Shared},
+    stream, StreamExt,
+};
+use object_store::ObjectStore;
+use opentelemetry::KeyValue;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::{
+    integrity::{self, IntegrityPolicy},
+    plan::{ArchivePlan, Segment},
+    stream::{self as archive_stream, HotRead},
+};
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    chunks: usize,
+    window_bytes: usize,
+    concurrency: usize,
+    max_range_bytes: u64,
+    budget: Arc<Semaphore>,
+}
+
+impl Settings {
+    pub fn new(
+        chunks: usize,
+        window_bytes: usize,
+        concurrency: usize,
+        max_range_bytes: u64,
+        total_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        if !(1..=4096).contains(&chunks)
+            || !(1..=16).contains(&concurrency)
+            || max_range_bytes == 0
+            || max_range_bytes > 16 * 1024 * 1024
+            || window_bytes > 64 * 1024 * 1024
+            || (window_bytes as u64) < max_range_bytes
+            || total_bytes < window_bytes
+            || total_bytes > 1024 * 1024 * 1024
+        {
+            anyhow::bail!("invalid read-ahead limits");
+        }
+        Ok(Self {
+            chunks,
+            window_bytes,
+            concurrency,
+            max_range_bytes,
+            budget: Arc::new(Semaphore::new(total_bytes)),
+        })
+    }
+}
+
+type SharedError = Arc<io::Error>;
+type Lease = Shared<BoxFuture<'static, Result<Arc<OwnedSemaphorePermit>, SharedError>>>;
+type GroupFuture = Shared<BoxFuture<'static, Result<Arc<BufferedRange>, SharedError>>>;
+type Output =
+    BoxFuture<'static, Result<(Bytes, Option<(Arc<BufferedRange>, usize, usize)>), io::Error>>;
+
+struct BufferedRange {
+    bytes: Bytes,
+    emitted: Mutex<Vec<(usize, usize)>>,
+    _lease: Arc<OwnedSemaphorePermit>,
+}
+
+impl BufferedRange {
+    fn record(&self, begin: usize, end: usize) {
+        let mut ranges = self.emitted.lock().unwrap_or_else(|e| e.into_inner());
+        super::observability::lookahead_served((end - begin) as u64, !ranges.is_empty());
+        ranges.push((begin, end));
+    }
+}
+
+impl Drop for BufferedRange {
+    fn drop(&mut self) {
+        let ranges = self.emitted.get_mut().unwrap_or_else(|e| e.into_inner());
+        ranges.sort_unstable();
+        let mut covered = 0usize;
+        let mut end = 0usize;
+        for &(start, stop) in ranges.iter() {
+            if stop > end {
+                covered += stop - start.max(end);
+                end = stop;
+            }
+        }
+        super::observability::lookahead_released(
+            self.bytes.len() as u64,
+            self.bytes.len().saturating_sub(covered) as u64,
+        );
+    }
+}
+
+fn weight(segment: &Segment) -> (usize, usize) {
+    match segment {
+        Segment::Inline(_) => (1, 0),
+        Segment::Range { length, .. } => (1, usize::try_from(*length).unwrap_or(usize::MAX)),
+        Segment::VerifiedRange { length, frames, .. } => (
+            frames.len().max(1),
+            usize::try_from(*length).unwrap_or(usize::MAX),
+        ),
+    }
+}
+
+struct Windows {
+    segments: std::iter::Peekable<std::vec::IntoIter<Segment>>,
+    chunks: usize,
+    bytes: usize,
+}
+
+impl Iterator for Windows {
+    type Item = Vec<Segment>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut result = Vec::new();
+        let (mut chunks, mut bytes) = (0usize, 0usize);
+        while let Some(segment) = self.segments.peek() {
+            let (n, size) = weight(segment);
+            if !result.is_empty()
+                && (chunks.saturating_add(n) > self.chunks
+                    || bytes.saturating_add(size) > self.bytes)
+            {
+                break;
+            }
+            let Some(segment) = self.segments.next() else {
+                break;
+            };
+            result.push(segment);
+            chunks = chunks.saturating_add(n);
+            bytes = bytes.saturating_add(size);
+        }
+        (!result.is_empty()).then_some(result)
+    }
+}
+
+#[derive(Debug)]
+struct Group {
+    key: String,
+    start: u64,
+    end: u64,
+}
+
+fn range(segment: &Segment) -> Option<(&str, u64, u64)> {
+    match segment {
+        Segment::Inline(_) => None,
+        Segment::Range { key, start, length }
+        | Segment::VerifiedRange {
+            key, start, length, ..
+        } => Some((key, *start, *length)),
+    }
+}
+
+fn make_window(
+    segments: Vec<Segment>,
+    settings: &Settings,
+    store: Arc<dyn ObjectStore>,
+    hot: Option<HotRead>,
+    policy: Arc<IntegrityPolicy>,
+) -> Result<Vec<Output>, io::Error> {
+    let mut order: Vec<_> = segments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| range(s).map(|(key, start, len)| (i, key.to_owned(), start, len)))
+        .collect();
+    order.sort_unstable_by(|a, b| (&a.1, a.2, a.3).cmp(&(&b.1, b.2, b.3)));
+    let mut groups: Vec<Group> = Vec::new();
+    let mut assignments = vec![None; segments.len()];
+    let mut budget = 0usize;
+    for (index, key, start, len) in order {
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| io::Error::other("archive read range overflow"))?;
+        if len == 0 || len > settings.max_range_bytes {
+            return Err(io::Error::other("invalid archive read range"));
+        }
+        budget = budget
+            .checked_add(usize::try_from(len).map_err(io::Error::other)?)
+            .ok_or_else(|| io::Error::other("lookahead budget overflow"))?;
+        let merge = groups.last().is_some_and(|g| {
+            g.key == key && start <= g.end && end.max(g.end) - g.start <= settings.max_range_bytes
+        });
+        if !merge {
+            groups.push(Group { key, start, end });
+        }
+        let group_index = groups.len() - 1;
+        let Some(group) = groups.last_mut() else {
+            return Err(io::Error::other("missing read group"));
+        };
+        group.end = group.end.max(end);
+        assignments[index] = Some((group_index, start - group.start));
+    }
+    let amount = u32::try_from(budget).map_err(io::Error::other)?;
+    let semaphore = settings.budget.clone();
+    let lease: Lease = async move {
+        semaphore
+            .acquire_many_owned(amount)
+            .await
+            .map(Arc::new)
+            .map_err(|e| Arc::new(io::Error::other(e)))
+    }
+    .boxed()
+    .shared();
+    let groups: Vec<GroupFuture> = groups
+        .into_iter()
+        .map(|group| {
+            let (store, hot, lease) = (store.clone(), hot.clone(), lease.clone());
+            async move {
+                let guard = lease.await?;
+                let length = group.end - group.start;
+                let result = crate::shared::telemetry::operation(
+                    "Storage: read ahead archive range",
+                    vec![KeyValue::new(
+                        "ow.storage.read.range_bytes",
+                        i64::try_from(length).unwrap_or(i64::MAX),
+                    )],
+                    archive_stream::read_range(
+                        store.as_ref(),
+                        hot.as_ref().map(|h| {
+                            (
+                                h.store.as_ref(),
+                                h.index.as_ref(),
+                                h.events.as_ref(),
+                                h.timeout,
+                            )
+                        }),
+                        &group.key,
+                        group.start,
+                        length,
+                    ),
+                )
+                .await
+                .map_err(Arc::new)?;
+                super::observability::lookahead_fetched(result.len() as u64);
+                Ok(Arc::new(BufferedRange {
+                    bytes: result,
+                    emitted: Mutex::new(Vec::new()),
+                    _lease: guard,
+                }))
+            }
+            .boxed()
+            .shared()
+        })
+        .collect();
+    let mut outputs = Vec::with_capacity(segments.len());
+    for (segment, assignment) in segments.into_iter().zip(assignments) {
+        let (lease, policy) = (lease.clone(), policy.clone());
+        let group = assignment.map(|(i, offset)| (groups[i].clone(), offset));
+        let output: Output = async move {
+            // Retain the shared lease until this window's final output is dropped.
+            let _lease = lease;
+            match segment {
+                Segment::Inline(bytes) => Ok((bytes, None)),
+                Segment::Range { length, .. } => {
+                    let (group, offset) =
+                        group.ok_or_else(|| io::Error::other("missing read assignment"))?;
+                    let group = group
+                        .await
+                        .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                    let start = usize::try_from(offset).map_err(io::Error::other)?;
+                    let end = start
+                        .checked_add(usize::try_from(length).map_err(io::Error::other)?)
+                        .ok_or_else(|| io::Error::other("range overflow"))?;
+                    if end > group.bytes.len() {
+                        return Err(io::Error::other("invalid read assignment"));
+                    }
+                    Ok((group.bytes.slice(start..end), Some((group, start, end))))
+                }
+                Segment::VerifiedRange {
+                    length,
+                    frames,
+                    output_start,
+                    output_end,
+                    ..
+                } => {
+                    let (group, offset) =
+                        group.ok_or_else(|| io::Error::other("missing read assignment"))?;
+                    let group = group
+                        .await
+                        .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                    let start = usize::try_from(offset).map_err(io::Error::other)?;
+                    let end = start
+                        .checked_add(usize::try_from(length).map_err(io::Error::other)?)
+                        .ok_or_else(|| io::Error::other("range overflow"))?;
+                    if end > group.bytes.len() {
+                        return Err(io::Error::other("invalid read assignment"));
+                    }
+                    let bytes = group.bytes.slice(start..end);
+                    let bytes = crate::shared::telemetry::operation(
+                        "Storage: verify archive chunks",
+                        vec![KeyValue::new(
+                            "ow.storage.read.range_bytes",
+                            i64::try_from(length).unwrap_or(i64::MAX),
+                        )],
+                        integrity::verify_with_reservation(
+                            bytes,
+                            frames,
+                            policy,
+                            Some(group.clone()),
+                        ),
+                    )
+                    .await
+                    .map_err(|error| {
+                        super::observability::chunk_integrity_failure();
+                        tracing::error!(%error, "archive chunk integrity verification failed");
+                        error
+                    })?;
+                    let first = usize::try_from(output_start).map_err(io::Error::other)?;
+                    let last = usize::try_from(output_end).map_err(io::Error::other)?;
+                    if first >= last || last > bytes.len() {
+                        return Err(io::Error::other("invalid verified range slice"));
+                    }
+                    Ok((
+                        bytes.slice(first..last),
+                        Some((group, start + first, start + last)),
+                    ))
+                }
+            }
+        }
+        .boxed();
+        outputs.push(output);
+    }
+    Ok(outputs)
+}
+
+pub fn body(
+    plan: ArchivePlan,
+    store: Arc<dyn ObjectStore>,
+    hot: Option<HotRead>,
+    permit: Option<OwnedSemaphorePermit>,
+    policy: Arc<IntegrityPolicy>,
+    settings: Settings,
+) -> Body {
+    let windows = Windows {
+        segments: plan.segments.into_iter().peekable(),
+        chunks: settings.chunks,
+        bytes: settings.window_bytes,
+    };
+    let concurrency = settings.concurrency;
+    let futures = windows.flat_map(move |window| {
+        match make_window(
+            window,
+            &settings,
+            store.clone(),
+            hot.clone(),
+            policy.clone(),
+        ) {
+            Ok(outputs) => outputs,
+            Err(error) => vec![async move { Err(error) }.boxed()],
+        }
+    });
+    let source = stream::iter(futures)
+        .buffered(concurrency)
+        .map(move |result| {
+            let _keep_permit = &permit;
+            result.map(|(bytes, range)| {
+                if let Some((group, start, end)) = range {
+                    group.record(start, end);
+                }
+                bytes
+            })
+        });
+    Body::from_stream(source)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/distributor/dedup_lookahead.rs"]
+mod tests;
