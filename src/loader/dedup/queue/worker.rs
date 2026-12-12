@@ -218,7 +218,10 @@ impl Worker {
         } else {
             "(c.status='running' OR (c.status='queued' AND (c.created_at<j.created_at OR (c.created_at=j.created_at AND c.id<j.id))))"
         };
-        let conflict_filter = format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c LEFT JOIN ow_dedup_job_operations co ON co.job_id=c.id WHERE c.id<>j.id AND {earlier} AND (c.object_key=j.object_key OR (o.kind IN ('move_archive','move_file') AND c.object_key=j.source) OR (co.kind IN ('move_archive','move_file') AND c.source=j.object_key) OR (o.kind IN ('move_archive','move_file') AND co.kind IN ('move_archive','move_file') AND c.source=j.source)))");
+        // MySQL can otherwise choose a full scan of all historical jobs for
+        // every queued candidate because this predicate contains several ORs.
+        // This mandatory index exists in every supported queue schema.
+        let conflict_filter = format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (pending) LEFT JOIN ow_dedup_job_operations co ON co.job_id=c.id WHERE c.id<>j.id AND {earlier} AND (c.object_key=j.object_key OR (o.kind IN ('move_archive','move_file') AND c.object_key=j.source) OR (co.kind IN ('move_archive','move_file') AND c.source=j.object_key) OR (o.kind IN ('move_archive','move_file') AND co.kind IN ('move_archive','move_file') AND c.source=j.source)))");
         let query = query.replacen(
             " WHERE j.status='queued'",
             &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter}"),
