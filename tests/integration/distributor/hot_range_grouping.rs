@@ -74,12 +74,12 @@ async fn run_case(
     gap: bool,
     corrupt: bool,
     hot_missing: bool,
-    start: u64,
-    length: u64,
+    range: (u64, u64),
     hot: bool,
     max_hits: usize,
     cached_mask: u8,
 ) -> (Bytes, Vec<(String, u64, u64)>, Duration) {
+    let (start, length) = range;
     let server = Server {
         hot_missing,
         ..Server::default()
@@ -182,8 +182,8 @@ async fn run_case(
 
 #[tokio::test]
 async fn contiguous_hits_match_one_cold_request() {
-    let (cold, cold_reads, cold_time) = run_case(false, false, false, 0, 8, false, 16, 15).await;
-    let (hot, hot_reads, hot_time) = run_case(false, false, false, 0, 8, true, 16, 15).await;
+    let (cold, cold_reads, cold_time) = run_case(false, false, false, (0, 8), false, 16, 15).await;
+    let (hot, hot_reads, hot_time) = run_case(false, false, false, (0, 8), true, 16, 15).await;
     eprintln!(
         "cold: {:?}, {:?}; hot: {:?}, {:?}",
         cold_reads, cold_time, hot_reads, hot_time
@@ -195,13 +195,13 @@ async fn contiguous_hits_match_one_cold_request() {
 
 #[tokio::test]
 async fn gaps_corruption_and_partial_ranges_preserve_original_bytes() {
-    let (body, reads, _) = run_case(true, false, false, 0, 8, true, 16, 15).await;
+    let (body, reads, _) = run_case(true, false, false, (0, 8), true, 16, 15).await;
     assert_eq!(body, "abcdefgh");
     assert_eq!(reads, vec![("hot".into(), 0, 4), ("hot".into(), 6, 10)]);
-    let (body, reads, _) = run_case(false, true, false, 0, 8, true, 16, 15).await;
+    let (body, reads, _) = run_case(false, true, false, (0, 8), true, 16, 15).await;
     assert_eq!(body, "abcdefgh");
     assert_eq!(reads, vec![("hot".into(), 0, 8), ("cold".into(), 2, 4)]);
-    let (body, reads, _) = run_case(false, false, false, 1, 6, true, 16, 15).await;
+    let (body, reads, _) = run_case(false, false, false, (1, 6), true, 16, 15).await;
     assert_eq!(body, "bcdefg");
     assert_eq!(
         reads,
@@ -211,13 +211,13 @@ async fn gaps_corruption_and_partial_ranges_preserve_original_bytes() {
             ("cold".into(), 6, 7)
         ]
     );
-    let (body, reads, _) = run_case(false, false, true, 0, 8, true, 16, 15).await;
+    let (body, reads, _) = run_case(false, false, true, (0, 8), true, 16, 15).await;
     assert_eq!(body, "abcdefgh");
     assert_eq!(reads, vec![("hot".into(), 0, 8), ("cold".into(), 0, 8)]);
-    let (body, reads, _) = run_case(false, false, false, 0, 8, true, 2, 15).await;
+    let (body, reads, _) = run_case(false, false, false, (0, 8), true, 2, 15).await;
     assert_eq!(body, "abcdefgh");
     assert_eq!(reads, vec![("hot".into(), 0, 4), ("cold".into(), 4, 8)]);
-    let (body, reads, _) = run_case(false, false, false, 0, 8, true, 16, 13).await;
+    let (body, reads, _) = run_case(false, false, false, (0, 8), true, 16, 13).await;
     assert_eq!(body, "abcdefgh");
     assert_eq!(
         reads,
