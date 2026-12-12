@@ -224,6 +224,111 @@ async fn hot_chunks_can_be_used_inside_a_merged_cold_range() {
 }
 
 #[tokio::test]
+async fn grouped_read_reports_each_verified_or_corrupted_block() {
+    let cold = InMemory::new();
+    let hot = InMemory::new();
+    cold.put(&Path::from("cold"), Bytes::from_static(b"abcdef").into())
+        .await
+        .unwrap();
+    let mut builder = Builder::new(6, 3).unwrap();
+    for (offset, bytes) in [(0, &b"ab"[..]), (2, &b"cd"[..]), (4, &b"ef"[..])] {
+        builder
+            .add(
+                SourceRange {
+                    object_key: "cold".into(),
+                    offset,
+                    length: 2,
+                },
+                bytes,
+            )
+            .unwrap();
+    }
+    let pack = builder.seal().unwrap();
+    let mut corrupt = pack.bytes.to_vec();
+    corrupt[2] ^= 0xff;
+    let key = Path::from("hot");
+    hot.put(&key, corrupt.into()).await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    let mut index = Index::new(3, 3).unwrap();
+    for entry in pack.entries {
+        index
+            .insert(CacheHit {
+                pack_id: id,
+                pack_key: key.clone(),
+                entry,
+            })
+            .unwrap();
+    }
+    let (events, mut received) = tokio::sync::mpsc::channel(3);
+    let body = read_range(
+        &cold,
+        Some((
+            &hot,
+            &index,
+            Some(&events),
+            std::time::Duration::from_secs(1),
+        )),
+        "cold",
+        0,
+        6,
+    )
+    .await
+    .unwrap();
+    assert_eq!(body, "abcdef");
+    assert!(matches!(received.recv().await, Some(Event::Hit(value)) if value == id));
+    assert!(matches!(received.recv().await, Some(Event::Invalid(value)) if value == id));
+    assert!(matches!(received.recv().await, Some(Event::Hit(value)) if value == id));
+}
+
+#[tokio::test]
+async fn overlapping_index_entries_do_not_join_or_corrupt_a_range() {
+    let cold = InMemory::new();
+    let hot = InMemory::new();
+    cold.put(&Path::from("cold"), Bytes::from_static(b"abcdefgh").into())
+        .await
+        .unwrap();
+    let mut builder = Builder::new(9, 3).unwrap();
+    for (offset, bytes) in [(0, &b"abcd"[..]), (1, &b"b"[..]), (4, &b"efgh"[..])] {
+        builder
+            .add(
+                SourceRange {
+                    object_key: "cold".into(),
+                    offset,
+                    length: bytes.len() as u64,
+                },
+                bytes,
+            )
+            .unwrap();
+    }
+    let pack = builder.seal().unwrap();
+    let key = Path::from("hot");
+    hot.put(&key, pack.bytes.into()).await.unwrap();
+    let mut index = Index::new(8, 8).unwrap();
+    let id = uuid::Uuid::new_v4();
+    for entry in pack.entries {
+        index
+            .insert(CacheHit {
+                pack_id: id,
+                pack_key: key.clone(),
+                entry,
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        read_range(
+            &cold,
+            Some((&hot, &index, None, std::time::Duration::from_secs(1))),
+            "cold",
+            0,
+            8
+        )
+        .await
+        .unwrap(),
+        "abcdefgh"
+    );
+}
+
+#[tokio::test]
 async fn verified_hits_and_corruption_are_reported_without_blocking_response() {
     let cold = Arc::new(InMemory::new());
     let hot = Arc::new(InMemory::new());

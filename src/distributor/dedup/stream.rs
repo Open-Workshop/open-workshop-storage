@@ -10,11 +10,12 @@ use object_store::{path::Path, ObjectStore, ObjectStoreExt};
 use opentelemetry::KeyValue;
 
 use crate::distributor::dedup::hot_events::Event;
-use crate::distributor::dedup::hot_pack::{self, Index, ReadResult};
+use crate::distributor::dedup::hot_pack::Index;
 use crate::distributor::dedup::plan::{ArchivePlan, Segment};
 
-// A reader can buffer at most two ranges, each capped by the plan's range
-// limit, plus the chunk currently handed to the HTTP server.
+// Two range futures may run at once. Each can hold its assembled result, one
+// hot read no larger than that range, and validity flags bounded by the
+// configured number of index hits, in addition to the chunk sent to HTTP.
 const PREFETCH_SEGMENTS: usize = 2;
 
 #[derive(Clone)]
@@ -80,36 +81,73 @@ async fn read_range(
         if let Some(entries) = index.by_object.get(key) {
             let mut result = BytesMut::new();
             let mut cursor = start;
-            for (&offset, hit) in entries.range(start..end).take(index.max_hits_per_range) {
+            let mut candidates = entries
+                .range(start..end)
+                .take(index.max_hits_per_range)
+                .peekable();
+            while let Some((&offset, hit)) = candidates.next() {
                 let Some(hit_end) = offset.checked_add(hit.entry.length) else {
                     continue;
                 };
                 if offset < cursor || hit_end > end {
                     continue;
                 }
+                let Some(mut pack_end) = hit.entry.offset.checked_add(hit.entry.length) else {
+                    continue;
+                };
+                let mut group_end = hit_end;
+                let mut group_count = 1;
+                // Merge only exact neighbours in both the source and hot pack.
+                // This reads no extra bytes and never exceeds the source range.
+                while let Some((&next_offset, next)) = candidates.peek().copied() {
+                    if next_offset != group_end
+                        || next.pack_id != hit.pack_id
+                        || next.pack_key != hit.pack_key
+                        || next.entry.offset != pack_end
+                    {
+                        break;
+                    }
+                    let Some(next_end) = next_offset.checked_add(next.entry.length) else {
+                        break;
+                    };
+                    let Some(next_pack_end) = next.entry.offset.checked_add(next.entry.length)
+                    else {
+                        break;
+                    };
+                    if next_end > end {
+                        break;
+                    }
+                    group_end = next_end;
+                    pack_end = next_pack_end;
+                    group_count += 1;
+                    candidates.next();
+                }
                 let started = std::time::Instant::now();
                 let bytes = match tokio::time::timeout(
                     timeout,
-                    hot_pack::read_checked(hot_store, &hit.pack_key, &hit.entry),
+                    hot_store.get_range(&hit.pack_key, hit.entry.offset..pack_end),
                 )
                 .await
                 {
-                    Ok(ReadResult::Hit(bytes)) => {
+                    Ok(Ok(bytes)) if bytes.len() as u64 == pack_end - hit.entry.offset => bytes,
+                    Ok(Ok(bytes)) => {
                         super::observability::read(
                             "archive",
                             "hot",
-                            "success",
+                            "invalid",
                             bytes.len() as u64,
                             started.elapsed(),
                         );
-                        if let Some(events) = events {
-                            if events.try_send(Event::Hit(hit.pack_id)).is_err() {
-                                super::observability::dropped("hit");
+                        for (_, invalid) in entries.range(offset..).take(group_count) {
+                            if let Some(events) = events {
+                                if events.try_send(Event::Invalid(invalid.pack_id)).is_err() {
+                                    super::observability::dropped("invalid");
+                                }
                             }
                         }
-                        bytes
+                        continue;
                     }
-                    Ok(ReadResult::Invalid) => {
+                    Ok(Err(object_store::Error::NotFound { .. })) => {
                         super::observability::read(
                             "archive",
                             "hot",
@@ -117,25 +155,68 @@ async fn read_range(
                             0,
                             started.elapsed(),
                         );
-                        if let Some(events) = events {
-                            if events.try_send(Event::Invalid(hit.pack_id)).is_err() {
-                                super::observability::dropped("invalid");
+                        for (_, invalid) in entries.range(offset..).take(group_count) {
+                            if let Some(events) = events {
+                                if events.try_send(Event::Invalid(invalid.pack_id)).is_err() {
+                                    super::observability::dropped("invalid");
+                                }
                             }
                         }
                         continue;
                     }
                     // A store-wide failure should cost at most one timeout per
                     // cold range, not one timeout for each cached chunk.
-                    Ok(ReadResult::Unavailable) | Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         super::observability::read("archive", "hot", "error", 0, started.elapsed());
                         break;
                     }
                 };
-                if cursor < offset {
-                    result.extend_from_slice(&cold_range(store, key, cursor, offset).await?);
+                let validity: Vec<bool> = entries
+                    .range(offset..)
+                    .take(group_count)
+                    .map(|(_, item)| {
+                        let begin = (item.entry.offset - hit.entry.offset) as usize;
+                        let finish = begin + item.entry.length as usize;
+                        item.entry.matches(&bytes[begin..finish])
+                    })
+                    .collect();
+                super::observability::read(
+                    "archive",
+                    "hot",
+                    if validity.iter().all(|valid| *valid) {
+                        "success"
+                    } else {
+                        "invalid"
+                    },
+                    bytes.len() as u64,
+                    started.elapsed(),
+                );
+                for ((&source_offset, item), valid) in
+                    entries.range(offset..).take(group_count).zip(validity)
+                {
+                    if !valid {
+                        if let Some(events) = events {
+                            if events.try_send(Event::Invalid(item.pack_id)).is_err() {
+                                super::observability::dropped("invalid");
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(events) = events {
+                        if events.try_send(Event::Hit(item.pack_id)).is_err() {
+                            super::observability::dropped("hit");
+                        }
+                    }
+                    if cursor < source_offset {
+                        result.extend_from_slice(
+                            &cold_range(store, key, cursor, source_offset).await?,
+                        );
+                    }
+                    let begin = (item.entry.offset - hit.entry.offset) as usize;
+                    let finish = begin + item.entry.length as usize;
+                    result.extend_from_slice(&bytes[begin..finish]);
+                    cursor = source_offset + item.entry.length;
                 }
-                result.extend_from_slice(&bytes);
-                cursor = hit_end;
             }
             if cursor != start {
                 if cursor < end {

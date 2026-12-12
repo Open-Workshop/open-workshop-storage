@@ -101,8 +101,8 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
     };
     let body = stream::body_with_hot_cache(
         plan,
-        cold,
-        Some((hot, Arc::new(index), Duration::from_secs(1))),
+        cold.clone(),
+        Some((hot.clone(), Arc::new(index), Duration::from_secs(1))),
         None,
     );
     assert_eq!(body.collect().await.unwrap().to_bytes(), "abcdefgh");
@@ -123,6 +123,67 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
     assert_eq!(
         values.get(&("ow.storage.s3.reads".into(), "primary".into())),
         Some(&1)
+    );
+    drop(values);
+
+    let mut builder = Builder::new(8, 2).unwrap();
+    for (offset, data) in [(0, &b"abcd"[..]), (4, &b"efgh"[..])] {
+        builder
+            .add(
+                SourceRange {
+                    object_key: "pack".into(),
+                    offset,
+                    length: 4,
+                },
+                data,
+            )
+            .unwrap();
+    }
+    let pack = builder.seal().unwrap();
+    let hot_key = Path::from("grouped");
+    hot.put(&hot_key, pack.bytes.into()).await.unwrap();
+    let mut index = Index::new(10, 100).unwrap();
+    let id = uuid::Uuid::new_v4();
+    for entry in pack.entries {
+        index
+            .insert(CacheHit {
+                pack_id: id,
+                pack_key: hot_key.clone(),
+                entry,
+            })
+            .unwrap();
+    }
+    let plan = ArchivePlan {
+        segments: vec![Segment::Range {
+            key: "pack".into(),
+            start: 0,
+            length: 8,
+        }],
+        compressed_bytes: 8,
+        unpacked_bytes: 8,
+    };
+    assert_eq!(
+        stream::body_with_hot_cache(
+            plan,
+            cold,
+            Some((hot, Arc::new(index), Duration::from_secs(1))),
+            None
+        )
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes(),
+        "abcdefgh"
+    );
+    provider.force_flush().unwrap();
+    let values = captured.lock().unwrap();
+    assert_eq!(
+        values.get(&("ow.storage.s3.reads".into(), "hot".into())),
+        Some(&2)
+    );
+    assert_eq!(
+        values.get(&("ow.storage.s3.read.bytes".into(), "hot".into())),
+        Some(&12)
     );
     drop(values);
     provider.shutdown().unwrap();

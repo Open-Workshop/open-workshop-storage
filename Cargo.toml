@@ -219,6 +219,10 @@ name = "blurhash_singleflight"
 path = "tests/integration/distributor/blurhash_singleflight.rs"
 required-features = ["dedup-storage"]
 [[test]]
+name = "hot_range_grouping"
+path = "tests/integration/distributor/hot_range_grouping.rs"
+required-features = ["dedup-storage"]
+[[test]]
 name = "config_required"
 path = "tests/integration/shared/config_required.rs"
 required-features = ["dedup-storage"]
