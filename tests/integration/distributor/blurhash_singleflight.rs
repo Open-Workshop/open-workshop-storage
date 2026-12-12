@@ -29,6 +29,15 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+fn redis_command_calls(info: &str, name: &str) -> u64 {
+    let prefix = format!("cmdstat_{name}:calls=");
+    info.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|line| line.split(',').next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_READER_TEST_DATABASE_URL") else {
@@ -261,6 +270,123 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
             assert!(body["items"][0]["blurhash"].is_string());
             assert_eq!(reads.load(Ordering::SeqCst) - before_cancel, 2);
         }
+    }
+    if let Ok(shared_redis_url) = std::env::var("OW_BLURHASH_TEST_REDIS_URL") {
+        let uri: axum::http::Uri = shared_redis_url.parse()?;
+        anyhow::ensure!(
+            uri.scheme_str() == Some("redis")
+                && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        );
+        let redis_client = redis::Client::open(shared_redis_url.clone())?;
+        let mut redis_connection = redis_client.get_multiplexed_async_connection().await?;
+        let before_info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut redis_connection)
+            .await?;
+        let mut config = common::test_config(root.path());
+        config.access_service_url = access.base_url.clone();
+        config.blurhash_redis_url = Some(shared_redis_url);
+        config.redis_prefix = format!("ow-blurhash-test-{}", uuid::Uuid::new_v4());
+        let reader = Arc::new(Reader {
+            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test").await?,
+            store: store.clone(),
+            signed: None,
+            requests: Arc::new(Semaphore::new(8)),
+            max_range_bytes: 1024 * 1024,
+            plan_budget_bytes: 1024 * 1024,
+            max_blurhash_bytes: 1024 * 1024,
+            hot: None,
+        });
+        let app_a = build_dedup_distributor_router(
+            common::test_state_with_config(config.clone()),
+            reader.clone(),
+        );
+        let app_b = build_dedup_distributor_router(
+            common::test_state_with_config(config.clone()),
+            reader.clone(),
+        );
+        let batch = serde_json::json!({"paths":[format!("/download/{key}")]}).to_string();
+        let headers = [("content-type", "application/json")];
+        let before_reads = reads.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let (a, b) = tokio::join!(
+            common::call_with_headers(
+                &app_a,
+                Method::POST,
+                "/blurhashes",
+                &headers,
+                Body::from(batch.clone())
+            ),
+            common::call_with_headers(
+                &app_b,
+                Method::POST,
+                "/blurhashes",
+                &headers,
+                Body::from(batch.clone())
+            ),
+        );
+        let cold_duration = started.elapsed();
+        for response in [a, b] {
+            let body: serde_json::Value =
+                serde_json::from_slice(&common::response_bytes(response).await)?;
+            assert!(body["items"][0]["blurhash"].is_string());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before_reads, 2);
+        let cold_info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut redis_connection)
+            .await?;
+        let app_c = build_dedup_distributor_router(common::test_state_with_config(config), reader);
+        let started = std::time::Instant::now();
+        let response = common::call_with_headers(
+            &app_c,
+            Method::POST,
+            "/blurhashes",
+            &headers,
+            Body::from(batch),
+        )
+        .await;
+        let warm_duration = started.elapsed();
+        let body: serde_json::Value =
+            serde_json::from_slice(&common::response_bytes(response).await)?;
+        assert!(body["items"][0]["blurhash"].is_string());
+        assert_eq!(
+            reads.load(Ordering::SeqCst) - before_reads,
+            2,
+            "third instance must use Redis"
+        );
+        let warm_info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut redis_connection)
+            .await?;
+        eprintln!("two cold instances: {} S3 reads, {} Redis GET, {} Redis SET, {:?}; third instance: {} S3 reads, {} Redis GET, {:?}",
+            2, redis_command_calls(&cold_info, "get") - redis_command_calls(&before_info, "get"),
+            redis_command_calls(&cold_info, "set") - redis_command_calls(&before_info, "set"), cold_duration,
+            0, redis_command_calls(&warm_info, "get") - redis_command_calls(&cold_info, "get"), warm_duration);
+        // Measure the minimum uncontended coordination cost, not a production
+        // recommendation: one acquisition and ownership-checked release.
+        let lock_key = format!("ow-blurhash-benchmark-{}", uuid::Uuid::new_v4());
+        let started = std::time::Instant::now();
+        for _ in 0..30 {
+            let acquired: Option<String> = redis::cmd("SET")
+                .arg(&lock_key)
+                .arg("test-owner")
+                .arg("NX")
+                .arg("PX")
+                .arg(10_000)
+                .query_async(&mut redis_connection)
+                .await?;
+            assert_eq!(acquired.as_deref(), Some("OK"));
+            let released: i64 = redis::cmd("EVAL")
+                .arg("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end")
+                .arg(1).arg(&lock_key).arg("test-owner")
+                .query_async(&mut redis_connection).await?;
+            assert_eq!(released, 1);
+        }
+        eprintln!(
+            "30 uncontended Redis lock/release pairs: {:?}",
+            started.elapsed()
+        );
     }
     redis_task.abort();
     drop(catalog);
