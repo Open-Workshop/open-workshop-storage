@@ -157,6 +157,7 @@ pub(super) fn prepare(
         max_entries: settings.max_archive_entries,
         max_file_bytes: settings.max_unpacked,
         max_unpacked_bytes: settings.max_unpacked,
+        max_lzma_dictionary_bytes: settings.max_lzma_dictionary_bytes,
     };
     let started = Instant::now();
     let manifest = prepare_zip(

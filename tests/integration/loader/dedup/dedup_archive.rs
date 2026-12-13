@@ -32,6 +32,7 @@ fn limits() -> ArchiveLimits {
         max_entries: 20,
         max_file_bytes: 10_000,
         max_unpacked_bytes: 20_000,
+        max_lzma_dictionary_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -43,6 +44,183 @@ fn zip_files(names: &[(&str, &[u8])]) -> Vec<u8> {
         w.write_all(content).unwrap();
     }
     w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn accepts_zip_with_zero_padding_after_directory() {
+    let mut source = zip_files(&[("file.txt", b"padded archive")]);
+    source.resize(source.len() + 7657, 0);
+    let mut store = Store::default();
+    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    assert_eq!(manifest.files[0].content.path, "file.txt");
+    let chunk = manifest.files[0].content.chunks[0].id;
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+        b"padded archive"
+    );
+    let mut unexpected_trailing_data = zip_files(&[("file.txt", b"padded archive")]);
+    unexpected_trailing_data.extend_from_slice(b"not padding");
+    assert!(matches!(
+        prepare_zip(
+            Cursor::new(unexpected_trailing_data),
+            params(),
+            1,
+            limits(),
+            &mut Store::default()
+        ),
+        Err(ArchiveError::InvalidDirectory)
+    ));
+}
+
+#[test]
+fn accepts_current_directory_prefix_without_permitting_escape() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_directory("./", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("./folder/file.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"contents").unwrap();
+    let source = writer.finish().unwrap().into_inner();
+    let mut store = Store::default();
+    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    assert_eq!(manifest.files[0].content.path, "folder/file.txt");
+    let chunk = manifest.files[0].content.chunks[0].id;
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+        b"contents"
+    );
+    let unsafe_path = zip_files(&[("./../escape", b"x")]);
+    assert!(prepare_zip(
+        Cursor::new(unsafe_path),
+        params(),
+        1,
+        limits(),
+        &mut Store::default()
+    )
+    .is_err());
+    let colliding = zip_files(&[("file", b"first"), ("./file", b"second")]);
+    assert!(prepare_zip(
+        Cursor::new(colliding),
+        params(),
+        1,
+        limits(),
+        &mut Store::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn accepts_repeated_identical_empty_directory_entries() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_directory("a/", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .add_directory("b/", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("a/file.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"contents").unwrap();
+    let mut source = writer.finish().unwrap().into_inner();
+    for i in 0..source.len() - 1 {
+        if source[i..i + 2] == *b"b/" {
+            source[i] = b'a';
+        }
+    }
+    let manifest = prepare_zip(
+        Cursor::new(source),
+        params(),
+        1,
+        limits(),
+        &mut Store::default(),
+    )
+    .unwrap();
+    assert_eq!(manifest.directories, ["a"]);
+    assert_eq!(manifest.files[0].content.path, "a/file.txt");
+}
+
+#[test]
+fn rejects_repeated_directory_with_different_metadata() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_directory("a/", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .add_directory("b/", SimpleFileOptions::default())
+        .unwrap();
+    let mut source = writer.finish().unwrap().into_inner();
+    for i in 0..source.len() - 1 {
+        if source[i..i + 2] == *b"b/" {
+            source[i] = b'a';
+        }
+    }
+    let second = source
+        .windows(4)
+        .enumerate()
+        .filter(|(_, b)| *b == b"PK\x01\x02")
+        .nth(1)
+        .unwrap()
+        .0;
+    source[second + 12] ^= 1;
+    assert!(matches!(
+        prepare_zip(
+            Cursor::new(source),
+            params(),
+            1,
+            limits(),
+            &mut Store::default()
+        ),
+        Err(ArchiveError::DuplicateNames)
+    ));
+}
+
+#[test]
+fn accepts_zip_lzma_member() {
+    let source = include_bytes!("../../../fixtures/loader/dedup/zip_lzma.zip");
+    let mut store = Store::default();
+    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    assert_eq!(manifest.files[0].content.path, "mod/content.txt");
+    let chunk = manifest.files[0].content.chunks[0].id;
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+        b"Example LZMA-compressed mod file.\n"
+    );
+}
+
+#[test]
+fn rejects_lzma_dictionary_above_configured_memory_limit_before_decoding() {
+    let source = include_bytes!("../../../fixtures/loader/dedup/zip_lzma_large.zip");
+    let bounded = ArchiveLimits {
+        max_file_bytes: 100_000,
+        max_unpacked_bytes: 100_000,
+        max_lzma_dictionary_bytes: 4096,
+        ..limits()
+    };
+    let mut store = Store::default();
+    assert!(matches!(
+        prepare_zip(Cursor::new(source), params(), 1, bounded, &mut store),
+        Err(ArchiveError::LzmaDictionaryLimit)
+    ));
+    assert!(store.0.is_empty());
+    let manifest = prepare_zip(
+        Cursor::new(source),
+        params(),
+        1,
+        ArchiveLimits {
+            max_lzma_dictionary_bytes: 65536,
+            ..bounded
+        },
+        &mut store,
+    )
+    .unwrap();
+    let chunk = manifest.files[0].content.chunks[0].id;
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+        vec![b'a'; 65536]
+    );
 }
 
 #[test]
@@ -123,7 +301,7 @@ fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
             metrics.sha256.as_slice(),
             Sha256::digest(expected).as_slice()
         );
-        let entry = zip.file_names().nth(index).unwrap().to_owned();
+        let entry = zip.file_names().nth(index).unwrap().unwrap().into_owned();
         let mut reader = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
         let source = reader.by_name(&entry).unwrap();
         assert_eq!(metrics.zip_compressed_bytes, source.compressed_size());
@@ -166,6 +344,7 @@ fn text_sketch_is_bounded_stable_and_tracks_similar_xml() {
             max_entries: 10,
             max_file_bytes: 100_000,
             max_unpacked_bytes: 500_000,
+            max_lzma_dictionary_bytes: 64 * 1024 * 1024,
         },
         &mut Store::default(),
     )
@@ -242,6 +421,7 @@ fn text_sketch_budget_is_bounded_per_archive() {
             max_entries: 8300,
             max_file_bytes: 64,
             max_unpacked_bytes: 300_000,
+            max_lzma_dictionary_bytes: 64 * 1024 * 1024,
         },
         &mut Store::default(),
     )
@@ -276,6 +456,7 @@ fn benchmark_text_sketch_overhead() {
         max_entries: 4,
         max_file_bytes: 32 * 1024 * 1024,
         max_unpacked_bytes: 32 * 1024 * 1024,
+        max_lzma_dictionary_bytes: 64 * 1024 * 1024,
     };
     let binary = zip_files(&[("data.bin", text.as_bytes())]);
     let xml = zip_files(&[("data.xml", text.as_bytes())]);

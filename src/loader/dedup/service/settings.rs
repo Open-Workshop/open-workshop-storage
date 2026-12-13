@@ -38,6 +38,7 @@ pub struct Settings {
     pub chunk_params: ChunkParams,
     pub compression_level: i32,
     pub max_archive_entries: usize,
+    pub max_lzma_dictionary_bytes: u64,
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
     pub pack_confirm_timeout_seconds: u64,
@@ -135,6 +136,7 @@ impl Settings {
             },
             compression_level: i32::try_from(number("OW_DEDUP_COMPRESSION_LEVEL")?)?,
             max_archive_entries: usize::try_from(number("OW_DEDUP_MAX_ARCHIVE_ENTRIES")?)?,
+            max_lzma_dictionary_bytes: number("OW_DEDUP_MAX_ZIP_LZMA_DICTIONARY_BYTES")?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND")?,
             s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS")?,
             pack_confirm_timeout_seconds: number("OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS")?,
@@ -191,6 +193,7 @@ impl Settings {
             || settings.max_source == 0
             || settings.max_unpacked == 0
             || settings.max_archive_entries == 0
+            || !(4096..=u64::from(u32::MAX)).contains(&settings.max_lzma_dictionary_bytes)
             || settings.incoming_limit == Some(0)
         {
             anyhow::bail!("dedup limits must be nonzero");

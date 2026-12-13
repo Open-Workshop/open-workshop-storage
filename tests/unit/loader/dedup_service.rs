@@ -113,6 +113,7 @@ async fn shutdown_waits_for_an_inflight_private_upload() -> anyhow::Result<()> {
             max: 524288,
         },
         compression_level: 1,
+        max_lzma_dictionary_bytes: 64 * 1024 * 1024,
         max_archive_entries: 100_000,
         read_bytes_per_second: 100 * 1024 * 1024,
         s3_timeout_seconds: 30,

@@ -210,7 +210,7 @@ Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
 `OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY` (1–64), `OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES`,
 `OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
 `OW_DEDUP_CHUNK_MAX_BYTES`, `OW_DEDUP_COMPRESSION_LEVEL` (1–3),
-`OW_DEDUP_MAX_ARCHIVE_ENTRIES`,
+`OW_DEDUP_MAX_ARCHIVE_ENTRIES`, `OW_DEDUP_MAX_ZIP_LZMA_DICTIONARY_BYTES`,
 `OW_DEDUP_READ_BYTES_PER_SECOND`, `OW_DEDUP_S3_TIMEOUT_SECONDS`,
 `OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS`, `OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS`,
 `OW_DEDUP_CHECKPOINT_MAX_CHUNKS` and `OW_DEDUP_CHECKPOINT_MAX_MANIFEST_BYTES`.
@@ -226,8 +226,12 @@ archive workers plus four connections for the supervisor, resource lane and
 shared database operations. The pack-upload memory budget must cover
 `archive_workers * (2 * floor(concurrency / archive_workers) + 1)` packs:
 one assembling pack per worker and an upload and readback buffer per slot.
-This limits these buffers, not the process's total memory consumption. Archive
-and whole-file lanes claim independent jobs concurrently, but overlapping
+This limits these buffers, not the process's total memory consumption.
+LZMA dictionary memory is separately limited per decoding archive; with multiple
+archive workers the maximum aggregate allocation can be the configured limit
+times the worker count. ZIP files with a larger effective dictionary are
+rejected before the decoder is constructed.
+Archive and whole-file lanes claim independent jobs concurrently, but overlapping
 logical keys (including move sources and destinations) must wait for one another.
 Within the resource lane, up to the configured count of files of at most 8 MiB
 can transfer concurrently. Each upload reserves twice its actual file size

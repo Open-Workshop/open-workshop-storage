@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     io::{Read, Seek, SeekFrom},
 };
 
@@ -126,6 +126,7 @@ pub struct ArchiveLimits {
     pub max_entries: usize,
     pub max_file_bytes: u64,
     pub max_unpacked_bytes: u64,
+    pub max_lzma_dictionary_bytes: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -138,6 +139,10 @@ pub enum ArchiveError {
     InvalidName,
     #[error("ZIP entry has an unsupported file type")]
     UnsupportedFileType,
+    #[error("ZIP LZMA dictionary exceeds configured memory limit")]
+    LzmaDictionaryLimit,
+    #[error("ZIP LZMA properties are invalid")]
+    InvalidLzmaProperties,
     #[error("archive member preparation failed: {0}")]
     Prepare(#[from] PrepareError),
     #[error("archive manifest validation failed: {0}")]
@@ -166,8 +171,10 @@ fn declared_entries<R: Read + Seek>(source: &mut R) -> Result<u64, ArchiveError>
     let pos = (0..=tail.len() - 22)
         .rev()
         .find(|&i| {
+            let comment_end = i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
             tail[i..i + 4] == *b"PK\x05\x06"
-                && i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize == tail.len()
+                && comment_end <= tail.len()
+                && tail[comment_end..].iter().all(|&byte| byte == 0)
         })
         .ok_or(ArchiveError::InvalidDirectory)?;
     let u16at = |i: usize| u16::from_le_bytes([tail[pos + i], tail[pos + i + 1]]);
@@ -206,6 +213,63 @@ fn declared_entries<R: Read + Seek>(source: &mut R) -> Result<u64, ArchiveError>
     Ok(total)
 }
 
+/// A ZIP index collapses duplicate names. Permit that only when every hidden
+/// entry is a byte-for-byte identical, empty directory record. File entries
+/// and differing directory metadata must never be silently discarded.
+fn validate_duplicate_directories<R: Read + Seek>(
+    source: &mut R,
+    start: u64,
+    count: u64,
+    canonical: &HashMap<[u8; 32], Vec<u64>>,
+) -> Result<(), ArchiveError> {
+    fn record<R: Read>(source: &mut R) -> Result<([u8; 46], Vec<u8>), ArchiveError> {
+        let mut header = [0u8; 46];
+        source.read_exact(&mut header)?;
+        if header[..4] != *b"PK\x01\x02" {
+            return Err(ArchiveError::InvalidDirectory);
+        }
+        let field = |at| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
+        let mut rest = vec![0; field(28) + field(30) + field(32)];
+        source.read_exact(&mut rest)?;
+        Ok((header, rest))
+    }
+
+    source.seek(SeekFrom::Start(start))?;
+    for _ in 0..count {
+        let offset = source.stream_position()?;
+        let (header, payload) = record(source)?;
+        let next = source.stream_position()?;
+        let name_len = u16::from_le_bytes([header[28], header[29]]) as usize;
+        let name = &payload[..name_len];
+        let digest: [u8; 32] = Sha256::digest(name).into();
+        let candidates = canonical
+            .get(&digest)
+            .ok_or(ArchiveError::InvalidDirectory)?;
+        if candidates.contains(&offset) {
+            continue;
+        }
+        // Header bytes 20..28 are the compressed and uncompressed lengths.
+        if !name.ends_with(b"/") || header[20..28] != [0; 8] {
+            return Err(ArchiveError::DuplicateNames);
+        }
+        let mut identical = false;
+        for &original in candidates {
+            source.seek(SeekFrom::Start(original))?;
+            let (other_header, other_payload) = record(source)?;
+            // The final four header bytes are the distinct local-header offset.
+            if header[4..42] == other_header[4..42] && payload == other_payload {
+                identical = true;
+                break;
+            }
+        }
+        source.seek(SeekFrom::Start(next))?;
+        if !identical {
+            return Err(ArchiveError::DuplicateNames);
+        }
+    }
+    Ok(())
+}
+
 /// Read one ZIP sequentially into the provided sink. A failed call may have
 /// written unreferenced staging chunks: the sink must not publish them until
 /// the complete archive and its metadata have been committed successfully.
@@ -227,7 +291,19 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
     source.seek(SeekFrom::Start(0))?;
     let mut zip = zip::ZipArchive::new(source)?;
     if zip.len() as u64 != expected {
-        return Err(ArchiveError::DuplicateNames);
+        let start = zip.central_directory_start();
+        let mut canonical = HashMap::<[u8; 32], Vec<u64>>::with_capacity(zip.len());
+        for index in 0..zip.len() {
+            let entry = zip.by_index_data(index)?;
+            canonical
+                .entry(Sha256::digest(entry.name_raw()).into())
+                .or_default()
+                .push(entry.central_header_start());
+        }
+        let mut source = zip.into_inner();
+        validate_duplicate_directories(&mut source, start, expected, &canonical)?;
+        source.seek(SeekFrom::Start(0))?;
+        zip = zip::ZipArchive::new(source)?;
     }
     let mut manifest = ArchiveManifest {
         version: 3,
@@ -243,15 +319,50 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
     let mut total = 0u64;
     let mut sketches = 0usize;
     for index in 0..zip.len() {
+        // Check before constructing the decoder: its dictionary is allocated
+        // from the untrusted ZIP header when by_index opens an LZMA entry.
+        let metadata = zip.by_index_data(index)?;
+        if !metadata.is_dir() && metadata.size() > limits.max_file_bytes {
+            return Err(ArchiveError::Limit);
+        }
+        if metadata.compression() == zip::CompressionMethod::Lzma && !metadata.encrypted() {
+            let mut raw = zip.by_index_raw(index)?;
+            let mut header = [0u8; 9];
+            raw.read_exact(&mut header)?;
+            if u16::from_le_bytes([header[2], header[3]]) != 5 {
+                return Err(ArchiveError::InvalidLzmaProperties);
+            }
+            let dictionary = u64::from(u32::from_le_bytes([
+                header[5], header[6], header[7], header[8],
+            ]));
+            // The decoder rounds its effective dictionary up to 4096 bytes
+            // and caps it to the uncompressed size before allocating.
+            let effective = (dictionary.max(4096).min(raw.size().max(4096)) + 15) & !15;
+            if effective > limits.max_lzma_dictionary_bytes {
+                return Err(ArchiveError::LzmaDictionaryLimit);
+            }
+        }
         let mut entry = zip.by_index(index)?;
         // Refuse legacy or malformed names rather than silently changing a path.
         let raw_name =
             std::str::from_utf8(entry.name_raw()).map_err(|_| ArchiveError::InvalidName)?;
         let directory = entry.is_dir();
+        // A leading current-directory component does not change the path;
+        // later path validation still rejects parent components and collisions.
+        let mut relative_name = raw_name;
+        while let Some(rest) = relative_name.strip_prefix("./") {
+            relative_name = rest;
+        }
+        if directory && relative_name.is_empty() {
+            if entry.size() != 0 {
+                return Err(ArchiveError::UnsupportedFileType);
+            }
+            continue;
+        }
         let path = if directory {
-            raw_name.strip_suffix('/').unwrap_or(raw_name)
+            relative_name.strip_suffix('/').unwrap_or(relative_name)
         } else {
-            raw_name
+            relative_name
         }
         .to_owned();
         let mut mode = entry

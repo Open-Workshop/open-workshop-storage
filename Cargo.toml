@@ -17,7 +17,7 @@ tar = { version = "0.4", default-features = false, optional = true }
 time = { version = "0.3", optional = true }
 rmp-serde = { version = "1.3.1", optional = true }
 serde_bytes = { version = "0.11.19", optional = true }
-zip = { version = "2.4.2", default-features = false, features = ["deflate", "bzip2", "deflate64", "zstd"], optional = true }
+zip = { version = "9.8.2", default-features = false, features = ["deflate", "bzip2", "deflate64", "lzma", "zstd"], optional = true }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "mysql"], optional = true }
 object_store = { version = "0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"], optional = true }
 s3 = { package = "rust-s3", version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"], optional = true }
