@@ -2,6 +2,7 @@
 """Resumable migration of whole resources, separate from Loader and ZIP migration."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import mimetypes
@@ -145,21 +146,30 @@ def scan_directory(db, run_id, root):
     return True
 
 
-def submit(db, run_id, root, socket_path, max_queued, limit, max_inflight=50):
-    depth = common.loader_request(socket_path, "GET", "/queue")
+def _update_paths(cur, run_id, source_status, target_status, paths, error=None):
+    if not paths:
+        return
+    placeholders = ','.join(['%s'] * len(paths))
+    cur.execute(
+        f"UPDATE ow_file_migration_items SET status=%s,error=%s,last_checked=CURRENT_TIMESTAMP(6) "
+        f"WHERE run_id=%s AND status=%s AND path IN ({placeholders})",
+        (target_status, error, run_id, source_status, *paths))
+
+
+def submit(db, run_id, root, socket_path, max_queued, limit, max_inflight, workers):
+    depth = common.loader_request(socket_path, 'GET', '/queue')
     capacity = min(limit, max(0, max_queued - int(depth['queued_jobs']) - int(depth['running_jobs'])))
     with db.cursor() as cur:
-        # A previous POST can have succeeded despite a lost response. Retry
-        # those stable IDs even when the queue has since become full.
         cur.execute("SELECT path,request_id,size_bytes,mtime_ns,status FROM ow_file_migration_items WHERE run_id=%s AND status='submitting' ORDER BY path LIMIT %s", (run_id, limit))
         rows = list(cur.fetchall())
         cur.execute("SELECT COUNT(*) FROM ow_file_migration_items WHERE run_id=%s AND status IN ('submitting','submitted')", (run_id,))
         own_inflight = int(cur.fetchone()[0])
-        new_capacity = min(capacity, max(0, max_inflight - own_inflight), max(0, limit - len(rows)))
+        new_capacity = min(capacity, max(0, max_inflight-own_inflight), max(0, limit-len(rows)))
         if new_capacity:
             cur.execute("SELECT path,request_id,size_bytes,mtime_ns,status FROM ow_file_migration_items WHERE run_id=%s AND status='pending' ORDER BY path LIMIT %s", (run_id, new_capacity))
             rows.extend(cur.fetchall())
-        sent = 0
+
+        pending, ready, rejected = [], [], {}
         for raw, request_id, size, mtime_ns, phase in rows:
             path = raw.decode('utf-8')
             if phase == 'pending':
@@ -167,49 +177,67 @@ def submit(db, run_id, root, socket_path, max_queued, limit, max_inflight=50):
                     full_path = os.path.join(root, path)
                     info = os.lstat(full_path)
                     if not stat.S_ISREG(info.st_mode) or os.path.commonpath((root, os.path.realpath(full_path))) != root:
-                        raise OSError("file is not a regular file inside the source root")
+                        raise OSError('file is not a regular file inside the source root')
                     if info.st_size != size or info.st_mtime_ns != mtime_ns:
-                        status, error = 'changed', 'source changed after planning'
-                    else:
-                        status, error = None, None
+                        raise ValueError('source changed after planning')
                 except FileNotFoundError:
-                    status, error = 'missing', 'source disappeared after planning'
-                except OSError as exc:
-                    status, error = 'stat_error', str(exc)[:4096]
-                if status:
-                    cur.execute("UPDATE ow_file_migration_items SET status=%s,error=%s WHERE run_id=%s AND path=%s AND status='pending'", (status, error, run_id, raw))
-                    db.commit()
+                    rejected.setdefault(('missing', 'source disappeared after planning'), []).append(raw)
                     continue
-                # Persist the intent before the request. If the response is
-                # lost, retry the same immutable payload and request ID even
-                # when the source subsequently changes.
-                cur.execute("UPDATE ow_file_migration_items SET status='submitting' WHERE run_id=%s AND path=%s AND status='pending'", (run_id, raw))
-                db.commit()
-            content_type = mimetypes.guess_type(path)[0] or 'application/octet-stream'
+                except ValueError as exc:
+                    rejected.setdefault(('changed', str(exc)), []).append(raw)
+                    continue
+                except OSError as exc:
+                    rejected.setdefault(('stat_error', str(exc)[:4096]), []).append(raw)
+                    continue
+                pending.append(raw)
             payload = {'request_id': request_id, 'object_key': path, 'source': path,
-                       'attributes': {'migration_run': run_id, 'content_type': content_type,
+                       'attributes': {'migration_run': run_id, 'content_type': mimetypes.guess_type(path)[0] or 'application/octet-stream',
                                       'source_size_bytes': size, 'source_mtime_ns': mtime_ns}}
+            ready.append((raw, request_id, payload))
+        for (status, error), paths in rejected.items():
+            _update_paths(cur, run_id, 'pending', status, paths, error)
+        _update_paths(cur, run_id, 'pending', 'submitting', pending)
+        db.commit()  # Durable intents precede every POST.
+
+        def send(item):
+            raw, request_id, payload = item
             result = common.loader_request(socket_path, 'POST', '/jobs/files/put', payload)
             if result.get('id') != request_id:
                 raise RuntimeError('Loader acknowledged a different request ID')
-            cur.execute("UPDATE ow_file_migration_items SET status='submitted' WHERE run_id=%s AND path=%s AND status='submitting'", (run_id, raw))
-            db.commit()
-            sent += 1
-        db.commit()  # End read-only snapshots too, so another scanner is visible.
-    return sent
+            return raw
+
+        sent, errors = [], []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(send, item) for item in ready]
+            for f in as_completed(futures):
+                try:
+                    sent.append(f.result())
+                except Exception as exc:
+                    errors.append(exc)
+        _update_paths(cur, run_id, 'submitting', 'submitted', sent)
+        db.commit()  # Failed or ambiguous requests keep their stable IDs and intents.
+        if errors:
+            raise errors[0]
+    return len(sent)
 
 
-def reconcile(db, run_id, socket_path, limit):
+def reconcile(db, run_id, socket_path, limit, workers):
     with db.cursor() as cur:
         cur.execute("SELECT path,request_id FROM ow_file_migration_items WHERE run_id=%s AND status='submitted' ORDER BY last_checked,path LIMIT %s", (run_id, limit))
         rows = cur.fetchall()
-        for path, request_id in rows:
+        def fetch(row):
+            path, request_id = row
             job = common.loader_request(socket_path, 'GET', '/jobs/' + request_id)
             if job.get('id') != request_id or job.get('status') not in ('queued', 'running', 'complete', 'failed'):
                 raise RuntimeError('Loader returned invalid job state')
             status = job['status'] if job['status'] in ('complete', 'failed') else 'submitted'
-            cur.execute("UPDATE ow_file_migration_items SET status=%s,error=%s,last_checked=CURRENT_TIMESTAMP(6) WHERE run_id=%s AND path=%s AND status='submitted'",
-                        (status, (job.get('error') or '')[:4096] or None, run_id, path))
+            return path, status, (job.get('error') or '')[:4096] or None
+        groups = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for path, status, error in pool.map(fetch, rows):
+                groups.setdefault((status, error), []).append(path)
+        for (status, error), paths in groups.items():
+            _update_paths(cur, run_id, 'submitted', status, paths, error)
         db.commit()
     return len(rows)
 
@@ -266,10 +294,11 @@ def main():
     parser.add_argument('--max-queued', type=int, default=500)
     parser.add_argument('--max-inflight', type=int, default=50)
     parser.add_argument('--batch-size', type=int, default=100)
+    parser.add_argument('--requests-parallel', type=int)
     parser.add_argument('--retry-status', action='append', choices=('failed', 'missing', 'changed', 'stat_error'), default=[])
     parser.add_argument('--retry-directories', action='store_true')
     args = parser.parse_args()
-    if not args.run_id or len(args.run_id.encode()) > 80 or args.max_queued < 1 or args.max_inflight < 1 or args.batch_size < 1:
+    if not args.run_id or len(args.run_id.encode()) > 80 or args.max_queued < 1 or args.max_inflight < 1 or args.batch_size < 1 or (args.command == 'watch' and (args.requests_parallel is None or args.requests_parallel < 1)):
         parser.error('invalid run or limits')
     db_options = dict(host=os.getenv('OW_MIGRATION_DB_HOST', '127.0.0.1'),
         port=int(os.getenv('OW_MIGRATION_DB_PORT', '3306')), user=os.environ['OW_MIGRATION_DB_USER'],
@@ -318,9 +347,9 @@ def main():
         while True:
             if not failures.empty():
                 raise RuntimeError('resource scanner failed') from failures.get()
-            reconcile(db, args.run_id, args.socket, args.batch_size)
+            reconcile(db, args.run_id, args.socket, args.batch_size, args.requests_parallel)
             try:
-                submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight)
+                submit(db, args.run_id, root, args.socket, args.max_queued, args.batch_size, args.max_inflight, args.requests_parallel)
             except common.LoaderRequestError as error:
                 if error.status != 503 or error.method != 'POST' or error.path != '/jobs/files/put':
                     raise
@@ -329,13 +358,17 @@ def main():
                 print('Loader temporarily unavailable; retrying the same resource request', file=sys.stderr, flush=True)
                 time.sleep(2)
                 continue
-            current = report(db, args.run_id)
-            db.commit()
             if not scanner.is_alive():
                 if not failures.empty():
                     raise RuntimeError('resource scanner failed') from failures.get()
-                if not current['directories'].get('pending', 0) and not any(x['status'] in ('pending', 'submitting', 'submitted') for x in current['files']):
-                    print(json.dumps(current, ensure_ascii=False), flush=True)
+                with db.cursor() as cur:
+                    cur.execute("SELECT 1 FROM ow_file_migration_dirs WHERE run_id=%s AND status='pending' LIMIT 1", (args.run_id,))
+                    pending_dirs = cur.fetchone()
+                    cur.execute("SELECT 1 FROM ow_file_migration_items WHERE run_id=%s AND status IN ('pending','submitting','submitted') LIMIT 1", (args.run_id,))
+                    pending_files = cur.fetchone()
+                db.commit()
+                if not pending_dirs and not pending_files:
+                    print(json.dumps(report(db, args.run_id), ensure_ascii=False), flush=True)
                     break
             time.sleep(2)
     finally:

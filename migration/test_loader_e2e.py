@@ -232,10 +232,10 @@ class LoaderEndToEnd(unittest.TestCase):
                 file_migration.init_run(mig, file_run, str(file_source))
                 while file_migration.scan_directory(mig, file_run, str(file_source)):
                     pass
-                self.assertEqual(file_migration.submit(mig, file_run, str(file_source), sock, 100, 100), 1)
+                self.assertEqual(file_migration.submit(mig, file_run, str(file_source), sock, 100, 100, max_inflight=50, workers=1), 1)
                 deadline = time.monotonic() + (120 if remote else 30)
                 while time.monotonic() < deadline:
-                    file_migration.reconcile(mig, file_run, sock, 100)
+                    file_migration.reconcile(mig, file_run, sock, 100, workers=1)
                     file_states = {x['status']: x['count'] for x in file_migration.report(mig, file_run)['files']}
                     if file_states.get('complete') == 1 or file_states.get('failed'):
                         break

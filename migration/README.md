@@ -102,7 +102,10 @@ terminal file failures with `retry --run-id NAME --retry-status failed`
 files get fresh snapshots and request IDs. `--retry-directories` reopens
 failed directory scans. Files still missing or inaccessible remain recorded
 as failures. The adapter uses the shared queue limit and caps its own active
-jobs at 50 by default; set the archive watcher's queue limit lower (for example,
+jobs at 50 by default. `watch` also requires `--requests-parallel N`: it
+submits and checks up to N independent Loader requests concurrently, while
+persisting stable request IDs before submission. A partial failure leaves
+unconfirmed requests in the submitting state for retry. Set the archive watcher's queue limit lower (for example,
 450 versus 500) to leave room for both classes. A previously uncertain POST
 is retried even when the shared queue is full. Run it only with the Loader's matching file-source root
 and a stable source tree.

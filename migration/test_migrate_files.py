@@ -89,7 +89,7 @@ class FileMigrationTest(unittest.TestCase):
                 env = os.environ.copy()
                 env['OW_MIGRATION_DB_NAME'] = database
                 result = subprocess.run([sys.executable, migration.__file__, 'watch', '--run-id', run,
-                    '--source-root', str(root), '--socket', sock, '--max-inflight', '2'],
+                    '--source-root', str(root), '--socket', sock, '--max-inflight', '2', '--requests-parallel', '1'],
                     env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('retrying the same resource request', result.stderr)
@@ -190,22 +190,22 @@ class FileMigrationTest(unittest.TestCase):
                 thread.start()
                 try:
                     with self.assertRaises((OSError, RuntimeError)):
-                        migration.submit(db, run, str(root), sock, 100, 100)
+                        migration.submit(db, run, str(root), sock, 100, 100, max_inflight=50, workers=1)
                     # The Loader may have accepted the request before the
                     # response was lost. Keep tracking the same request even
                     # if its source changes before the retry.
                     (root / 'avatar' / 'user.webp').write_bytes(b'changed after send')
                     server.queued_jobs = 100
-                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 1)
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=50, workers=1), 1)
                     server.queued_jobs = 0
-                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=1), 0)
-                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 1)
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=1, workers=1), 0)
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=50, workers=1), 0)
                     self.assertIn(2, server.calls.values())
                     self.assertEqual({job['payload']['object_key'] for job in server.jobs.values()},
                                      {'avatar/user.webp', 'resource/mods/42/main.webp'})
                     for job in server.jobs.values():
                         job['status'] = 'failed' if job['payload']['object_key'].startswith('avatar/') else 'complete'
-                    migration.reconcile(db, run, sock, 100)
+                    migration.reconcile(db, run, sock, 100, workers=1)
                     counts = {x['status']: x['count'] for x in migration.report(db, run)['files']}
                     self.assertEqual(counts, {'complete': 1, 'failed': 1, 'changed': 1, 'missing': 1})
                     # Once the source is restored, explicit retry records a
@@ -213,11 +213,11 @@ class FileMigrationTest(unittest.TestCase):
                     (images / 'missing.webp').write_bytes(b'restored')
                     old_ids = set(server.jobs)
                     self.assertEqual(migration.retry(db, run, str(root), {'failed', 'missing', 'changed'}, False, 100), 3)
-                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100), 3)
+                    self.assertEqual(migration.submit(db, run, str(root), sock, 100, 100, max_inflight=50, workers=1), 3)
                     self.assertEqual(len(set(server.jobs) - old_ids), 3)
                     for job in server.jobs.values():
                         job['status'] = 'complete'
-                    migration.reconcile(db, run, sock, 100)
+                    migration.reconcile(db, run, sock, 100, workers=1)
                     counts = {x['status']: x['count'] for x in migration.report(db, run)['files']}
                     self.assertEqual(counts, {'complete': 4})
                 finally:
