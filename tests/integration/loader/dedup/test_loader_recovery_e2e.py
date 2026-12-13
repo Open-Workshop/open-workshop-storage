@@ -228,7 +228,14 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                         time.sleep(0.1)
                     self.assertIsNotNone(other)
                     self.assertEqual(other["status"], "complete", other.get("error"))
-                    conflict = migrate_catalog.loader_request(sock, "GET", "/jobs/" + conflict_id)
+                    conflict = None
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        conflict = migrate_catalog.loader_request(sock, "GET", "/jobs/" + conflict_id)
+                        if "reserves one of the chunks or packs" in (conflict.get("error") or ""):
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(conflict)
                     self.assertNotEqual(conflict["status"], "complete", "overlapping chunks must stay reserved")
                     self.assertGreaterEqual(conflict["attempts"], 1)
                     self.assertIn("reserves one of the chunks or packs", conflict.get("error") or "")
