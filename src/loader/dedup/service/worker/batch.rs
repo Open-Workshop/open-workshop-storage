@@ -108,11 +108,10 @@ pub(super) async fn flush_staged(
         Err(err) if err.is::<crate::loader::dedup::commit::PackOutcomeUnknown>()
             || err.is::<crate::loader::dedup::commit::ReservationBusy>() => {
             let detail = format!("{err:#}");
-            let delay = if err.is::<crate::loader::dedup::commit::ReservationBusy>() {
-                pending[0].prepared.metrics.s3_confirm_interval.as_secs()
-            } else {
-                pending[0].prepared.metrics.s3_confirm_timeout.as_secs()
-            };
+            // Both a conflicting reservation and an unresolved S3 result get
+            // a single recheck at the configured interval, without holding
+            // this worker in the confirmation polling loop between attempts.
+            let delay = pending[0].prepared.metrics.s3_confirm_interval.as_secs();
             let jobs: Vec<_> = pending.iter().map(|item| &item.job).collect();
             worker.defer_claimed_many_for(&jobs, &detail, delay).await?;
             pending.clear();

@@ -325,15 +325,23 @@ pub(super) async fn upload_registered_pack(
         "readback"
     };
     let started = Instant::now();
-    let recovered = confirm_existing_pack(
-        store,
-        &path,
-        expected_size,
-        &hash,
-        confirm_timeout,
-        confirm_interval,
-    )
-    .await;
+    let recovered = if put_result.is_err() {
+        // A missing object does not tell us whether the original PUT is still
+        // running. Probe once and return the worker to the queue; subsequent
+        // checks are scheduled without issuing another PUT.
+        probe_existing_pack(store, &path, expected_size, &hash, confirm_timeout).await
+    } else {
+        // A successful PUT can be read back until the configured deadline.
+        confirm_existing_pack(
+            store,
+            &path,
+            expected_size,
+            &hash,
+            confirm_timeout,
+            confirm_interval,
+        )
+        .await
+    };
     timings.verify_ms = timings.verify_ms.saturating_add(elapsed_ms(started));
     match (put_result, recovered) {
         (_, Ok(())) => {}
@@ -367,6 +375,51 @@ pub(super) async fn upload_registered_pack(
 #[error("S3 pack size or hash does not match the recorded intent")]
 struct PackIntegrityError;
 
+async fn read_existing_pack(
+    store: &dyn ObjectStore,
+    path: &Path,
+    expected_size: u64,
+    hash: &[u8],
+) -> anyhow::Result<()> {
+    let mut stream = store.get(path).await?.into_stream();
+    let mut size = 0u64;
+    let mut hasher = Sha256::new();
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes?;
+        size = size
+            .checked_add(bytes.len() as u64)
+            .ok_or(PackIntegrityError)?;
+        if size > expected_size {
+            return Err(PackIntegrityError.into());
+        }
+        hasher.update(&bytes);
+    }
+    if size != expected_size || hasher.finalize().as_slice() != hash {
+        return Err(PackIntegrityError.into());
+    }
+    Ok(())
+}
+
+/// A resumed job performs a single read and yields the worker when the pack is
+/// not yet visible. The queue controls when the next attempt is scheduled.
+pub(super) async fn probe_existing_pack(
+    store: &dyn ObjectStore,
+    path: &Path,
+    expected_size: u64,
+    hash: &[u8],
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    if timeout.is_zero() || hash.len() != 32 {
+        anyhow::bail!("invalid S3 pack probe parameters");
+    }
+    tokio::time::timeout(
+        timeout,
+        read_existing_pack(store, path, expected_size, hash),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("S3 pack confirmation timed out"))?
+}
+
 /// Verify the same immutable object without issuing another PUT. Streaming
 /// bounds memory even when a provider returns unexpectedly large content.
 pub(super) async fn confirm_existing_pack(
@@ -389,25 +442,10 @@ pub(super) async fn confirm_existing_pack(
         .ok_or_else(|| anyhow::anyhow!("S3 confirmation deadline overflow"))?;
     let mut last_error = None;
     loop {
-        let attempt = tokio::time::timeout_at(deadline, async {
-            let mut stream = store.get(path).await?.into_stream();
-            let mut size = 0u64;
-            let mut hasher = Sha256::new();
-            while let Some(bytes) = stream.next().await {
-                let bytes = bytes?;
-                size = size
-                    .checked_add(bytes.len() as u64)
-                    .ok_or(PackIntegrityError)?;
-                if size > expected_size {
-                    return Err(PackIntegrityError.into());
-                }
-                hasher.update(&bytes);
-            }
-            if size != expected_size || hasher.finalize().as_slice() != hash {
-                return Err(PackIntegrityError.into());
-            }
-            Ok::<(), anyhow::Error>(())
-        })
+        let attempt = tokio::time::timeout_at(
+            deadline,
+            read_existing_pack(store, path, expected_size, hash),
+        )
         .await;
         match attempt {
             Ok(Ok(())) => return Ok(()),
@@ -547,20 +585,20 @@ pub(super) async fn resume_packs(
                 continue;
             }
             ("pending", "pending", None) => {
-                if let Err(error) = confirm_existing_pack(
+                if let Err(error) = probe_existing_pack(
                     store,
                     &Path::from(key),
                     expected_size,
                     &hash,
                     metrics.s3_confirm_timeout,
-                    metrics.s3_confirm_interval,
                 )
                 .await
                 {
-                    tracing::warn!(pack_id=%id, %error, "pack upload outcome remains unknown; retaining its reservation");
                     if error.is::<PackIntegrityError>() {
+                        tracing::error!(pack_id=%id, %error, "existing pack failed integrity verification");
                         return Err(error);
                     }
+                    tracing::debug!(pack_id=%id, %error, "pack upload outcome remains unknown; retaining its reservation");
                     return Err(PackOutcomeUnknown { pack: id }.into());
                 }
                 crate::loader::dedup::queue::operation_locks::mark_pack_verified(

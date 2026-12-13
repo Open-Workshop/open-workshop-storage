@@ -122,8 +122,11 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                     "OW_DEDUP_S3_SECRET_KEY": os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     "OW_DEDUP_DISK_RESERVE_BYTES": "0", "OW_DEDUP_STAGING_LIMIT_BYTES": "67108864",
                     "OW_DEDUP_STAGING_TOTAL_BYTES": "67108864", "OW_DEDUP_PACK_BYTES": "1048576",
+                    "OW_DEDUP_ARCHIVE_WORKERS": "1",
                     "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "5242880",
-                    "OW_DEDUP_S3_TIMEOUT_SECONDS": "5", "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "3",
+                    # Longer than the independent-job deadline below: a worker
+                    # must not sit in the old confirmation polling loop.
+                    "OW_DEDUP_S3_TIMEOUT_SECONDS": "5", "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "30",
                     "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1", "OW_DEDUP_WORKER_RETRY_SECONDS": "30",
                     "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0", "OW_DEDUP_GC_ENABLED": "0",
                     "OW_DEDUP_MANAGER_CALLBACKS": "0", "OW_DEDUP_S3_VERIFY_MODE": "readback", "RUST_LOG": "warn"})

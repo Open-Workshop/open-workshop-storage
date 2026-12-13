@@ -168,19 +168,42 @@ async fn delayed_put_confirmation_retries_only_readback() -> anyhow::Result<()> 
     };
     let data = b"confirmed after a lost response".to_vec();
     let hash = Sha256::digest(&data).to_vec();
-    let (pack, _) = upload_registered_pack(
+    let result = upload_registered_pack(
         &store,
-        data,
+        data.clone(),
         vec![],
         [7; 16],
         "packs/delayed-confirmation".into(),
-        hash,
+        hash.clone(),
         true,
         std::time::Duration::from_secs(2),
         std::time::Duration::from_millis(20),
     )
+    .await;
+    assert!(result.is_err(), "invisible object must be deferred");
+    assert_eq!(
+        store.gets.load(Ordering::SeqCst),
+        1,
+        "initial failure must yield after one read"
+    );
+    let path = Path::from("packs/delayed-confirmation");
+    assert!(pack::probe_existing_pack(
+        &store,
+        &path,
+        data.len() as u64,
+        &hash,
+        std::time::Duration::from_secs(2)
+    )
+    .await
+    .is_err());
+    pack::probe_existing_pack(
+        &store,
+        &path,
+        data.len() as u64,
+        &hash,
+        std::time::Duration::from_secs(2),
+    )
     .await?;
-    assert_eq!(pack.verification_method, "readback_recovered");
     assert_eq!(
         store.puts.load(Ordering::SeqCst),
         1,
@@ -191,7 +214,7 @@ async fn delayed_put_confirmation_retries_only_readback() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn unresolved_put_stops_after_configured_confirmation_deadline() {
+async fn unresolved_put_yields_after_a_single_probe() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let store = LostPutStore {
         inner: object_store::memory::InMemory::new(),
@@ -215,7 +238,97 @@ async fn unresolved_put_stops_after_configured_confirmation_deadline() {
     .await;
     assert!(result.is_err());
     assert_eq!(store.puts.load(Ordering::SeqCst), 1);
-    assert!(store.gets.load(Ordering::SeqCst) >= 2);
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resumed_uncertain_put_probes_once_and_never_resends() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let store = LostPutStore {
+        inner: object_store::memory::InMemory::new(),
+        puts: AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
+        hidden_gets: 1,
+    };
+    let path = Path::from("packs/probe-once");
+    let bytes = b"eventually visible";
+    let hash = Sha256::digest(bytes).to_vec();
+    store
+        .inner
+        .put(&path, Bytes::from_static(bytes).into())
+        .await?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        pack::probe_existing_pack(
+            &store,
+            &path,
+            bytes.len() as u64,
+            &hash,
+            std::time::Duration::from_secs(30),
+        ),
+    )
+    .await?;
+    assert!(result.is_err(), "invisible object must remain unresolved");
+    assert_eq!(
+        store.gets.load(Ordering::SeqCst),
+        1,
+        "one recovery attempt must perform one read"
+    );
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    pack::probe_existing_pack(
+        &store,
+        &path,
+        bytes.len() as u64,
+        &hash,
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert!(
+        pack::probe_existing_pack(
+            &store,
+            &path,
+            bytes.len() as u64,
+            &[0; 32],
+            std::time::Duration::from_secs(30)
+        )
+        .await
+        .is_err(),
+        "an object with mismatched content must never be accepted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_pack_probe_is_bounded_even_if_storage_stalls() {
+    use object_store::{
+        memory::InMemory,
+        throttle::{ThrottleConfig, ThrottledStore},
+    };
+    use std::time::Duration;
+    let store = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        pack::probe_existing_pack(
+            &store,
+            &Path::from("packs/stalled"),
+            7,
+            &[0; 32],
+            Duration::from_millis(30),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "a stalled read must release the worker within its configured deadline"
+    );
 }
 
 #[tokio::test]
@@ -322,9 +435,8 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
     drop(spool);
     worker.shutdown().await?;
 
-    // The original PUT appears after the restart. Restore the exact sealed
-    // spool and ensure the retry confirms that object instead of writing it.
-    store.gets.store(100, Ordering::SeqCst);
+    // Restore the exact sealed spool; the object is still hidden. A resumed
+    // attempt should yield after one read, retaining the same PUT and intent.
     let mut worker = queue.worker().await?;
     let retry = worker
         .next()
@@ -338,6 +450,34 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         0,
         Arc::new(StagingBudget::new(1024 * 1024)?),
     )?;
+    let before = store.gets.load(Ordering::SeqCst);
+    let still_pending = commit_archive(
+        &mut worker,
+        &store,
+        &retry,
+        &manifest,
+        [3; 32],
+        23,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &metrics,
+    )
+    .await;
+    assert!(still_pending.is_err());
+    assert_eq!(
+        store.gets.load(Ordering::SeqCst),
+        before + 1,
+        "resume must issue exactly one GET per attempt"
+    );
+    assert_eq!(
+        store.puts.load(Ordering::SeqCst),
+        1,
+        "resume must not issue another PUT"
+    );
+
+    // The original PUT becomes visible. The same intent can now finish.
+    store.gets.store(100, Ordering::SeqCst);
     commit_archive(
         &mut worker,
         &store,
@@ -461,9 +601,26 @@ async fn s3_client_does_not_repeat_put_after_server_error() -> anyhow::Result<()
         Duration::from_millis(20),
     )
     .await;
+    assert!(result.is_err(), "first unavailable read must defer the job");
+    let path = Path::from("packs/test");
+    assert!(pack::probe_existing_pack(
+        &store,
+        &path,
+        7,
+        &Sha256::digest(b"payload"),
+        Duration::from_secs(2)
+    )
+    .await
+    .is_err());
+    pack::probe_existing_pack(
+        &store,
+        &path,
+        7,
+        &Sha256::digest(b"payload"),
+        Duration::from_secs(2),
+    )
+    .await?;
     server.abort();
-    let (pack, _) = result?;
-    assert_eq!(pack.verification_method, "readback_recovered");
     assert_eq!(puts.load(Ordering::SeqCst), 1);
     assert_eq!(gets.load(Ordering::SeqCst), 3);
     Ok(())

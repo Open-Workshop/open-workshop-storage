@@ -269,8 +269,10 @@ commits; it is included in the shared staging budget after a restart.
 A pack recorded as ready has not been sent and can be reconstructed from the
 checkpoint. A pending pack has a potentially ambiguous PUT; Loader checks its
 size and SHA-256 in S3, retaining the intent if the outcome is still unknown.
-It postpones that job while independent jobs continue. A pack that is still
-absent after an ambiguous PUT is not automatically re-sent: an earlier request
+After an uncertain PUT, each attempt makes one bounded read and then postpones
+the job for `OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS`, so a missing pack does
+not keep a worker busy in a long polling loop. Independent jobs continue. A
+pack that is still absent after an ambiguous PUT is not automatically re-sent: an earlier request
 could still complete, and a second overlapping write would violate the pack
 reservation. Such an outcome needs further reconciliation; it is logged with
 the pack identifier. Verified packs remain uploaded but unpublished until all
