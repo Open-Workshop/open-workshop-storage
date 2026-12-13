@@ -257,6 +257,10 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // A retried PUT may still be followed by the original in-flight PUT.
+        // Keep the pack out of physical GC until that uncertainty is resolved.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_late_put_guards (pack_id BINARY(16) PRIMARY KEY, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)) ENGINE=InnoDB")
+            .execute(&pool).await?;
         let pack_state_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_packs' AND column_name='state'")
             .fetch_one(&pool).await?;
         if pack_state_type == "enum('pending','committed')" {

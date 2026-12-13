@@ -7,6 +7,15 @@ use opentelemetry::{
     KeyValue,
 };
 
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/late_put_metrics.rs"]
+mod late_put_metrics_tests;
+
+async fn guarded_orphans(pool: &sqlx::MySqlPool) -> Result<(u64, u64), sqlx::Error> {
+    sqlx::query_as("SELECT CAST(COUNT(*) AS UNSIGNED), CAST(COALESCE(SUM(p.stored_bytes),0) AS UNSIGNED) FROM ow_dedup_late_put_guards g JOIN ow_dedup_packs p ON p.id=g.pack_id WHERE p.state='committed' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id AND c.reference_count>0)")
+        .fetch_one(pool).await
+}
+
 struct Instruments {
     claims: Counter<u64>,
     prepared: Counter<u64>,
@@ -19,6 +28,8 @@ struct Instruments {
     hot_bytes: Gauge<u64>,
     hot_max_files: Gauge<u64>,
     hot_max_bytes: Gauge<u64>,
+    guarded_orphan_packs: Gauge<u64>,
+    guarded_orphan_bytes: Gauge<u64>,
 }
 
 fn instruments() -> &'static Instruments {
@@ -79,6 +90,17 @@ fn instruments() -> &'static Instruments {
                 .with_description("Maximum reserved or stored upload bytes")
                 .with_unit("By")
                 .build(),
+            guarded_orphan_packs: meter
+                .u64_gauge("ow.storage.loader.late_put_guard.orphan_packs")
+                .with_description(
+                    "Unreferenced packs retained because an older PUT may still complete",
+                )
+                .build(),
+            guarded_orphan_bytes: meter
+                .u64_gauge("ow.storage.loader.late_put_guard.orphan_bytes")
+                .with_description("Bytes in unreferenced packs retained for possibly late PUTs")
+                .with_unit("By")
+                .build(),
         }
     })
 }
@@ -104,6 +126,14 @@ pub(super) async fn snapshot_loop(
                 }
             }
             Err(error) => tracing::warn!(%error, "queue metrics unavailable"),
+        }
+        let protected = guarded_orphans(&queue.read_pool()).await;
+        match protected {
+            Ok((packs, bytes)) => {
+                instruments().guarded_orphan_packs.record(packs, &[]);
+                instruments().guarded_orphan_bytes.record(bytes, &[]);
+            }
+            Err(error) => tracing::warn!(%error, "late PUT guard metrics unavailable"),
         }
         if let Some(admission) = &admission {
             match admission.metrics_snapshot().await {

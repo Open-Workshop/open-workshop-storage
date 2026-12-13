@@ -107,6 +107,7 @@ async fn candidate(worker: &mut Worker) -> anyhow::Result<Option<uuid::Uuid>> {
         "SELECT q.pack_id FROM ow_dedup_pack_gc_queue q JOIN ow_dedup_packs p ON p.id=q.pack_id \
          WHERE p.state='committed' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id AND c.reference_count>0) \
          AND NOT EXISTS (SELECT 1 FROM ow_dedup_pack_read_pins r WHERE r.pack_id=p.id) \
+         AND NOT EXISTS (SELECT 1 FROM ow_dedup_late_put_guards l WHERE l.pack_id=p.id) \
          AND NOT EXISTS (SELECT 1 FROM ow_dedup_pack_gc_tasks g WHERE g.pack_id=p.id) \
          ORDER BY q.queued_at,q.pack_id LIMIT 1",
     ).fetch_optional(&mut *worker.connection).await?;
@@ -137,7 +138,9 @@ async fn reserve(worker: &mut Worker, pack: uuid::Uuid) -> anyhow::Result<bool> 
             .bind(pack.as_bytes().to_vec()).fetch_one(&mut *tx).await?;
         let pins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
             .bind(pack.as_bytes().to_vec()).fetch_one(&mut *tx).await?;
-        if state != "committed" || live != 0 || pins != 0 { return Ok(false); }
+        let late_puts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_late_put_guards WHERE pack_id=?")
+            .bind(pack.as_bytes().to_vec()).fetch_one(&mut *tx).await?;
+        if state != "committed" || live != 0 || pins != 0 || late_puts != 0 { return Ok(false); }
         if frames == 0 || u64::try_from(chunks)? != frames { anyhow::bail!("pack chunk count is inconsistent"); }
         sqlx::query("INSERT INTO ow_dedup_pack_gc_tasks(pack_id,intent_id,s3_key,phase) VALUES (?,?,?,'notifying')")
             .bind(pack.as_bytes().to_vec()).bind(intent.as_bytes().to_vec()).bind(key).execute(&mut *tx).await?;
@@ -271,7 +274,12 @@ async fn finalize(worker: &mut Worker, task: &GcTask) -> anyhow::Result<()> {
     .bind(task.pack.as_bytes().to_vec())
     .fetch_one(&mut *tx)
     .await?;
-    if state != "committed" || pins != 0 || live != 0 {
+    let late_puts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_late_put_guards WHERE pack_id=?")
+            .bind(task.pack.as_bytes().to_vec())
+            .fetch_one(&mut *tx)
+            .await?;
+    if state != "committed" || pins != 0 || live != 0 || late_puts != 0 {
         anyhow::bail!("pack became referenced during GC");
     }
     let deleted = sqlx::query("DELETE FROM ow_dedup_chunks WHERE pack_id=? AND reference_count=0")

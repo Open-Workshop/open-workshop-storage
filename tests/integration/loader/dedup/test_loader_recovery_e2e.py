@@ -127,7 +127,7 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                     # Longer than the independent-job deadline below: a worker
                     # must not sit in the old confirmation polling loop.
                     "OW_DEDUP_S3_TIMEOUT_SECONDS": "5", "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "30",
-                    "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1", "OW_DEDUP_WORKER_RETRY_SECONDS": "30",
+                    "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "3", "OW_DEDUP_WORKER_RETRY_SECONDS": "30",
                     "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0", "OW_DEDUP_GC_ENABLED": "0",
                     "OW_DEDUP_MANAGER_CALLBACKS": "0", "OW_DEDUP_S3_VERIFY_MODE": "readback", "RUST_LOG": "warn"})
                 with open(root / "loader.log", "w+") as log:
@@ -218,6 +218,14 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                             break
                         time.sleep(0.05)
                     self.assertTrue(scheduled, f"uncertain job was not delayed; requests: {_Forward.observed[-20:]}")
+                    with db.cursor() as cur:
+                        cur.execute("SELECT p.id,p.s3_key FROM ow_dedup_operation_jobs j JOIN ow_dedup_operation_packs a ON a.intent_id=j.intent_id JOIN ow_dedup_packs p ON p.id=a.pack_id WHERE j.job_id=%s", (uncertain_id,))
+                        uncertain_pack, uncertain_key = cur.fetchone()
+                        uncertain_key = uncertain_key.decode()
+                        cur.execute("SELECT CAST(r.kind AS CHAR),COUNT(*) FROM ow_dedup_operation_jobs j JOIN ow_dedup_operation_resources r ON r.intent_id=j.intent_id WHERE j.job_id=%s GROUP BY r.kind", (uncertain_id,))
+                        reservations = dict(cur.fetchall())
+                        self.assertGreater(reservations.get("chunk", 0), 0)
+                        self.assertGreater(reservations.get("pack", 0), 0)
                     migrate_catalog.loader_request(sock, "POST", "/jobs", {"request_id": conflict_id,
                         "object_key": "e2e/conflict/" + conflict_id, "source": "conflict.zip"})
                     migrate_catalog.loader_request(sock, "POST", "/jobs", {"request_id": other_id,
@@ -231,29 +239,6 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                         time.sleep(0.1)
                     self.assertIsNotNone(other)
                     self.assertEqual(other["status"], "complete", other.get("error"))
-                    conflict = None
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline:
-                        conflict = migrate_catalog.loader_request(sock, "GET", "/jobs/" + conflict_id)
-                        if "reserves one of the chunks or packs" in (conflict.get("error") or ""):
-                            break
-                        time.sleep(0.05)
-                    self.assertIsNotNone(conflict)
-                    self.assertNotEqual(conflict["status"], "complete", "overlapping chunks must stay reserved")
-                    self.assertGreaterEqual(conflict["attempts"], 1)
-                    self.assertIn("reserves one of the chunks or packs", conflict.get("error") or "")
-                    with db.cursor() as cur:
-                        cur.execute("SELECT COUNT(*) FROM ow_dedup_operation_jobs WHERE job_id=%s", (uncertain_id,))
-                        self.assertEqual(cur.fetchone()[0], 1, "uncertain pack must keep its durable intent")
-                        cur.execute("SELECT p.s3_key FROM ow_dedup_operation_jobs j JOIN ow_dedup_operation_packs a ON a.intent_id=j.intent_id JOIN ow_dedup_packs p ON p.id=a.pack_id WHERE j.job_id=%s", (uncertain_id,))
-                        uncertain_key = cur.fetchone()[0].decode()
-                    with _Forward.gate:
-                        held = _Forward.held_request
-                    self.assertIsNotNone(held, "proxy did not retain the ambiguous PUT")
-                    with socket.create_connection(("127.0.0.1", 3900), timeout=5) as upstream:
-                        upstream.sendall(held)
-                        response = upstream.recv(4096)
-                    self.assertIn(b" 200 ", response.split(b"\r\n", 1)[0])
                     deadline = time.monotonic() + 30
                     while time.monotonic() < deadline:
                         with db.cursor() as cur:
@@ -266,8 +251,21 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                     self.assertEqual(uncertain["status"], "complete", uncertain.get("error"))
                     self.assertEqual(conflict["status"], "complete", conflict.get("error"))
                     with _Forward.gate:
-                        matching_puts = [request for request in _Forward.observed if request.startswith("PUT ") and uncertain_key in request]
-                    self.assertEqual(len(matching_puts), 1, "ambiguous pack must not be sent twice")
+                        held = _Forward.held_request
+                    self.assertIsNotNone(held, "proxy did not retain the ambiguous PUT")
+                    self.assertIn(uncertain_key.encode(), held.split(b"\r\n", 1)[0])
+                    with db.cursor() as cur:
+                        cur.execute("SELECT COUNT(*) FROM ow_dedup_late_put_guards WHERE pack_id=%s", (uncertain_pack,))
+                        self.assertEqual(cur.fetchone()[0], 1, "a late PUT must protect the pack from deletion")
+                    object_key = prefix + "/" + uncertain_key
+                    before = s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=object_key)["Body"].read()
+                    # Let the original request arrive after the retry published.
+                    with socket.create_connection(("127.0.0.1", 3900), timeout=5) as upstream:
+                        upstream.sendall(held)
+                        response = upstream.recv(4096)
+                    self.assertIn(response.split(b"\r\n", 1)[0].split()[1], (b"200", b"412"))
+                    after = s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=object_key)["Body"].read()
+                    self.assertEqual(before, after, "late original PUT must not alter pack bytes")
         finally:
             if process is not None and process.poll() is None:
                 process.terminate()

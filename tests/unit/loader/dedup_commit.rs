@@ -9,6 +9,7 @@ struct LostPutStore {
     puts: std::sync::atomic::AtomicUsize,
     gets: std::sync::atomic::AtomicUsize,
     hidden_gets: usize,
+    fail_puts: usize,
 }
 
 #[tokio::test]
@@ -94,8 +95,11 @@ impl ObjectStore for LostPutStore {
         payload: object_store::PutPayload,
         options: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.put_opts(path, payload, options).await?;
+        let attempt = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = self.inner.put_opts(path, payload, options).await?;
+        if attempt >= self.fail_puts {
+            return Ok(result);
+        }
         Err(object_store::Error::Generic {
             store: "test",
             source: Box::new(std::io::Error::new(
@@ -165,6 +169,7 @@ async fn delayed_put_confirmation_retries_only_readback() -> anyhow::Result<()> 
         puts: AtomicUsize::new(0),
         gets: AtomicUsize::new(0),
         hidden_gets: 2,
+        fail_puts: usize::MAX,
     };
     let data = b"confirmed after a lost response".to_vec();
     let hash = Sha256::digest(&data).to_vec();
@@ -221,6 +226,7 @@ async fn unresolved_put_yields_after_a_single_probe() {
         puts: AtomicUsize::new(0),
         gets: AtomicUsize::new(0),
         hidden_gets: usize::MAX,
+        fail_puts: usize::MAX,
     };
     let data = b"unconfirmed".to_vec();
     let hash = Sha256::digest(&data).to_vec();
@@ -242,13 +248,14 @@ async fn unresolved_put_yields_after_a_single_probe() {
 }
 
 #[tokio::test]
-async fn resumed_uncertain_put_probes_once_and_never_resends() -> anyhow::Result<()> {
+async fn single_pack_probe_never_sends_a_put() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let store = LostPutStore {
         inner: object_store::memory::InMemory::new(),
         puts: AtomicUsize::new(0),
         gets: AtomicUsize::new(0),
         hidden_gets: 1,
+        fail_puts: usize::MAX,
     };
     let path = Path::from("packs/probe-once");
     let bytes = b"eventually visible";
@@ -360,9 +367,10 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
     std::fs::create_dir(&root)?;
     let budget = Arc::new(StagingBudget::new(1024 * 1024)?);
     let mut spool = Staging::create_with_budget(&root, 1024 * 1024, 0, budget)?;
+    let source = format!("durable archive content {}", uuid::Uuid::new_v4());
     let content = prepare_file(
         "data".into(),
-        b"durable archive content".as_slice(),
+        source.as_bytes(),
         ChunkParams {
             min: 32768,
             average: 131072,
@@ -405,7 +413,8 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         inner: object_store::memory::InMemory::new(),
         puts: AtomicUsize::new(0),
         gets: AtomicUsize::new(0),
-        hidden_gets: 100,
+        hidden_gets: 2,
+        fail_puts: 1,
     };
     let metrics = IngestMetrics::new(Duration::from_millis(120), Duration::from_millis(20))?;
     let first_attempt = commit_archive(
@@ -414,7 +423,7 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         &job,
         &manifest,
         [3; 32],
-        23,
+        source.len() as u64,
         &mut spool,
         1024 * 1024,
         2,
@@ -432,11 +441,14 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         action, "pending",
         "an ambiguous upload must never be treated as unsent"
     );
+    let (pack_id, pack_key): (Vec<u8>, Vec<u8>) = sqlx::query_as("SELECT p.id,p.s3_key FROM ow_dedup_packs p JOIN ow_dedup_operation_packs a ON a.pack_id=p.id JOIN ow_dedup_operation_jobs j ON j.intent_id=a.intent_id WHERE j.job_id=?")
+        .bind(&job_id).fetch_one(&pool).await?;
+    let path = Path::from(String::from_utf8(pack_key)?);
+    let original = store.inner.get(&path).await?.bytes().await?;
     drop(spool);
     worker.shutdown().await?;
 
-    // Restore the exact sealed spool; the object is still hidden. A resumed
-    // attempt should yield after one read, retaining the same PUT and intent.
+    // Restore the sealed spool while the original object is still hidden.
     let mut worker = queue.worker().await?;
     let retry = worker
         .next()
@@ -450,41 +462,40 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         0,
         Arc::new(StagingBudget::new(1024 * 1024)?),
     )?;
-    let before = store.gets.load(Ordering::SeqCst);
-    let still_pending = commit_archive(
+    // A visible object with unexpected bytes is an incident, not permission
+    // to overwrite it. Keep the original reservation intact.
+    store
+        .inner
+        .put(&path, Bytes::from(vec![0; original.len()]).into())
+        .await?;
+    store.gets.store(2, Ordering::SeqCst);
+    let corrupted = commit_archive(
         &mut worker,
         &store,
         &retry,
         &manifest,
         [3; 32],
-        23,
+        source.len() as u64,
         &mut spool,
         1024 * 1024,
         2,
         &metrics,
     )
     .await;
-    assert!(still_pending.is_err());
-    assert_eq!(
-        store.gets.load(Ordering::SeqCst),
-        before + 1,
-        "resume must issue exactly one GET per attempt"
+    assert!(
+        corrupted.is_err(),
+        "a mismatched pack must not be overwritten"
     );
-    assert_eq!(
-        store.puts.load(Ordering::SeqCst),
-        1,
-        "resume must not issue another PUT"
-    );
-
-    // The original PUT becomes visible. The same intent can now finish.
-    store.gets.store(100, Ordering::SeqCst);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    store.inner.put(&path, original.clone().into()).await?;
+    store.gets.store(1, Ordering::SeqCst);
     commit_archive(
         &mut worker,
         &store,
         &retry,
         &manifest,
         [3; 32],
-        23,
+        source.len() as u64,
         &mut spool,
         1024 * 1024,
         2,
@@ -493,9 +504,19 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
     .await?;
     assert_eq!(
         store.puts.load(Ordering::SeqCst),
-        1,
-        "recovery must not repeat the pack PUT"
+        2,
+        "resume must retry the same pack"
     );
+    assert_eq!(store.inner.get(&path).await?.bytes().await?, original);
+    let guards: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_late_put_guards WHERE pack_id=?")
+            .bind(&pack_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(guards, 1, "a late PUT must prevent physical deletion");
+    // An old in-flight PUT can finish after publication; it has identical bytes.
+    store.inner.put(&path, original.clone().into()).await?;
+    assert_eq!(store.inner.get(&path).await?.bytes().await?, original);
     assert_eq!(
         queue
             .get(&job_id)

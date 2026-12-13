@@ -270,13 +270,25 @@ A pack recorded as ready has not been sent and can be reconstructed from the
 checkpoint. A pending pack has a potentially ambiguous PUT; Loader checks its
 size and SHA-256 in S3, retaining the intent if the outcome is still unknown.
 After an uncertain PUT, each attempt makes one bounded read and then postpones
-the job for `OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS`, so a missing pack does
-not keep a worker busy in a long polling loop. Independent jobs continue. A
-pack that is still absent after an ambiguous PUT is not automatically re-sent: an earlier request
-could still complete, and a second overlapping write would violate the pack
-reservation. Such an outcome needs further reconciliation; it is logged with
-the pack identifier. Verified packs remain uploaded but unpublished until all
+the job for `OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS` if S3 cannot be reached.
+When S3 reports the pack missing, Loader rebuilds the exact original bytes from
+the checkpoint, verifies the frame and pack hashes, and retries the same key.
+This explicitly allows overlapping PUTs only for identical bytes belonging to
+the same durable intent. Other operations remain fenced by the chunk and pack
+reservations. A visible object with an unexpected size or hash is an error and
+is not overwritten. Verified packs remain uploaded but unpublished until all
 packs and the archive metadata commit together.
+
+Before retrying, Loader records a durable late-PUT guard. An older request may
+finish even after the archive is published and later deleted; physical GC must
+not delete this pack while that request might recreate it. The guard has no
+automatic expiry because a local timeout does not prove that S3 stopped the
+request. Thus, if the pack later has no references, it remains in S3 until the
+old request is independently known to have ended and the guard is reconciled.
+`ow.storage.loader.late_put_guard.orphan_packs` and
+`ow.storage.loader.late_put_guard.orphan_bytes` expose the retained amount.
+Any future repacking or relocation must respect the same guard before changing
+or deleting the original S3 key.
 Old unreferenced pending packs are cleaned after a grace period; archive
 replacement and deletion update references transactionally. See `migration/README.md` for the
 separate whole-file format and migration clients. S3 durability is not a

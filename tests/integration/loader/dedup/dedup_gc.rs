@@ -227,6 +227,33 @@ async fn gc_fences_readers_writers_and_recovers_ambiguous_deletes() -> anyhow::R
     assert_eq!(count, 0);
     assert_eq!(notifier.notices.lock().unwrap().len(), 1);
 
+    let (guarded, _, guarded_path) = pack(&db, store.as_ref(), 0).await?;
+    sqlx::query("INSERT INTO ow_dedup_late_put_guards(pack_id) VALUES (?)")
+        .bind(guarded.as_bytes().to_vec())
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 1).await?,
+        GcOutcome::Idle
+    );
+    assert!(
+        store.head(&guarded_path).await.is_ok(),
+        "a possibly late PUT must prevent deletion"
+    );
+    // The test simulates independent proof that the old PUT has finished.
+    sqlx::query("DELETE FROM ow_dedup_late_put_guards WHERE pack_id=?")
+        .bind(guarded.as_bytes().to_vec())
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 1).await?,
+        GcOutcome::Progress
+    );
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 1).await?,
+        GcOutcome::Deleted
+    );
+
     for apply in [true, false] {
         let (id, _, path) = pack(&db, store.as_ref(), 0).await?;
         let calls = Arc::new(AtomicUsize::new(0));
