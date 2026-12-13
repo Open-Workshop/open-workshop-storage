@@ -590,6 +590,9 @@ pub(super) async fn worker_loop(
                 Ok(()) => {
                     tracing::info!(job_id=%job.id, operation=%job.operation, "dedup metadata operation complete")
                 }
+                Err(err) if err.is::<crate::loader::dedup::commit::ReservationBusy>() => {
+                    worker.defer_for(&job.id, &format!("{err:#}"), settings.pack_confirm_interval_seconds).await?;
+                }
                 Err(err) if is_backend_failure(&err) => {
                     worker.defer(&job.id, &format!("{err:#}")).await?;
                     pause_or_shutdown(

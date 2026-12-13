@@ -7,7 +7,7 @@ use open_workshop_storage::loader::dedup::commit::{
 use open_workshop_storage::loader::dedup::experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
 };
-use open_workshop_storage::loader::dedup::queue::{Queue, Worker};
+use open_workshop_storage::loader::dedup::queue::{operation_locks, Queue, Worker};
 use open_workshop_storage::loader::dedup::staging::Staging;
 use std::path::Path;
 
@@ -153,6 +153,26 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
         .enqueue_archive_move(&prepared, &destination, true, request_id)
         .await?;
     let job = worker.next().await?.unwrap();
+    let pack_id: Vec<u8> = sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
+        .bind(&digest)
+        .fetch_one(&db)
+        .await?;
+    let pack = uuid::Uuid::from_slice(&pack_id)?;
+    let competing = uuid::Uuid::new_v4();
+    assert!(
+        operation_locks::try_reserve(
+            &db,
+            competing,
+            &[operation_locks::Resource::Pack(*pack.as_bytes())]
+        )
+        .await?
+    );
+    assert!(
+        commit_archive_move(&mut worker, &job).await.is_err(),
+        "move must wait for an operation using the same pack"
+    );
+    assert_eq!(count(digest.clone()).await?, 2);
+    operation_locks::cancel(&db, competing).await?;
     // Fail after the source and destination mappings have been modified inside
     // the transaction, before commit, to exercise rollback of every change.
     let delete_request = uuid::Uuid::new_v4();
@@ -302,6 +322,114 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
     sqlx::query("DELETE FROM ow_dedup_batches WHERE id=?")
         .bind(&batch_id)
         .execute(&db)
+        .await?;
+    worker.shutdown().await?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-move-packs-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let mut worker = queue.worker().await?;
+    let store = InMemory::new();
+    let source = format!("prepared/archive/{}", uuid::Uuid::new_v4());
+    let destination = format!("archive/mods/{}/main.zip", uuid::Uuid::new_v4().as_u128());
+    let other = format!("archive/mods/{}/main.zip", uuid::Uuid::new_v4().as_u128());
+    let nonce = uuid::Uuid::new_v4();
+    put_archive(
+        &queue,
+        &mut worker,
+        &store,
+        &root,
+        &source,
+        format!("source-{nonce}").as_bytes(),
+    )
+    .await?;
+    let old = put_archive(
+        &queue,
+        &mut worker,
+        &store,
+        &root,
+        &destination,
+        format!("old-{nonce}").as_bytes(),
+    )
+    .await?;
+    let unrelated = put_archive(
+        &queue,
+        &mut worker,
+        &store,
+        &root,
+        &other,
+        format!("unrelated-{nonce}").as_bytes(),
+    )
+    .await?;
+    let old_pack: Vec<u8> =
+        sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
+            .bind(old.files[0].content.chunks[0].id.0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    let other_pack: Vec<u8> =
+        sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
+            .bind(unrelated.files[0].content.chunks[0].id.0.to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_ne!(old_pack, other_pack);
+    let request = uuid::Uuid::new_v4();
+    queue
+        .enqueue_archive_move(&source, &destination, true, request)
+        .await?;
+    let job = worker.next().await?.unwrap();
+    let conflict = uuid::Uuid::new_v4();
+    let old_pack = uuid::Uuid::from_slice(&old_pack)?;
+    assert!(
+        operation_locks::try_reserve(
+            &db,
+            conflict,
+            &[operation_locks::Resource::Pack(*old_pack.as_bytes())]
+        )
+        .await?
+    );
+    assert!(
+        commit_archive_move(&mut worker, &job).await.is_err(),
+        "replacement must wait for the old destination pack"
+    );
+    operation_locks::cancel(&db, conflict).await?;
+    let other_intent = uuid::Uuid::new_v4();
+    let other_pack = uuid::Uuid::from_slice(&other_pack)?;
+    assert!(
+        operation_locks::try_reserve(
+            &db,
+            other_intent,
+            &[operation_locks::Resource::Pack(*other_pack.as_bytes())]
+        )
+        .await?
+    );
+    commit_archive_move(&mut worker, &job).await?;
+    operation_locks::cancel(&db, other_intent).await?;
+    assert_eq!(
+        queue.get(&request.to_string()).await?.unwrap().status,
+        "complete"
+    );
+    open_workshop_storage::loader::dedup::commit::delete_archive_metadata(
+        &mut worker,
+        &destination,
+    )
+    .await?;
+    open_workshop_storage::loader::dedup::commit::delete_archive_metadata(&mut worker, &other)
         .await?;
     worker.shutdown().await?;
     std::fs::remove_dir_all(root)?;

@@ -15,11 +15,46 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| anyhow::anyhow!("archive move requires replacement mode"))?;
     worker.assert_lock().await?;
+    let source_blob: Vec<u8> =
+        sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
+            .bind(job.source.as_bytes())
+            .fetch_optional(&mut *worker.connection)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("prepared archive not found"))?;
+    let source_manifest = decode_archive_manifest(&source_blob, MAX_MANIFEST_BYTES)?;
+    // Both the source and a replaced destination can reference packs also
+    // touched by another operation. Reserve their complete chunk/pack union.
+    let intent = reservation::acquire(
+        worker,
+        &[
+            (&job.source, &source_manifest, true),
+            (&job.object_key, &source_manifest, true),
+        ],
+        &[&job.id],
+    )
+    .await?;
+    let result = commit_reserved_archive_move(worker, job, replace, intent, &source_blob).await;
+    if result.is_err() {
+        reservation::cancel_unstarted(worker, intent).await;
+    }
+    result
+}
+
+async fn commit_reserved_archive_move(
+    worker: &mut Worker,
+    job: &Job,
+    replace: bool,
+    intent: uuid::Uuid,
+    expected_source: &[u8],
+) -> anyhow::Result<()> {
+    worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
+    crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
     let result: anyhow::Result<()> = async {
-    let source = sqlx::query("SELECT source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=? FOR UPDATE")
+    let source = sqlx::query("SELECT manifest,source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=? FOR UPDATE")
         .bind(job.source.as_bytes()).fetch_optional(&mut *tx).await?
         .ok_or_else(|| anyhow::anyhow!("prepared archive not found"))?;
+    if source.try_get::<Vec<u8>,_>("manifest")? != expected_source { return Err(ReservationBusy.into()); }
     let source_bytes: u64 = source.try_get("source_bytes")?;
     let logical_bytes: u64 = source.try_get("logical_bytes")?;
     let file_count: u64 = source.try_get("file_count")?;
@@ -100,6 +135,7 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
     }.await;
     match result {
         Ok(()) => {
+            crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
             tx.commit().await?;
             Ok(())
         }
