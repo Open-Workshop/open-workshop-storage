@@ -1,5 +1,85 @@
 use super::*;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn simultaneous_resource_retries_use_the_same_job() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &name).await?;
+    let id = uuid::Uuid::new_v4();
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let queue = queue.clone();
+        let barrier = barrier.clone();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            queue
+                .enqueue_file(
+                    "put_file",
+                    "resource/test/same-request",
+                    "source",
+                    &serde_json::json!({}),
+                    id,
+                )
+                .await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        assert_eq!(result??, id.to_string());
+    }
+    assert!(queue
+        .enqueue_file(
+            "put_file",
+            "resource/test/different",
+            "source",
+            &serde_json::json!({}),
+            id
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        queue.get(&id.to_string()).await?.expect("job").object_key,
+        "resource/test/same-request"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_archive_replacement_retries_use_the_same_job() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &name).await?;
+    let id = uuid::Uuid::new_v4();
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let queue = queue.clone();
+        let barrier = barrier.clone();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            queue
+                .enqueue_replace(
+                    "archive/test/same-request",
+                    "source",
+                    &serde_json::json!({}),
+                    id,
+                )
+                .await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        assert_eq!(result??, id.to_string());
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn queue_inserts_do_not_deadlock_with_concurrent_claims() -> anyhow::Result<()> {

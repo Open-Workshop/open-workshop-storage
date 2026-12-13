@@ -205,7 +205,7 @@ Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
 (shared by archive and resource preparation), `OW_DEDUP_MAX_SOURCE_BYTES`,
 `OW_DEDUP_MAX_UNPACKED_BYTES`, `OW_DEDUP_PACK_BYTES`,
 `OW_DEDUP_PACK_UPLOAD_CONCURRENCY` (1–16), `OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES`,
-`OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY` (1–16), `OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES`,
+`OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY` (1–64), `OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES`,
 `OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
 `OW_DEDUP_CHUNK_MAX_BYTES`, `OW_DEDUP_COMPRESSION_LEVEL` (1–3),
 `OW_DEDUP_MAX_ARCHIVE_ENTRIES`,
@@ -221,8 +221,9 @@ This limits these buffers, not the process's total memory consumption. Archive
 and whole-file lanes claim independent jobs concurrently, but overlapping
 logical keys (including move sources and destinations) must wait for one another.
 Within the resource lane, up to the configured count of files of at most 8 MiB
-can transfer concurrently. The resource-upload budget must cover two 8 MiB
-buffers per upload; it excludes image conversion and other process memory.
+can transfer concurrently. Each upload reserves twice its actual file size
+from the shared resource-upload budget until its transfer finishes; the budget
+must be at least 16 MiB and excludes image conversion and other process memory.
 The worker publishes each object only after verification. Larger files use
 the existing bounded multipart path and wait for its completion.
 The separate database-host disk guard must update `ow_dedup_control.updated_at`

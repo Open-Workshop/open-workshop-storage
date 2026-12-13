@@ -130,6 +130,9 @@ pub(super) async fn worker_loop(
     let mut next_recovery = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
     let mut uploads = small_uploads::Uploads::new();
+    let upload_memory = Arc::new(tokio::sync::Semaphore::new(
+        settings.resource_upload_memory_limit,
+    ));
     let mut pending_bytes = 0u64;
     let mut pending_manifest_memory = 0usize;
     loop {
@@ -388,10 +391,23 @@ pub(super) async fn worker_loop(
                     Err(error) => Err(error),
                     Ok(prepared) => {
                         if prepared.size <= crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT {
+                            let permits = small_uploads::reservation_bytes(prepared.size)?;
+                            let reservation = tokio::select! {
+                                reservation = upload_memory.clone().acquire_many_owned(permits) => reservation?,
+                                _ = shutdown.cancelled() => {
+                                    worker.defer(&job.id, "worker shutdown before resource upload").await?;
+                                    if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
+                                        if let Err(error) = incoming.discard_hot_local(id).await {
+                                            tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                            };
                             let version = uuid::Uuid::new_v4();
                             match register_version(&mut worker, &job, version, prepared.size, prepared.hash, Some(&prepared.content_type)).await {
                                 Ok(()) => {
-                                    small_uploads::start(&mut uploads, store.clone(), job.clone(), version, prepared, local_hot);
+                                    small_uploads::start(&mut uploads, store.clone(), job.clone(), version, prepared, local_hot, reservation);
                                     return Ok(());
                                 }
                                 Err(error) => Err(error),

@@ -282,6 +282,11 @@ impl Queue {
         }
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;
+        // Serialize the short admission decision with queue claims and with
+        // retries of the same ID. Uploads themselves remain concurrent.
+        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
         let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
             .bind(&id).fetch_optional(&mut *tx).await?;
         if let Some(row) = row {
@@ -352,6 +357,11 @@ impl Queue {
         }
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;
+        // Serialize the short admission decision with queue claims and with
+        // retries of the same ID. Uploads themselves remain concurrent.
+        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
         let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
             .bind(&id).fetch_optional(&mut *tx).await?;
         if let Some(row) = row {

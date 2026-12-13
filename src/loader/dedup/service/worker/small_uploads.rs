@@ -19,6 +19,14 @@ pub(super) struct Completed {
 
 pub(super) type Uploads = JoinSet<Completed>;
 
+pub(super) fn reservation_bytes(size: u64) -> anyhow::Result<u32> {
+    let bytes = size
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("resource upload reservation overflow"))?
+        .max(1);
+    Ok(u32::try_from(bytes)?)
+}
+
 pub(super) fn start(
     uploads: &mut Uploads,
     store: Arc<dyn ObjectStore>,
@@ -26,6 +34,7 @@ pub(super) fn start(
     version: uuid::Uuid,
     prepared: PreparedWhole,
     hot: Option<uuid::Uuid>,
+    reservation: tokio::sync::OwnedSemaphorePermit,
 ) {
     let context = Context::current();
     uploads.spawn(async move {
@@ -45,6 +54,7 @@ pub(super) fn start(
         .with_context(context.clone())
         .await;
         drop(_scratch);
+        drop(reservation);
         Completed {
             job,
             version,

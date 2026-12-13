@@ -6,6 +6,29 @@ use object_store::{
 use sha2::{Digest, Sha256};
 
 #[tokio::test]
+async fn upload_memory_is_shared_and_released_after_reservation_drop() -> anyhow::Result<()> {
+    let budget = Arc::new(tokio::sync::Semaphore::new(12));
+    let permit = budget
+        .clone()
+        .acquire_many_owned(reservation_bytes(6)?)
+        .await?;
+    assert!(budget
+        .clone()
+        .try_acquire_many_owned(reservation_bytes(1)?)
+        .is_err());
+    drop(permit);
+    let small = budget
+        .clone()
+        .acquire_many_owned(reservation_bytes(1)?)
+        .await?;
+    assert_eq!(budget.available_permits(), 10);
+    drop(small);
+    assert_eq!(budget.available_permits(), 12);
+    assert_eq!(reservation_bytes(0)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fails(
 ) -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
@@ -33,6 +56,7 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
     ));
     let mut worker = queue.worker().await?;
     let mut uploads = Uploads::new();
+    let budget = Arc::new(tokio::sync::Semaphore::new(1024));
     let mut ids = Vec::new();
     let started = Instant::now();
     for i in 0..2 {
@@ -76,6 +100,10 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
                 _scratch: None,
             },
             None,
+            budget
+                .clone()
+                .acquire_many_owned(reservation_bytes(data.len() as u64)?)
+                .await?,
         );
         ids.push(id);
     }
@@ -123,6 +151,10 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
+        budget
+            .clone()
+            .acquire_many_owned(reservation_bytes(3)?)
+            .await?,
     );
     let completed = uploads.join_next().await.expect("bad task");
     assert!(!finish(&mut worker, &None, completed).await?);
@@ -160,8 +192,18 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
+        budget
+            .clone()
+            .acquire_many_owned(reservation_bytes(7)?)
+            .await?,
     );
     drop(uploads);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while budget.available_permits() != 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     worker.shutdown().await?;
     let mut worker = queue.worker().await?;
     let job = worker.next().await?.expect("interrupted job recovered");
@@ -183,6 +225,10 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
+        budget
+            .clone()
+            .acquire_many_owned(reservation_bytes(7)?)
+            .await?,
     );
     assert!(
         !finish(

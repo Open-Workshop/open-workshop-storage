@@ -228,18 +228,12 @@ impl Settings {
         if required > settings.pack_upload_memory_limit {
             anyhow::bail!("OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES is too small for the configured pack size and concurrency");
         }
-        if !(1..=16).contains(&settings.resource_upload_concurrency) {
-            anyhow::bail!("OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY must be between 1 and 16");
+        if !(1..=64).contains(&settings.resource_upload_concurrency) {
+            anyhow::bail!("OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY must be between 1 and 64");
         }
-        let small_upload_budget = settings
-            .resource_upload_concurrency
-            .checked_mul(crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT as usize)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| anyhow::anyhow!("resource upload memory limit overflow"))?;
-        if small_upload_budget > settings.resource_upload_memory_limit {
-            anyhow::bail!(
-                "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES is too small for the configured concurrency"
-            );
+        let minimum = crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT as usize * 2;
+        if !(minimum..=1024 * 1024 * 1024).contains(&settings.resource_upload_memory_limit) {
+            anyhow::bail!("OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES must cover one maximum small upload and be at most 1 GiB");
         }
         if settings.s3_prefix.len() > 128
             || (!settings.s3_prefix.is_empty()
