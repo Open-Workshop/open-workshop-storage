@@ -66,7 +66,7 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(storage_engine.dispose)
         async with engine.begin() as conn:
             await conn.run_sync(lambda sync: catalog.Base.metadata.create_all(sync, tables=[
-                catalog.Game.__table__, catalog.Mod.__table__, catalog.UploadJob.__table__, catalog.Resource.__table__,
+                catalog.Game.__table__, catalog.Mod.__table__, catalog.UploadJob.__table__, catalog.Resource.__table__, catalog.ModEventOutbox.__table__,
             ]))
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with sessions() as session:
@@ -100,6 +100,31 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
             source, staging = root / "source", root / "staging"
             source.mkdir(mode=0o700)
             staging.mkdir(mode=0o700)
+            gc_context = None
+            if os.environ.get("OW_E2E_TEST_GC") == "1":
+                import nats
+                nats_port = unused_port()
+                broker = await asyncio.create_subprocess_exec(
+                    os.environ["OW_DEDUP_TEST_NATS_BINARY"], "-a", "127.0.0.1", "-p", str(nats_port),
+                    "-js", "-sd", str(root / "nats"), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                async def stop_broker():
+                    if broker.returncode is None:
+                        broker.terminate()
+                        await broker.wait()
+                self.addAsyncCleanup(stop_broker)
+                nats_url = f"nats://127.0.0.1:{nats_port}"
+                for _ in range(100):
+                    try:
+                        nc = await nats.connect(nats_url, connect_timeout=.1, max_reconnect_attempts=0)
+                        break
+                    except (OSError, nats.errors.NoServersError):
+                        await asyncio.sleep(.05)
+                else:
+                    self.fail("local NATS did not start")
+                self.addAsyncCleanup(nc.close)
+                gc_context = nc.jetstream()
+                await gc_context.add_stream(name="OW_STORAGE_E2E", subjects=["ow.test.gc"])
             app = FastAPI()
             app.include_router(api_uploads.router)
             manager = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://manager.test")
@@ -159,7 +184,7 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 "OW_DEDUP_MAX_SOURCE_BYTES": "10485760", "OW_DEDUP_MAX_UNPACKED_BYTES": "10485760",
                 "OW_DEDUP_PACK_BYTES": "1048576", "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "5242880", "OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES": "33554432", "OW_DEDUP_READ_BYTES_PER_SECOND": "100000000",
                 "OW_DEDUP_WORKER_RETRY_SECONDS": "1", "OW_DEDUP_WORKER_IDLE_SECONDS": "1",
-                "OW_DEDUP_CALLBACK_POLL_SECONDS": "1", "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "1",
+                "OW_DEDUP_CALLBACK_POLL_SECONDS": "1", "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "1", "OW_DEDUP_GC_ENABLED": "0",
                 "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "1", "OW_DEDUP_MANAGER_CALLBACKS": "1",
                 "OW_HOT_PUBLIC_LISTEN": f"127.0.0.1:{loader_port}",
                 "OW_HOT_S3_ENDPOINT": os.environ["AWS_ENDPOINT_URL"], "OW_HOT_S3_BUCKET": buckets[1],
@@ -172,6 +197,14 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 "MANAGER_TRANSFER_CALLBACK_URL": f"http://127.0.0.1:{bridge_port}/callback",
                 "TRANSFER_JWT_SECRET": secret, "STORAGE_MANAGE_TOKEN": manage_hash,
             })
+            if gc_context is not None:
+                loader_env.update({
+                    "OW_DEDUP_GC_ENABLED": "1", "OW_DEDUP_GC_READERS_PINNED": "1",
+                    "OW_DEDUP_GC_BUCKET_UNVERSIONED": "1", "OW_DEDUP_GC_NATS_URL": nats_url,
+                    "OW_DEDUP_GC_NATS_STREAM": "OW_STORAGE_E2E", "OW_DEDUP_GC_NATS_SUBJECT": "ow.test.gc",
+                    "OW_DEDUP_GC_NATS_TIMEOUT_SECONDS": "2", "OW_DEDUP_GC_INTERVAL_SECONDS": "1",
+                    "OW_DEDUP_GC_NOTIFY_BATCH_SIZE": "100", "OW_DEDUP_GC_SCAN_BATCH_SIZE": "100",
+                })
             loader_log = (root / "loader.log").open("w+")
             self.addCleanup(loader_log.close)
             loader = await asyncio.create_subprocess_exec(os.environ["OW_E2E_LOADER_BIN"], "--dedup", env=loader_env,
@@ -216,7 +249,7 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 patch.object(settings, "storage_callback_retry_seconds", return_value=1),
                 patch.object(api_uploads, "_require_mod_access", AsyncMock()),
                 patch.object(api_uploads, "_require_resource_owner_access", AsyncMock()),
-                patch.object(mod_events, "publish_mod_event", AsyncMock()),
+                patch.object(mod_events, "_enabled", return_value=True),
             ]
             for item in patchers:
                 item.start()
@@ -259,7 +292,9 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/private/transfer/move", internal_calls)
             async with sessions() as session:
                 self.assertEqual((await session.get(catalog.Game, game_id)).mods_count, 1)
-            mod_events.publish_mod_event.assert_awaited_once()
+                outbox = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == mod_id))).scalars().all()
+                self.assertEqual(len(outbox), 1)
+                self.assertEqual(outbox[0].event_type, mod_events.MOD_EVENT_ADDED)
 
             resource_response = await manager.post("/uploads", json={
                 "kind": "resource_image", "owner_type": "resource", "mode": "create",
@@ -298,6 +333,8 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 "OPEN_WORKSHOP_HOST": "127.0.0.1", "OPEN_WORKSHOP_PORT": str(distributor_port),
                 "ACCESS_SERVICE_URL": f"http://127.0.0.1:{bridge_port}",
                 "OW_DISTRIBUTOR_DEDUP_ENABLED": "1", "OW_DISTRIBUTOR_DATABASE_URL": db_url,
+                "OW_DISTRIBUTOR_PIN_NODE_ID": str(uuid.uuid4()), "OW_DISTRIBUTOR_PIN_INSTANCE_ID": str(uuid.uuid4()),
+                "OW_DISTRIBUTOR_PIN_LOCK_DIR": str(root),
                 "OW_DISTRIBUTOR_DATABASE_NAME": db_name, "OW_DISTRIBUTOR_S3_ENDPOINT": os.environ["AWS_ENDPOINT_URL"],
                 "OW_DISTRIBUTOR_S3_BUCKET": buckets[0], "OW_DISTRIBUTOR_S3_REGION": "us-east-1",
                 "OW_DISTRIBUTOR_S3_ACCESS_KEY": os.environ["AWS_ACCESS_KEY_ID"],
@@ -381,6 +418,34 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
             else:
                 dist_log.flush(); dist_log.seek(0)
                 self.fail("hot resource was not served from the cache: " + dist_log.read()[-4000:])
+            if gc_context is not None:
+                request_id = str(uuid.uuid4())
+                async with storage_engine.connect() as conn:
+                    pack_keys = (await conn.execute(text("SELECT s3_key FROM ow_dedup_packs WHERE state='committed'"))).scalars().all()
+                self.assertTrue(pack_keys)
+                delete = {"request_id": request_id, "type": "archive", "path": f"mods/{mod_id}/main.zip", "token": manage_token}
+                for _ in range(150):
+                    async with public.post(public_url + "/transfer/delete", data=delete) as response:
+                        if response.status == 200:
+                            break
+                        self.assertEqual(response.status, 202, await response.text())
+                    await asyncio.sleep(.1)
+                else:
+                    self.fail("archive deletion did not finish")
+                for _ in range(150):
+                    async with storage_engine.connect() as conn:
+                        remaining = (await conn.execute(text("SELECT COUNT(*) FROM ow_dedup_packs WHERE state='committed'"))).scalar_one()
+                    if remaining == 0:
+                        break
+                    await asyncio.sleep(.1)
+                else:
+                    loader_log.flush(); loader_log.seek(0)
+                    self.fail("Loader did not reclaim archive pack: " + loader_log.read()[-4000:])
+                event = await gc_context.get_last_msg("OW_STORAGE_E2E", "ow.test.gc")
+                self.assertTrue(json.loads(event.data)["chunk_digests"])
+                for key in pack_keys:
+                    objects = await asyncio.to_thread(s3.list_objects_v2, Bucket=buckets[0], Prefix=key.decode() if isinstance(key, bytes) else key)
+                    self.assertEqual(objects.get("KeyCount", 0), 0)
             await stop(distributor)
             await stop(loader)
 

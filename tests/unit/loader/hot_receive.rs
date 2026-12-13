@@ -373,7 +373,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         socket: root.join("unused.sock"),
         source_root: source.clone(),
         file_source_root: source.clone(),
-        staging_root: staging,
+        staging_root: staging.clone(),
         database_url: url.clone(),
         database_name: db.clone(),
         s3_endpoint: config.endpoint.clone(),
@@ -446,6 +446,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         crate::loader::dedup::service::worker::Sources {
             incoming: Some(incoming),
             hot: Some(receiver.clone()),
+            gc: None,
         },
         tokio_util::sync::CancellationToken::new(),
     ));
@@ -654,6 +655,11 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         &format!("{main_bucket}/{prefix}"),
         &config.region,
         3000,
+        crate::distributor::dedup::catalog::PinOwner::acquire(
+            &staging,
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        )?,
     )
     .await?;
     let archive = catalog

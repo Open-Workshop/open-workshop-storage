@@ -40,6 +40,7 @@ use crate::{
 
 mod api;
 mod callback;
+mod gc;
 pub mod hot_admission;
 mod hot_public;
 pub mod hot_queue_config;
@@ -103,6 +104,11 @@ pub async fn run(
     settings: Settings,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
+    let gc_settings = gc::Settings::from_env()?;
+    let gc_notifier = match &gc_settings {
+        Some(settings) => Some(Arc::new(settings.connect().await?)),
+        None => None,
+    };
     let tasks = tokio_util::task::TaskTracker::new();
     let metrics_interval = metrics_snapshot_interval(
         std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
@@ -401,6 +407,7 @@ pub async fn run(
                 worker::Sources {
                     incoming: incoming.clone(),
                     hot: hot.clone(),
+                    gc: None,
                 },
                 shutdown.clone(),
             )
@@ -422,6 +429,14 @@ pub async fn run(
                 worker::Sources {
                     incoming: incoming.clone(),
                     hot: hot.clone(),
+                    gc: gc_settings.as_ref().zip(gc_notifier.as_ref()).map(
+                        |(settings, notifier)| worker::Gc {
+                            notifier: notifier.clone(),
+                            interval: settings.interval,
+                            batch_size: settings.batch_size,
+                            scan_batch_size: settings.scan_batch_size,
+                        },
+                    ),
                 },
                 shutdown.clone(),
             )

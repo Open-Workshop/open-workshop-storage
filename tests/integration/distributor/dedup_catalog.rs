@@ -22,15 +22,31 @@ use object_store::{
     aws::AmazonS3Builder, memory::InMemory, path::Path as ObjectPath, prefix::PrefixStore,
     ObjectStore, ObjectStoreExt,
 };
-use open_workshop_storage::distributor::dedup::{catalog::Catalog, plan, stream};
+use open_workshop_storage::distributor::dedup::{
+    catalog::{Catalog, PinOwner},
+    plan, stream,
+};
 use open_workshop_storage::loader::dedup::{
-    commit::{commit_archive, delete_archive_metadata, IngestMetrics},
+    commit::{
+        collect_unreferenced_pack, commit_archive, delete_archive_metadata, ChunkDeletionNotice,
+        ChunkDeletionNotifier, GcOutcome, IngestMetrics,
+    },
     queue::Queue,
     staging::Staging,
 };
 use open_workshop_storage::shared::dedup_format::{
     prepare_file, ArchiveFile, ArchiveManifest, ArchiveSymlink, ChunkParams,
 };
+
+struct TestNotifier(AtomicUsize);
+#[async_trait::async_trait]
+impl ChunkDeletionNotifier for TestNotifier {
+    async fn publish(&self, _notice: ChunkDeletionNotice) -> anyhow::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+use std::os::unix::fs::PermissionsExt;
 
 /// Opt-in: use a database dedicated to this test, never a production catalog.
 #[tokio::test]
@@ -86,6 +102,10 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let mut worker = queue
         .worker_for_storage("http://127.0.0.1:3900", &bucket_identity, &region)
         .await?;
+    let root = std::env::temp_dir().join(format!("ow-reader-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    let new_owner = || PinOwner::acquire(&root, uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let catalog = Catalog::connect(
         &url,
         &database,
@@ -93,6 +113,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &bucket_identity,
         &region,
         3000,
+        new_owner()?,
     )
     .await?;
     assert!(Catalog::connect(
@@ -102,11 +123,10 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         "wrong-bucket",
         "garage",
         3000,
+        new_owner()?,
     )
     .await
     .is_err());
-    let root = std::env::temp_dir().join(format!("ow-reader-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root)?;
     let source = format!(
         "An archive in the new shared storage format: {}",
         uuid::Uuid::new_v4()
@@ -192,6 +212,92 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         1024 * 1024,
         1024 * 1024,
     )?;
+    let another_reader = catalog.archive(&key).await?.expect("parallel reader");
+    let pack_id: Vec<u8> = sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks LIMIT 1")
+        .fetch_one(&db)
+        .await?;
+    let node = uuid::Uuid::new_v4();
+    let instance = uuid::Uuid::new_v4();
+    let mut stale_owner = node.as_bytes().to_vec();
+    stale_owner.extend_from_slice(instance.as_bytes());
+    let held = PinOwner::acquire(&root, node, instance)?;
+    assert!(
+        PinOwner::acquire(&root, node, instance).is_err(),
+        "live instance must keep its exclusive lock"
+    );
+    let stale_reader = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO ow_dedup_pack_read_pins(reader_id,pack_id,owner_id) VALUES (?,?,?)")
+        .bind(stale_reader.as_bytes().to_vec())
+        .bind(&pack_id)
+        .bind(&stale_owner)
+        .execute(&db)
+        .await?;
+    drop(held);
+    let recovered_owner = PinOwner::acquire(&root, node, instance)?;
+    let recovered = Catalog::connect(
+        &url,
+        &database,
+        "http://127.0.0.1:3900",
+        &bucket_identity,
+        &region,
+        3000,
+        recovered_owner.clone(),
+    )
+    .await?;
+    let stale_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE reader_id=?")
+            .bind(stale_reader.as_bytes().to_vec())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        stale_count, 0,
+        "restart should release this instance's stale pins"
+    );
+    assert!(
+        Catalog::connect(
+            &url,
+            &database,
+            "http://127.0.0.1:3900",
+            &bucket_identity,
+            &region,
+            3000,
+            recovered_owner
+        )
+        .await
+        .is_err(),
+        "rebinding a live owner must never erase active pins"
+    );
+    drop(recovered);
+    let pins: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+            .bind(&pack_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(pins, 2, "parallel readers must both pin the pack");
+    let resolved_chunk_count = resolved.chunks.len();
+    let resolved_location = resolved
+        .chunks
+        .values()
+        .next()
+        .expect("chunk location")
+        .location
+        .clone();
+    drop(another_reader);
+    drop(resolved);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+                    .bind(&pack_id)
+                    .fetch_one(&db)
+                    .await?;
+            if count == 0 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     let allowed = Arc::new(AtomicBool::new(false));
     let visible = Arc::new(AtomicBool::new(false));
     let access_flag = allowed.clone();
@@ -304,11 +410,45 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         .to_str()?
         .contains("filename*=UTF-8''%D0%9C%D0%BE%D0%B4.tar.zst"));
     let _ = common::response_bytes(unicode).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+                    .bind(&pack_id)
+                    .fetch_one(&db)
+                    .await?;
+            if count == 0 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     let response = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
+    let pins: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+            .bind(&pack_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(pins, 1, "streaming response must retain the pack pin");
     let busy = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     let full = common::response_bytes(response).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+                    .bind(&pack_id)
+                    .fetch_one(&db)
+                    .await?;
+            if count == 0 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     let decoded = zstd::stream::decode_all(Cursor::new(full.clone()))?;
     let mut downloaded = tar::Archive::new(Cursor::new(decoded));
     let mut entries = downloaded.entries()?;
@@ -328,12 +468,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         Some(b"test.txt".as_slice())
     );
     assert!(link.header().entry_type().is_symlink());
-    let location = &resolved
-        .chunks
-        .values()
-        .next()
-        .expect("chunk location")
-        .location;
+    let location = &resolved_location;
     let pack_path = ObjectPath::from(location.pack_key.clone());
     let original_pack = store.get(&pack_path).await?.bytes().await?;
     let mut damaged_pack = original_pack.to_vec();
@@ -420,6 +555,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &bucket_identity,
         &region,
         3000,
+        new_owner()?,
     )
     .await?;
     let credentials = s3::creds::Credentials::new(Some("test"), Some("test"), None, None, None)?;
@@ -465,18 +601,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         assert_eq!(common::response_bytes(response).await, full);
     }
     anyhow::ensure!(
-        resolved.chunks.len() == 1,
+        resolved_chunk_count == 1,
         "test archive must use a single chunk"
     );
-    let chunk = resolved
-        .chunks
-        .values()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing chunk"))?;
     let hot_source = SourceRange {
-        object_key: chunk.location.pack_key.clone(),
-        offset: chunk.location.offset,
-        length: u64::from(chunk.location.stored_size),
+        object_key: resolved_location.pack_key.clone(),
+        offset: resolved_location.offset,
+        length: u64::from(resolved_location.stored_size),
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -502,7 +633,38 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     assert_eq!(common::response_bytes(response).await, full);
     store.put(&cold_key, cold_bytes.into()).await?;
 
+    let active_download = common::call(&app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(active_download.status(), StatusCode::OK);
     assert!(delete_archive_metadata(&mut worker, &key).await?);
+    let notifier = TestNotifier(AtomicUsize::new(0));
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 100).await?,
+        GcOutcome::Idle
+    );
+    assert_eq!(common::response_bytes(active_download).await, full);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
+                    .bind(&pack_id)
+                    .fetch_one(&db)
+                    .await?;
+            if count == 0 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let candidates: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_gc_queue WHERE pack_id=?")
+            .bind(&pack_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        candidates, 1,
+        "last archive reference must schedule the pack for future cleanup"
+    );
     assert!(reader.catalog.archive(&key).await?.is_none());
     let compressed =
         stream::body_with_integrity(plan, store.clone(), None, None, reader.integrity.clone())
@@ -519,6 +681,15 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let mut bytes = Vec::new();
     member.read_to_end(&mut bytes)?;
     assert_eq!(bytes, source);
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 100).await?,
+        GcOutcome::Progress
+    );
+    assert_eq!(
+        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 100).await?,
+        GcOutcome::Deleted
+    );
+    assert_eq!(notifier.0.load(Ordering::SeqCst), 1);
     // Whole files use immutable S3 objects and become visible only after
     // verification and publication of their database version.
     let whole_key = format!("resource/mods/42/{}.webp", uuid::Uuid::new_v4());
@@ -765,6 +936,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     assert!(store.get(&ObjectPath::from(object.key)).await.is_err());
     worker.shutdown().await?;
     drop(spool);
-    std::fs::remove_dir(&root)?;
+    std::fs::remove_dir_all(&root)?;
     Ok(())
 }

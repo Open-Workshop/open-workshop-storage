@@ -468,7 +468,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         socket: root.join("unused.sock"),
         source_root: sources.clone(),
         file_source_root: sources.clone(),
-        staging_root: staging,
+        staging_root: staging.clone(),
         database_url: url.clone(),
         database_name: name.clone(),
         s3_endpoint: endpoint.clone(),
@@ -534,6 +534,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
+            gc: None,
         },
         shutdown.clone(),
     ));
@@ -595,6 +596,11 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         &format!("{bucket_name}/{prefix}"),
         &region,
         3000,
+        crate::distributor::dedup::catalog::PinOwner::acquire(
+            &staging,
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        )?,
     )
     .await?;
     let archive = catalog
@@ -984,6 +990,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
+            gc: None,
         },
         forced_shutdown,
     ));
@@ -1060,6 +1067,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
+            gc: None,
         },
         restarted_shutdown.clone(),
     ));

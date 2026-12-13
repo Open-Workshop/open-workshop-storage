@@ -112,6 +112,14 @@ async fn pause_or_shutdown(delay: Duration, shutdown: &CancellationToken) {
 pub(super) struct Sources {
     pub incoming: Option<Arc<incoming::Incoming>>,
     pub hot: Option<Arc<hot_receive::HotReceiver>>,
+    pub gc: Option<Gc>,
+}
+
+pub(super) struct Gc {
+    pub notifier: Arc<super::gc::Notifier>,
+    pub interval: Duration,
+    pub batch_size: u32,
+    pub scan_batch_size: u32,
 }
 
 pub(super) async fn worker_loop(
@@ -123,12 +131,13 @@ pub(super) async fn worker_loop(
     sources: Sources,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let Sources { incoming, hot } = sources;
+    let Sources { incoming, hot, gc } = sources;
     let lane = worker.lane();
     let handles_archives = lane != crate::loader::dedup::queue::WorkerLane::Resources;
     let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
     let mut next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
     let mut next_recovery = Instant::now();
+    let mut next_gc = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
     let mut uploads = small_uploads::Uploads::new();
     let upload_memory = Arc::new(tokio::sync::Semaphore::new(
@@ -264,6 +273,52 @@ pub(super) async fn worker_loop(
             }
             pending_bytes = 0;
             pending_manifest_memory = 0;
+            if let Some(gc) = &gc {
+                if Instant::now() >= next_gc && !shutdown.is_cancelled() {
+                    match crate::loader::dedup::commit::collect_unreferenced_pack(
+                        &mut worker,
+                        store.as_ref(),
+                        gc.notifier.as_ref(),
+                        gc.batch_size,
+                    )
+                    .await
+                    {
+                        Ok(crate::loader::dedup::commit::GcOutcome::Progress) => {
+                            // Claim queued work again before processing the next batch.
+                            next_gc = Instant::now();
+                            continue;
+                        }
+                        Ok(
+                            crate::loader::dedup::commit::GcOutcome::Idle
+                            | crate::loader::dedup::commit::GcOutcome::AwaitingS3,
+                        ) => {
+                            match crate::loader::dedup::commit::scan_unreferenced_packs(
+                                &mut worker,
+                                gc.scan_batch_size,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    next_gc = Instant::now();
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "pack candidate scan deferred")
+                                }
+                            }
+                        }
+                        Ok(crate::loader::dedup::commit::GcOutcome::Deleted) => {
+                            tracing::info!("unreferenced pack deleted");
+                        }
+                        Ok(outcome) => {
+                            tracing::debug!(?outcome, "pack reclamation cycle");
+                        }
+                        Err(error) => tracing::warn!(%error, "pack reclamation deferred"),
+                    }
+                    next_gc = Instant::now() + gc.interval;
+                }
+            }
             if uploads.is_empty() {
                 pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown)
                     .await;

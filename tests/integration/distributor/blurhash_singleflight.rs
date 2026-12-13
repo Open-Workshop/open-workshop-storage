@@ -59,6 +59,17 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
     anyhow::ensure!(tables == 0, "test database must be empty");
     probe.close().await;
     let root = common::temp_dir("blurhash-singleflight");
+    std::fs::set_permissions(
+        root.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let owner = || {
+        open_workshop_storage::distributor::dedup::catalog::PinOwner::acquire(
+            root.path(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        )
+    };
     let image = root.path().join("image.png");
     common::write_png(&image, 6, 4, [128, 64, 32]);
     let image = Arc::new(std::fs::read(image)?);
@@ -113,7 +124,16 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
     let mut worker = queue
         .worker_for_storage(&server.base_url, "test", "test")
         .await?;
-    let catalog = Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000).await?;
+    let catalog = Catalog::connect(
+        &url,
+        &database,
+        &server.base_url,
+        "test",
+        "test",
+        3000,
+        owner()?,
+    )
+    .await?;
     let key = format!("resource/mods/42/{}.png", uuid::Uuid::new_v4());
     let id = queue
         .enqueue_file(
@@ -178,8 +198,16 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         }
         let state = common::test_state_with_config(config);
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
-                .await?,
+            catalog: Catalog::connect(
+                &url,
+                &database,
+                &server.base_url,
+                "test",
+                "test",
+                3000,
+                owner()?,
+            )
+            .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),
@@ -299,8 +327,16 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         config.blurhash_redis_url = Some(shared_redis_url);
         config.redis_prefix = format!("ow-blurhash-test-{}", uuid::Uuid::new_v4());
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
-                .await?,
+            catalog: Catalog::connect(
+                &url,
+                &database,
+                &server.base_url,
+                "test",
+                "test",
+                3000,
+                owner()?,
+            )
+            .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),

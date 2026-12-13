@@ -11,7 +11,7 @@ pub(crate) async fn reconcile_interrupted_intents(
         anyhow::bail!("intent reconciliation batch size must be nonzero");
     }
     worker.assert_lock().await?;
-    let rows = sqlx::query("SELECT id FROM ow_dedup_operation_intents WHERE phase='reserved' ORDER BY created_at,id LIMIT ?")
+    let rows = sqlx::query("SELECT id FROM ow_dedup_operation_intents i WHERE phase='reserved' AND NOT EXISTS (SELECT 1 FROM ow_dedup_pack_gc_tasks g WHERE g.intent_id=i.id) ORDER BY created_at,id LIMIT ?")
         .bind(limit).fetch_all(&mut *worker.connection).await?;
     let mut resolved = 0;
     for row in rows {

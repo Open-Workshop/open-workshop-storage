@@ -125,7 +125,7 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                     "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "5242880",
                     "OW_DEDUP_S3_TIMEOUT_SECONDS": "5", "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "3",
                     "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1", "OW_DEDUP_WORKER_RETRY_SECONDS": "30",
-                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0",
+                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0", "OW_DEDUP_GC_ENABLED": "0",
                     "OW_DEDUP_MANAGER_CALLBACKS": "0", "OW_DEDUP_S3_VERIFY_MODE": "readback", "RUST_LOG": "warn"})
                 with open(root / "loader.log", "w+") as log:
                     def start():

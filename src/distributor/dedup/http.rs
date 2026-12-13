@@ -8,6 +8,7 @@ use axum::{
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::distributor::{
@@ -195,6 +196,7 @@ pub async fn download(
     // popular. Full downloads are counted once per distinct catalog chunk.
     let observe_hot = method == Method::GET && !headers.contains_key(header::RANGE);
     let planning_hot = hot_cache.clone();
+    let pin_packs = method == Method::GET;
     // Keep the slot even if the client disconnects while a non-cancellable
     // blocking metadata task is still running. This prevents abandoned tasks
     // from bypassing the reader's concurrency limit.
@@ -203,25 +205,27 @@ pub async fn download(
         let resolved = match crate::shared::telemetry::operation(
             "Storage: resolve archive catalog",
             vec![],
-            planning_reader.catalog.archive(&object_key),
+            planning_reader
+                .catalog
+                .archive_for_response(&object_key, pin_packs),
         )
         .await?
         {
             Some(archive) => archive,
             None => return Ok::<_, anyhow::Error>(None),
         };
+        let super::catalog::ResolvedArchive {
+            manifest,
+            chunks,
+            pack_guard,
+        } = resolved;
         let max_range_bytes = planning_reader.max_range_bytes;
         let plan_budget_bytes = planning_reader.plan_budget_bytes;
         let (result, permit) = tokio::task::spawn_blocking(move || {
-            let result = plan::build(
-                &resolved.manifest,
-                &resolved.chunks,
-                max_range_bytes,
-                plan_budget_bytes,
-            );
+            let result = plan::build(&manifest, &chunks, max_range_bytes, plan_budget_bytes);
             if result.is_ok() && observe_hot {
                 if let Some(cache) = planning_hot {
-                    for chunk in resolved.chunks.values() {
+                    for chunk in chunks.values() {
                         cache.observe(super::hot_pack::SourceRange {
                             object_key: chunk.location.pack_key.clone(),
                             offset: chunk.location.offset,
@@ -233,9 +237,9 @@ pub async fn download(
             (result, permit)
         })
         .await?;
-        Ok(Some((result?, permit)))
+        Ok(Some((result?, permit, pack_guard)))
     };
-    let (plan, permit) =
+    let (plan, permit, pack_guard) =
         match crate::shared::telemetry::spawn_with_context(&state.archive_tasks, prepare).await {
             Ok(Ok(Some(value))) => value,
             Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "File not found"),
@@ -299,20 +303,25 @@ pub async fn download(
     };
     response = response.header(header::CONTENT_LENGTH, plan.compressed_bytes.to_string());
     let body = if method == Method::HEAD {
+        drop(pack_guard);
         Body::empty()
     } else {
         let hot = match hot_cache {
             Some(cache) => Some(cache.read_context().await),
             None => None,
         };
-        super::lookahead::body(
+        let body = super::lookahead::body(
             plan,
             reader.store.clone(),
             hot,
             Some(permit),
             reader.integrity.clone(),
             reader.lookahead.clone(),
-        )
+        );
+        Body::from_stream(body.into_data_stream().map(move |result| {
+            let _keep_guard = &pack_guard;
+            result
+        }))
     };
     response
         .body(body)

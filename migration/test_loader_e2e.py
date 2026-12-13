@@ -111,7 +111,7 @@ class LoaderEndToEnd(unittest.TestCase):
                     "OW_DEDUP_S3_TIMEOUT_SECONDS": "60",
                     "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "3",
                     "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1",
-                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0",
+                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_GC_ENABLED": "0",
                     "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0",
                     "OW_DEDUP_MANAGER_CALLBACKS": "0",
                     "OW_DEDUP_S3_VERIFY_MODE": os.environ.get("OW_E2E_VERIFY_MODE", "readback"),

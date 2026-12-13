@@ -276,27 +276,35 @@ reservation. Such an outcome needs further reconciliation; it is logged with
 the pack identifier. Verified packs remain uploaded but unpublished until all
 packs and the archive metadata commit together.
 Old unreferenced pending packs are cleaned after a grace period; archive
-replacement and deletion update references transactionally and retain published
-packs until a reader-safe deletion protocol exists. See `migration/README.md` for the
+replacement and deletion update references transactionally. See `migration/README.md` for the
 separate whole-file format and migration clients. S3 durability is not a
 substitute for a tested independent backup of object data and the MySQL index;
 before removing originals, establish and test recovery of both together.
 
-Published archive chunks are not physically deleted yet. The future deletion
-path must durably record its intention, publish it through NATS before deleting,
-and recheck references because the chunk can become needed again. Receivers
-must also check the database; no acknowledgement from consuming services is
-required. Publication must be retryable after a crash or broker outage. Since
-multiple chunks share a pack and readers may already have resolved it, pack
-removal also needs an explicit protocol protecting in-flight reads. Once S3
-confirms deletion, Loader can commit the final database state. None of these
-future chunk-deletion or NATS steps is implemented by resource deletion above.
+Published packs are reclaimed by archive workers only when all their chunks
+have zero references. The worker reserves the pack against writers, checks
+active Distributor pins, stores a durable intention and publishes chunk IDs in
+bounded batches to an existing NATS JetStream stream. A persisted broker ACK is
+required, not consumer ACKs; consumers recheck the database and events may be
+delivered more than once. Normal queued work takes priority between batches.
+Only after all notices are published does Loader delete the S3 object; only
+after S3 confirms deletion are the chunk and pack records removed. If a DELETE
+has an uncertain outcome, the reservation is retained and Loader checks the
+object; it does not issue overlapping deletions. If the object remains and the
+outcome cannot be established, manual reconciliation may be required.
+
+GC must be explicitly configured. Enable it only once all Distributor
+instances use read pins and the bucket has been independently verified to be
+unversioned: a delete marker on a versioned bucket does not reclaim old data.
+The operator must create a JetStream stream covering the configured subject,
+and grant the Loader permission to publish to it. See `config/dedup-loader.env.example`.
 
 When a chunk loses its final reference, its pack is enqueued in
 `ow_dedup_pack_gc_queue` in the same transaction. This is only a candidate:
 chunks may be reused later and the eventual cleanup must recheck references and
-reader pins while holding the appropriate pack lock. Existing orphaned packs
-from before this queue was introduced are not automatically discovered yet.
+reader pins while holding the appropriate pack lock. A resumable one-time scan
+finds orphaned packs that predate this queue, in batches configured by
+`OW_DEDUP_GC_SCAN_BATCH_SIZE`; it yields between batches to normal work.
 
 ZIP symbolic links are stored as raw link-target bytes and metadata, without
 following them. Such archives use manifest version 2; a future reader must

@@ -300,14 +300,20 @@ impl Queue {
         // checked under the pack row lock before any physical S3 deletion.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_pack_read_pins (\
-            reader_id BINARY(16) NOT NULL, pack_id BINARY(16) NOT NULL,\
+            reader_id BINARY(16) NOT NULL, pack_id BINARY(16) NOT NULL, owner_id BINARY(32) NULL,\
             created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
-            PRIMARY KEY(reader_id,pack_id), KEY by_pack(pack_id),\
+            PRIMARY KEY(reader_id,pack_id), KEY by_pack(pack_id), KEY by_owner(owner_id),\
             FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
         .await?;
+        let pin_owner: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_pack_read_pins' AND column_name='owner_id'")
+            .fetch_one(&pool).await?;
+        if pin_owner == 0 {
+            sqlx::query("ALTER TABLE ow_dedup_pack_read_pins ADD COLUMN owner_id BINARY(32) NULL, ADD KEY by_owner(owner_id)")
+                .execute(&pool).await?;
+        }
         // A zero-reference transition schedules the containing pack without
         // repeatedly scanning the full chunk catalog.
         sqlx::query(
@@ -317,6 +323,30 @@ impl Queue {
             KEY by_queued_at(queued_at),\
             FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
             ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // A task is an intention, not evidence that the S3 object was deleted.
+        // Its pack reservation remains durable until deletion is confirmed.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_pack_gc_tasks (\
+            pack_id BINARY(16) PRIMARY KEY, intent_id BINARY(16) NOT NULL UNIQUE,\
+            s3_key VARBINARY(512) NOT NULL, cursor_digest BINARY(32) NULL,\
+            phase ENUM('notifying','ready','delete_pending','confirmed') NOT NULL,\
+            updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),\
+            KEY by_update(updated_at),\
+            FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id),\
+            FOREIGN KEY(intent_id) REFERENCES ow_dedup_operation_intents(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // A durable, incremental one-time scan discovers old orphan packs that
+        // predate the zero-reference candidate queue.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_pack_gc_scan (id TINYINT PRIMARY KEY,last_pack BINARY(16) NULL,finished BOOLEAN NOT NULL) ENGINE=InnoDB")
+            .execute(&pool).await?;
+        sqlx::query(
+            "INSERT IGNORE INTO ow_dedup_pack_gc_scan(id,last_pack,finished) VALUES (1,NULL,FALSE)",
         )
         .execute(&pool)
         .await?;

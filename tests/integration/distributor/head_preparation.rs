@@ -72,6 +72,11 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
     let worker = queue
         .worker_for_storage("http://127.0.0.1:3900", "head-test", "test")
         .await?;
+    let pins = common::temp_dir("head-pins");
+    std::fs::set_permissions(
+        pins.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
     let catalog = Catalog::connect(
         &url,
         &database,
@@ -79,6 +84,11 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         "head-test",
         "test",
         chunk_lookup_batch,
+        open_workshop_storage::distributor::dedup::catalog::PinOwner::acquire(
+            pins.path(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        )?,
     )
     .await?;
     let id = uuid::Uuid::new_v4();

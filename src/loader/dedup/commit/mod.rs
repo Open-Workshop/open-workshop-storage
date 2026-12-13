@@ -18,6 +18,7 @@ const LOOKUP_BATCH: usize = 300;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 mod batch;
 mod delete;
+mod gc;
 mod move_archive;
 mod pack;
 mod reconcile;
@@ -27,6 +28,10 @@ mod single;
 pub use batch::commit_batch;
 use delete::decrement_manifest_refs;
 pub use delete::{commit_delete, delete_archive_metadata};
+pub use gc::{
+    collect_unreferenced_pack, scan_unreferenced_packs, ChunkDeletionNotice, ChunkDeletionNotifier,
+    GcOutcome,
+};
 pub use move_archive::commit_archive_move;
 pub use pack::cleanup_abandoned_packs;
 #[cfg(test)]

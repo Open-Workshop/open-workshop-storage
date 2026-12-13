@@ -1,6 +1,15 @@
-//! Read-only catalog access for the Distributor. No schema or state mutations.
+//! Catalog reads and durable, narrowly scoped pack-read pins for Distributor.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    os::unix::fs::PermissionsExt,
+    path::Path as FsPath,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use object_store::path::Path;
 use sqlx::{mysql::MySqlPoolOptions, Acquire, MySql, MySqlPool, QueryBuilder, Row};
@@ -18,6 +27,49 @@ const MAX_CHUNK_OCCURRENCES: usize = 1_000_000;
 pub struct Catalog {
     pool: MySqlPool,
     chunk_lookup_batch: usize,
+    owner: Arc<PinOwner>,
+}
+
+/// A stable operator-assigned node and instance identity with an exclusive
+/// lock on local, persistent storage. Do not reuse node IDs on other hosts.
+pub struct PinOwner {
+    id: [u8; 32],
+    _lock: File,
+    bound: AtomicBool,
+}
+
+impl PinOwner {
+    pub fn acquire(
+        directory: &FsPath,
+        node: uuid::Uuid,
+        instance: uuid::Uuid,
+    ) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(
+            !node.is_nil() && !instance.is_nil(),
+            "pin identities must be nonzero UUIDs"
+        );
+        let metadata = std::fs::symlink_metadata(directory)?;
+        anyhow::ensure!(
+            metadata.file_type().is_dir() && metadata.permissions().mode() & 0o077 == 0,
+            "read pin lock directory must be a private directory"
+        );
+        let path = directory.join(format!("ow-distributor-{node}-{instance}.lock"));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let mut id = [0; 32];
+        id[..16].copy_from_slice(node.as_bytes());
+        id[16..].copy_from_slice(instance.as_bytes());
+        Ok(Arc::new(Self {
+            id,
+            _lock: lock,
+            bound: AtomicBool::new(false),
+        }))
+    }
 }
 
 /// A live, immutable whole-file version. Physical keys are internal and must
@@ -33,6 +85,36 @@ pub struct WholeObject {
 pub struct ResolvedArchive {
     pub manifest: ArchiveManifest,
     pub chunks: HashMap<ChunkId, StoredChunk>,
+    /// Persistent pins survive a dropped database session; unconfirmed pins
+    /// must never be treated as permission to delete their packs.
+    pub pack_guard: Option<PackReadPin>,
+}
+
+pub struct PackReadPin {
+    pool: MySqlPool,
+    reader_id: [u8; 16],
+    _owner: Arc<PinOwner>,
+}
+
+impl Drop for PackReadPin {
+    fn drop(&mut self) {
+        let pool = self.pool.clone();
+        let reader_id = self.reader_id;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) =
+                    sqlx::query("DELETE FROM ow_dedup_pack_read_pins WHERE reader_id=?")
+                        .bind(reader_id.to_vec())
+                        .execute(&pool)
+                        .await
+                {
+                    tracing::warn!(%error, "pack read pin release failed; pins retained");
+                }
+            });
+        } else {
+            tracing::warn!("pack read pins retained because no runtime is available");
+        }
+    }
 }
 
 impl Catalog {
@@ -45,6 +127,7 @@ impl Catalog {
         bucket_and_prefix: &str,
         region: &str,
         chunk_lookup_batch: usize,
+        owner: Arc<PinOwner>,
     ) -> anyhow::Result<Self> {
         if !(1..=MAX_CHUNK_LOOKUP_BATCH).contains(&chunk_lookup_batch) {
             anyhow::bail!("invalid chunk lookup batch size");
@@ -59,6 +142,14 @@ impl Catalog {
         }
         let pool = MySqlPoolOptions::new()
             .max_connections(8)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
         let actual: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
@@ -81,9 +172,29 @@ impl Catalog {
         {
             anyhow::bail!("dedup database is bound to a different S3 storage identity");
         }
+        // Verify narrow pin-table permissions at startup without modifying
+        // rows. A read-only catalog account cannot safely participate in GC.
+        let mut permissions = pool.begin().await?;
+        sqlx::query("INSERT INTO ow_dedup_pack_read_pins(reader_id,pack_id) SELECT id,id FROM ow_dedup_packs WHERE 1=0")
+            .execute(&mut *permissions).await?;
+        sqlx::query("DELETE FROM ow_dedup_pack_read_pins WHERE 1=0")
+            .execute(&mut *permissions)
+            .await?;
+        permissions.rollback().await?;
+        // The local lock proves that the previous process for this specific
+        // node+instance is gone. Keep its lock alive with every streaming pin.
+        anyhow::ensure!(
+            !owner.bound.swap(true, Ordering::AcqRel),
+            "pin owner already bound to a catalog"
+        );
+        sqlx::query("DELETE FROM ow_dedup_pack_read_pins WHERE owner_id=?")
+            .bind(owner.id.to_vec())
+            .execute(&pool)
+            .await?;
         Ok(Self {
             pool,
             chunk_lookup_batch,
+            owner,
         })
     }
 
@@ -147,10 +258,17 @@ impl Catalog {
         Ok(objects)
     }
 
-    /// Resolve one immutable snapshot. The current writer retains committed
-    /// packs and zero-reference chunks after replacement/deletion; until a
-    /// separate reader-safe reclamation protocol exists, they stay readable.
+    /// Resolve an immutable snapshot and pin all packs until the response ends.
     pub async fn archive(&self, object_key: &str) -> anyhow::Result<Option<ResolvedArchive>> {
+        self.archive_for_response(object_key, true).await
+    }
+
+    /// HEAD only needs metadata and never reads the pack body.
+    pub async fn archive_for_response(
+        &self,
+        object_key: &str,
+        pin_packs: bool,
+    ) -> anyhow::Result<Option<ResolvedArchive>> {
         if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
             anyhow::bail!("invalid archive key");
         }
@@ -206,14 +324,20 @@ impl Catalog {
         }
         let ids: Vec<_> = ids.into_iter().collect();
         let mut chunks = HashMap::with_capacity(ids.len());
+        let mut pack_ids = HashSet::<Vec<u8>>::new();
         for batch in ids.chunks(self.chunk_lookup_batch) {
-            let mut query: QueryBuilder<MySql> = QueryBuilder::new("SELECT c.digest,c.plain_bytes,c.pack_offset,c.stored_bytes,p.s3_key,p.stored_bytes AS pack_bytes FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id WHERE p.state='committed' AND c.digest IN (");
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new("SELECT c.digest,c.plain_bytes,c.pack_offset,c.stored_bytes,p.id AS pack_id,p.s3_key,p.stored_bytes AS pack_bytes FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id WHERE p.state='committed' AND c.digest IN (");
             let mut separated = query.separated(",");
             for id in batch {
                 separated.push_bind(id.0.to_vec());
             }
             separated.push_unseparated(")");
             for row in query.build().fetch_all(&mut *tx).await? {
+                let pack_id: Vec<u8> = row.try_get("pack_id")?;
+                if pack_id.len() != 16 {
+                    anyhow::bail!("invalid pack identifier");
+                }
+                pack_ids.insert(pack_id);
                 let digest: Vec<u8> = row.try_get("digest")?;
                 let id = ChunkId(
                     digest
@@ -252,6 +376,76 @@ impl Catalog {
             anyhow::bail!("archive references missing or unpublished chunks");
         }
         tx.commit().await?;
-        Ok(Some(ResolvedArchive { manifest, chunks }))
+        drop(connection);
+        if !pin_packs {
+            return Ok(Some(ResolvedArchive {
+                manifest,
+                chunks,
+                pack_guard: None,
+            }));
+        }
+        // Lock in a fresh READ COMMITTED transaction: a pack retired between
+        // snapshot resolution and lock acquisition must never be served.
+        let mut pack_guard = self.pool.begin().await?;
+        let mut pack_ids: Vec<_> = pack_ids.into_iter().collect();
+        pack_ids.sort_unstable();
+        for batch in pack_ids.chunks(self.chunk_lookup_batch) {
+            let mut query: QueryBuilder<MySql> =
+                QueryBuilder::new("SELECT id,state FROM ow_dedup_packs WHERE id IN (");
+            let mut separated = query.separated(",");
+            for id in batch {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(") ORDER BY id FOR SHARE");
+            let rows = query.build().fetch_all(&mut *pack_guard).await?;
+            if rows.len() != batch.len()
+                || rows.iter().any(|row| {
+                    !matches!(
+                        row.try_get::<String, _>("state").as_deref(),
+                        Ok("committed")
+                    )
+                })
+            {
+                anyhow::bail!("archive pack changed during planning; retry");
+            }
+            // GC holds an exclusive lock on these same pack rows when it
+            // installs an intent. Do not start a read after that intent.
+            let mut query: QueryBuilder<MySql> =
+                QueryBuilder::new("SELECT COUNT(*) FROM ow_dedup_pack_gc_tasks WHERE pack_id IN (");
+            let mut values = query.separated(",");
+            for id in batch {
+                values.push_bind(id);
+            }
+            values.push_unseparated(")");
+            let deleting: i64 = query
+                .build_query_scalar()
+                .fetch_one(&mut *pack_guard)
+                .await?;
+            if deleting != 0 {
+                anyhow::bail!("archive pack has a pending deletion; retry");
+            }
+        }
+        let reader_id = *uuid::Uuid::new_v4().as_bytes();
+        for batch in pack_ids.chunks(self.chunk_lookup_batch) {
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+                "INSERT INTO ow_dedup_pack_read_pins (reader_id,pack_id,owner_id) ",
+            );
+            query.push_values(batch, |mut row, pack_id| {
+                row.push_bind(reader_id.to_vec())
+                    .push_bind(pack_id)
+                    .push_bind(self.owner.id.to_vec());
+            });
+            query.build().execute(&mut *pack_guard).await?;
+        }
+        pack_guard.commit().await?;
+        Ok(Some(ResolvedArchive {
+            manifest,
+            chunks,
+            pack_guard: Some(PackReadPin {
+                pool: self.pool.clone(),
+                reader_id,
+                _owner: self.owner.clone(),
+            }),
+        }))
     }
 }

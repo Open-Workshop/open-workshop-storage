@@ -10,7 +10,10 @@ use object_store::{
 use tokio::sync::Semaphore;
 
 use crate::distributor::dedup::{
-    catalog::Catalog, hot_cache::HotHandle, hot_settings::HotSettings, integrity::IntegrityPolicy,
+    catalog::{Catalog, PinOwner},
+    hot_cache::HotHandle,
+    hot_settings::HotSettings,
+    integrity::IntegrityPolicy,
     signed::SignedUrls,
 };
 
@@ -134,6 +137,10 @@ impl Reader {
         } else {
             format!("{bucket}/{prefix}")
         };
+        let pin_node = uuid::Uuid::parse_str(&required("OW_DISTRIBUTOR_PIN_NODE_ID")?)?;
+        let pin_instance = uuid::Uuid::parse_str(&required("OW_DISTRIBUTOR_PIN_INSTANCE_ID")?)?;
+        let pin_dir = required("OW_DISTRIBUTOR_PIN_LOCK_DIR")?;
+        let pin_owner = PinOwner::acquire(std::path::Path::new(&pin_dir), pin_node, pin_instance)?;
         let catalog = Catalog::connect(
             &database_url,
             &database_name,
@@ -141,6 +148,7 @@ impl Reader {
             &bound_bucket,
             &region,
             chunk_lookup_batch,
+            pin_owner,
         )
         .await?;
         let credentials =

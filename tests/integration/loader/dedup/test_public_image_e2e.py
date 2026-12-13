@@ -287,7 +287,7 @@ class PublicImageE2E(unittest.TestCase):
                     "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1",
                     "OW_DEDUP_S3_VERIFY_MODE": "readback",
                     "OW_DEDUP_INCOMING_LIMIT_BYTES": "10485760",
-                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "1",
+                    "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "1", "OW_DEDUP_GC_ENABLED": "0",
                     "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "1",
                     "OW_DEDUP_MANAGER_CALLBACKS": "1",
                     "OW_HOT_PUBLIC_LISTEN": f"127.0.0.1:{loader_port}",
