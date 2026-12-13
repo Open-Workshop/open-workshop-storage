@@ -154,7 +154,7 @@ pub async fn run(
     } else {
         format!("{}/{}", settings.s3_bucket, settings.s3_prefix)
     };
-    let (mut worker, resource_worker) = queue
+    let (mut worker, mut resource_worker) = queue
         .workers_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
         .await?;
     let checkpoint_rows: Vec<(Vec<u8>, u64)> =
@@ -262,6 +262,10 @@ pub async fn run(
     let mut archive_children = Vec::with_capacity(settings.archive_workers);
     for _ in 0..settings.archive_workers {
         archive_children.push(queue.archive_child(&mut worker).await?);
+    }
+    let mut resource_children = Vec::with_capacity(settings.resource_workers);
+    for _ in 0..settings.resource_workers {
+        resource_children.push(queue.resource_child(&mut resource_worker).await?);
     }
     let credentials = s3::creds::Credentials::new(
         Some(&settings.s3_access_key),
@@ -395,24 +399,36 @@ pub async fn run(
     .layer(axum::middleware::from_fn(
         crate::shared::telemetry::trace_request,
     ));
-    let resources = async {
-        {
-            let worker = resource_worker;
+    let resource_gate = Arc::new(tokio::sync::RwLock::new(false));
+    let resource_futures: Vec<_> = resource_children
+        .into_iter()
+        .enumerate()
+        .map(|(index, child)| {
+            let mut per_worker = settings.clone();
+            per_worker.resource_upload_concurrency /= settings.resource_workers;
+            per_worker.resource_upload_memory_limit /= settings.resource_workers;
             worker::worker_loop(
-                worker,
+                child,
                 lookup_pool.clone(),
-                settings.clone(),
+                per_worker,
                 resource_store.clone(),
                 bucket.clone(),
                 worker::Sources {
                     incoming: incoming.clone(),
                     hot: hot.clone(),
                     gc: None,
+                    resource_gate: Some(resource_gate.clone()),
+                    resource_leader: index == 0,
                 },
                 shutdown.clone(),
             )
-            .await
-        }
+        })
+        .collect();
+    let resources = async move {
+        let result = futures_util::future::try_join_all(resource_futures).await;
+        let released = resource_worker.shutdown().await;
+        result?;
+        released
     };
     let archive_futures: Vec<_> = archive_children
         .into_iter()
@@ -437,6 +453,8 @@ pub async fn run(
                             scan_batch_size: settings.scan_batch_size,
                         },
                     ),
+                    resource_gate: None,
+                    resource_leader: false,
                 },
                 shutdown.clone(),
             )

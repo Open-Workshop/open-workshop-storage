@@ -113,6 +113,10 @@ pub(super) struct Sources {
     pub incoming: Option<Arc<incoming::Incoming>>,
     pub hot: Option<Arc<hot_receive::HotReceiver>>,
     pub gc: Option<Gc>,
+    // The gate blocks claims while the leader recovers or cleans up resources.
+    // Its initial false value prevents claims before the first recovery.
+    pub resource_gate: Option<Arc<tokio::sync::RwLock<bool>>>,
+    pub resource_leader: bool,
 }
 
 pub(super) struct Gc {
@@ -131,7 +135,13 @@ pub(super) async fn worker_loop(
     sources: Sources,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let Sources { incoming, hot, gc } = sources;
+    let Sources {
+        incoming,
+        hot,
+        gc,
+        resource_gate,
+        resource_leader,
+    } = sources;
     let lane = worker.lane();
     let handles_archives = lane != crate::loader::dedup::queue::WorkerLane::Resources;
     let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
@@ -185,17 +195,31 @@ pub(super) async fn worker_loop(
         }
         // Recovery precedes claiming work so a retried job never hides its
         // previous multipart upload by becoming running again.
-        if handles_resources && Instant::now() >= next_recovery {
-            match recover_multiparts(
-                &mut worker,
-                &bucket,
-                &settings.s3_prefix,
-                settings.cleanup_batch_size,
-            )
-            .await
-            {
+        if handles_resources && resource_leader && Instant::now() >= next_recovery {
+            let recovery = {
+                let mut gate = match &resource_gate {
+                    Some(gate) => Some(gate.write().await),
+                    None => None,
+                };
+                let result = recover_multiparts(
+                    &mut worker,
+                    &bucket,
+                    &settings.s3_prefix,
+                    settings.cleanup_batch_size,
+                )
+                .await;
+                if let Some(gate) = &mut gate {
+                    **gate = result.is_ok();
+                }
+                result
+            };
+            match recovery {
                 Ok(_) => {}
-                Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {}
+                Err(error) if error.downcast_ref::<StoragePaused>().is_some() => {
+                    pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown)
+                        .await;
+                    continue;
+                }
                 Err(error) if is_backend_failure(&error) => {
                     tracing::warn!(%error, "multipart recovery deferred");
                     pause_or_shutdown(
@@ -232,7 +256,11 @@ pub(super) async fn worker_loop(
                 }
             }
             next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
-            if handles_resources {
+            if handles_resources && resource_leader {
+                let _gate = match &resource_gate {
+                    Some(gate) => Some(gate.write().await),
+                    None => None,
+                };
                 if let Err(error) = cleanup_abandoned_files(
                     &mut worker,
                     store.as_ref(),
@@ -245,7 +273,20 @@ pub(super) async fn worker_loop(
                 }
             }
         }
-        let next = match worker.next_ordered(hot.is_some()).await {
+        let next_result = {
+            let gate = match &resource_gate {
+                Some(gate) if handles_resources => Some(gate.read().await),
+                _ => None,
+            };
+            if gate.as_deref() == Some(&false) {
+                drop(gate);
+                pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown)
+                    .await;
+                continue;
+            }
+            worker.next_ordered(hot.is_some()).await
+        };
+        let next = match next_result {
             Ok(next) => next,
             Err(error) if is_transaction_conflict(&error) => {
                 // InnoDB rolled back the entire claim; no job was started.

@@ -118,6 +118,27 @@ impl Queue {
             supervisor_id: Some(supervisor_id),
         })
     }
+
+    /// Resource children share the supervisor's lock but have independent DB connections.
+    pub(crate) async fn resource_child(&self, supervisor: &mut Worker) -> anyhow::Result<Worker> {
+        if supervisor.lane != WorkerLane::Resources || supervisor.supervisor_id.is_some() {
+            anyhow::bail!("resource supervisor does not own its lock");
+        }
+        supervisor.assert_lock_owner().await?;
+        let supervisor_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *supervisor.connection)
+            .await?;
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
+        Ok(Worker {
+            connection,
+            pool: self.pool.clone(),
+            lock_name: supervisor.lock_name.clone(),
+            secondary_lock: None,
+            lane: WorkerLane::Resources,
+            supervisor_id: Some(supervisor_id),
+        })
+    }
 }
 
 impl Worker {

@@ -24,6 +24,7 @@ class _ParallelForward(_Forward):
     release = threading.Event()
     gate = threading.Lock()
     puts = []
+    block_objects = False
 
     def handle(self):
         try:
@@ -43,7 +44,8 @@ class _ParallelForward(_Forward):
                 if not part:
                     return
                 body += part
-            if header.startswith(b"PUT ") and b"/packs/" in header.split(b"\r\n", 1)[0]:
+            target = header.split(b"\r\n", 1)[0]
+            if header.startswith(b"PUT ") and (b"/packs/" in target or (self.block_objects and b"/objects/" in target)):
                 with self.gate:
                     type(self).puts.append(header.split(b"\r\n", 1)[0])
                     self.arrived.set()
@@ -81,6 +83,7 @@ class ParallelArchives(unittest.TestCase):
         _ParallelForward.arrived.clear()
         _ParallelForward.release.clear()
         _ParallelForward.puts.clear()
+        _ParallelForward.block_objects = False
         try:
             with tempfile.TemporaryDirectory(prefix="ow-parallel-e2e-") as temp:
                 root = Path(temp)
@@ -103,8 +106,9 @@ class ParallelArchives(unittest.TestCase):
                     "OW_DEDUP_S3_SECRET_KEY": os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     "OW_DEDUP_DISK_RESERVE_BYTES": "0", "OW_DEDUP_STAGING_LIMIT_BYTES": "67108864",
                     "OW_DEDUP_STAGING_TOTAL_BYTES": "67108864", "OW_DEDUP_PACK_BYTES": "1048576",
-                    "OW_DEDUP_ARCHIVE_WORKERS": "2", "OW_DEDUP_DB_MAX_CONNECTIONS": "6",
+                    "OW_DEDUP_ARCHIVE_WORKERS": "2", "OW_DEDUP_RESOURCE_WORKERS": "4", "OW_DEDUP_DB_MAX_CONNECTIONS": "12",
                     "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "6291456",
+                    "OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY": "8", "OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES": "67108864",
                     "OW_DEDUP_S3_TIMEOUT_SECONDS": "30", "OW_DEDUP_WORKER_IDLE_SECONDS": "1",
                     "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "5", "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1",
                     "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0", "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0", "OW_DEDUP_GC_ENABLED": "0",
@@ -185,6 +189,123 @@ class ParallelArchives(unittest.TestCase):
                     else:
                         self.fail("shared archives did not complete: " + repr(states))
                     self.assertEqual(len(_ParallelForward.puts), 1, "the shared chunks were not reused")
+
+                    # Two separate resources may upload in parallel while
+                    # preserving the contents and versions of both objects.
+                    payloads = [os.urandom(16384), os.urandom(16384)]
+                    for index, content in enumerate(payloads):
+                        (root / "source" / f"resource-{index}.bin").write_bytes(content)
+                    _ParallelForward.puts.clear()
+                    _ParallelForward.arrived.clear()
+                    _ParallelForward.release.clear()
+                    _ParallelForward.block_objects = True
+                    resource_jobs = [str(uuid.uuid4()), str(uuid.uuid4())]
+                    for index, job in enumerate(resource_jobs):
+                        migrate_catalog.loader_request(sock, "POST", "/jobs/files/put", {
+                            "request_id": job, "object_key": f"resource/e2e/{job}.bin",
+                            "source": f"resource-{index}.bin",
+                            "attributes": {"content_type": "application/octet-stream"},
+                        })
+                    deadline = time.monotonic() + 20
+                    while len(_ParallelForward.puts) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertGreaterEqual(len(_ParallelForward.puts), 2, "resource PUTs did not overlap")
+                    _ParallelForward.release.set()
+                    deadline = time.monotonic() + 45
+                    while time.monotonic() < deadline:
+                        states = [migrate_catalog.loader_request(sock, "GET", "/jobs/" + job)["status"] for job in resource_jobs]
+                        if states == ["complete", "complete"]:
+                            break
+                        self.assertNotIn("failed", states)
+                        time.sleep(0.2)
+                    else:
+                        self.fail("parallel resources did not complete: " + repr(states))
+                    for index, job in enumerate(resource_jobs):
+                        with db.cursor() as cur:
+                            cur.execute("SELECT s3_key FROM ow_dedup_file_versions WHERE job_id=%s AND state='live'", (job,))
+                            row = cur.fetchone()
+                        self.assertIsNotNone(row)
+                        key = row[0].decode() if isinstance(row[0], bytes) else row[0]
+                        content = s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=prefix + "/" + key)["Body"].read()
+                        self.assertEqual(content, payloads[index])
+
+                    # Two jobs for the same key cannot write at the same time.
+                    _ParallelForward.puts.clear()
+                    _ParallelForward.arrived.clear()
+                    _ParallelForward.release.clear()
+                    same_key = "resource/e2e/shared-" + uuid.uuid4().hex + ".bin"
+                    conflict_jobs = [str(uuid.uuid4()), str(uuid.uuid4())]
+                    for index, job in enumerate(conflict_jobs):
+                        migrate_catalog.loader_request(sock, "POST", "/jobs/files/put", {
+                            "request_id": job, "object_key": same_key,
+                            "source": f"resource-{index}.bin",
+                            "attributes": {"content_type": "application/octet-stream"},
+                        })
+                        if index == 0:
+                            self.assertTrue(_ParallelForward.arrived.wait(15), "first resource PUT did not start")
+                    time.sleep(2)
+                    self.assertEqual(len(_ParallelForward.puts), 1, "same-key resources overlapped")
+                    _ParallelForward.release.set()
+                    deadline = time.monotonic() + 45
+                    while time.monotonic() < deadline:
+                        states = [migrate_catalog.loader_request(sock, "GET", "/jobs/" + job)["status"] for job in conflict_jobs]
+                        if all(state in ("complete", "failed") for state in states):
+                            break
+                        time.sleep(0.2)
+                    else:
+                        self.fail("same-key jobs did not finish: " + repr(states))
+                    self.assertEqual(states[0], "complete")
+
+                    # A process crash while independent writes are in flight
+                    # must not lose either job or corrupt either object.
+                    _ParallelForward.puts.clear()
+                    _ParallelForward.arrived.clear()
+                    _ParallelForward.release.clear()
+                    restart_jobs = [str(uuid.uuid4()), str(uuid.uuid4())]
+                    for index, job in enumerate(restart_jobs):
+                        migrate_catalog.loader_request(sock, "POST", "/jobs/files/put", {
+                            "request_id": job, "object_key": f"resource/e2e/restart-{job}.bin",
+                            "source": f"resource-{index}.bin",
+                            "attributes": {"content_type": "application/octet-stream"},
+                        })
+                    deadline = time.monotonic() + 20
+                    while len(_ParallelForward.puts) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertGreaterEqual(len(_ParallelForward.puts), 2, "restart PUTs did not overlap")
+                    process.kill()
+                    process.wait(timeout=10)
+                    _ParallelForward.release.set()
+                    process = subprocess.Popen([os.environ["OW_E2E_LOADER_BIN"], "--dedup"], env=env,
+                                               stdout=log, stderr=log)
+                    for _ in range(300):
+                        if process.poll() is not None:
+                            log.flush(); log.seek(0)
+                            self.fail("Loader failed to restart: " + log.read()[-4000:])
+                        try:
+                            with socket.socket(socket.AF_UNIX) as probe:
+                                probe.connect(sock)
+                            break
+                        except OSError:
+                            time.sleep(0.1)
+                    else:
+                        self.fail("Loader socket did not return after crash")
+                    deadline = time.monotonic() + 90
+                    while time.monotonic() < deadline:
+                        states = [migrate_catalog.loader_request(sock, "GET", "/jobs/" + job)["status"] for job in restart_jobs]
+                        if states == ["complete", "complete"]:
+                            break
+                        self.assertNotIn("failed", states)
+                        time.sleep(0.2)
+                    else:
+                        self.fail("resources did not recover after crash: " + repr(states))
+                    for index, job in enumerate(restart_jobs):
+                        with db.cursor() as cur:
+                            cur.execute("SELECT s3_key FROM ow_dedup_file_versions WHERE job_id=%s AND state='live'", (job,))
+                            row = cur.fetchone()
+                        self.assertIsNotNone(row)
+                        key = row[0].decode() if isinstance(row[0], bytes) else row[0]
+                        content = s3.get_object(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Key=prefix + "/" + key)["Body"].read()
+                        self.assertEqual(content, payloads[index])
         finally:
             _ParallelForward.release.set()
             if process is not None:

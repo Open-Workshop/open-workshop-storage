@@ -30,6 +30,7 @@ pub struct Settings {
     pub max_unpacked: u64,
     pub pack_limit: usize,
     pub archive_workers: usize,
+    pub resource_workers: usize,
     pub db_max_connections: u32,
     pub pack_upload_concurrency: usize,
     pub pack_upload_memory_limit: usize,
@@ -118,6 +119,7 @@ impl Settings {
             max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES")?,
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES")?)?,
             archive_workers: usize::try_from(number("OW_DEDUP_ARCHIVE_WORKERS")?)?,
+            resource_workers: usize::try_from(number("OW_DEDUP_RESOURCE_WORKERS")?)?,
             db_max_connections: u32::try_from(number("OW_DEDUP_DB_MAX_CONNECTIONS")?)?,
             pack_upload_concurrency: usize::try_from(number("OW_DEDUP_PACK_UPLOAD_CONCURRENCY")?)?,
             pack_upload_memory_limit: usize::try_from(number(
@@ -243,7 +245,13 @@ impl Settings {
         }
         if settings.archive_workers == 0
             || settings.archive_workers > settings.pack_upload_concurrency
-            || usize::try_from(settings.db_max_connections)? < settings.archive_workers + 4
+            || settings
+                .archive_workers
+                .checked_add(settings.resource_workers)
+                .and_then(|workers| workers.checked_add(3))
+                .is_none_or(|needed| {
+                    usize::try_from(settings.db_max_connections).unwrap_or(0) < needed
+                })
             || settings.read_bytes_per_second < settings.archive_workers as u64
         {
             anyhow::bail!("archive worker count or database connection limit is insufficient");
@@ -266,6 +274,12 @@ impl Settings {
         let minimum = crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT as usize * 2;
         if !(minimum..=1024 * 1024 * 1024).contains(&settings.resource_upload_memory_limit) {
             anyhow::bail!("OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES must cover one maximum small upload and be at most 1 GiB");
+        }
+        if settings.resource_workers == 0
+            || settings.resource_workers > settings.resource_upload_concurrency
+            || settings.resource_upload_memory_limit / settings.resource_workers < minimum
+        {
+            anyhow::bail!("resource worker count exceeds configured upload concurrency or memory");
         }
         if settings.s3_prefix.len() > 128
             || (!settings.s3_prefix.is_empty()
