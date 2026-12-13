@@ -17,6 +17,260 @@ use open_workshop_storage::loader::dedup::staging::Staging;
 use sqlx::Row;
 
 #[tokio::test]
+async fn stale_attempt_cannot_publish_after_job_is_reclaimed() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(
+        database.ends_with("_test"),
+        "dedicated test database required"
+    );
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-stale-attempt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let key = format!("test/stale/{}", uuid::Uuid::new_v4());
+    let id = queue
+        .enqueue(&key, "source", &serde_json::json!({}))
+        .await?;
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.unwrap();
+    assert_eq!(job.id, id);
+    let mut spool = Staging::create(&root, 1024 * 1024)?;
+    let content = prepare_file(
+        "data".into(),
+        b"stale attempt".as_slice(),
+        ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        1,
+        &mut spool,
+    )?;
+    let manifest = ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(1),
+        files: vec![ArchiveFile {
+            content,
+            unix_mode: 0o100644,
+            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            source_metrics: None,
+        }],
+        directories: vec![],
+        directory_metadata: vec![],
+        symlinks: vec![],
+    };
+    // Model a new owner reclaiming the job after the old owner lost its
+    // queue lease, while the old operation still has its original Job value.
+    sqlx::query("UPDATE ow_dedup_jobs SET attempts=attempts+1 WHERE id=?")
+        .bind(&id)
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO ow_dedup_job_attempts(job_id,attempt,status) VALUES (?,?,'running')")
+        .bind(&id)
+        .bind(job.attempts + 1)
+        .execute(&db)
+        .await?;
+    let store = InMemory::new();
+    let result = commit_archive(
+        &mut worker,
+        &store,
+        &job,
+        &manifest,
+        [3; 32],
+        13,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "a superseded attempt must not publish the archive"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(count, 0);
+    assert_eq!(queue.get(&id).await?.unwrap().status, "running");
+    // The test created the successor directly, without running a successor
+    // worker. Retire only that synthetic job so later tests do not claim it.
+    sqlx::query("UPDATE ow_dedup_job_attempts SET status='failed' WHERE job_id=? AND attempt=? AND status='running'")
+        .bind(&id).bind(job.attempts + 1).execute(&db).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_jobs SET status='failed' WHERE id=? AND attempts=? AND status='running'",
+    )
+    .bind(&id)
+    .bind(job.attempts + 1)
+    .execute(&db)
+    .await?;
+    worker.shutdown().await?;
+    drop(spool);
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reclaimed_attempt_reuses_pack_from_stale_inflight_writer() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(
+        database.ends_with("_test"),
+        "dedicated test database required"
+    );
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-reclaimed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let key = format!("test/reclaimed/{}", uuid::Uuid::new_v4());
+    let id = queue
+        .enqueue(&key, "source", &serde_json::json!({}))
+        .await?;
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.unwrap();
+    let mut spool = Staging::create(&root, 1024 * 1024)?;
+    let content = prepare_file(
+        "data".into(),
+        b"inflight attempt".as_slice(),
+        ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        1,
+        &mut spool,
+    )?;
+    let manifest = ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(1),
+        files: vec![ArchiveFile {
+            content,
+            unix_mode: 0o100644,
+            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            source_metrics: None,
+        }],
+        directories: vec![],
+        directory_metadata: vec![],
+        symlinks: vec![],
+    };
+    let store = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_put_per_call: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let updater_db = db.clone();
+    let updater_id = id.clone();
+    let attempt = job.attempts;
+    let updater = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_operation_packs p JOIN ow_dedup_operation_jobs j ON j.intent_id=p.intent_id WHERE j.job_id=? AND p.state='pending'")
+                    .bind(&updater_id).fetch_one(&updater_db).await?;
+                if pending != 0 { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let mut tx = updater_db.begin().await?;
+            sqlx::query("UPDATE ow_dedup_job_attempts SET status='interrupted' WHERE job_id=? AND attempt=?")
+                .bind(&updater_id).bind(attempt).execute(&mut *tx).await?;
+            sqlx::query("UPDATE ow_dedup_jobs SET attempts=attempts+1 WHERE id=? AND attempts=?")
+                .bind(&updater_id).bind(attempt).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO ow_dedup_job_attempts(job_id,attempt,status) VALUES (?,?,'running')")
+                .bind(&updater_id).bind(attempt+1).execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok::<(), anyhow::Error>(())
+        }).await??;
+        Ok::<(), anyhow::Error>(())
+    });
+    let metrics = IngestMetrics::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
+    )?;
+    let result = commit_archive(
+        &mut worker,
+        &store,
+        &job,
+        &manifest,
+        [3; 32],
+        16,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &metrics,
+    )
+    .await;
+    updater.await??;
+    assert!(
+        result.is_err(),
+        "an old in-flight attempt cannot publish for its successor"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(count, 0);
+    let pack: Vec<u8> = sqlx::query_scalar("SELECT p.id FROM ow_dedup_packs p JOIN ow_dedup_operation_packs a ON a.pack_id=p.id JOIN ow_dedup_operation_jobs j ON j.intent_id=a.intent_id WHERE j.job_id=? AND p.state='uploaded'")
+        .bind(&id).fetch_one(&db).await?;
+    let mut reclaimed = job.clone();
+    reclaimed.attempts += 1;
+    commit_archive(
+        &mut worker,
+        &store,
+        &reclaimed,
+        &manifest,
+        [3; 32],
+        16,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &metrics,
+    )
+    .await?;
+    let committed: String =
+        sqlx::query_scalar("SELECT CAST(state AS CHAR) FROM ow_dedup_packs WHERE id=?")
+            .bind(pack)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        committed, "committed",
+        "the successor must reuse the in-flight writer's pack"
+    );
+    assert_eq!(queue.get(&id).await?.unwrap().status, "complete");
+    worker.shutdown().await?;
+    drop(spool);
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());

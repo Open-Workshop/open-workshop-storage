@@ -282,7 +282,7 @@ pub(super) async fn worker_loop(
         };
         if shutdown.is_cancelled() {
             worker
-                .defer(&job.id, "worker shutdown before processing")
+                .defer_claimed(&job, "worker shutdown before processing")
                 .await?;
             continue;
         }
@@ -293,7 +293,7 @@ pub(super) async fn worker_loop(
             let group = match worker.claim_resume_group(&job).await {
                 Ok(group) => group,
                 Err(error) => {
-                    worker.defer(&job.id, &format!("archive recovery group unavailable: {error:#}")).await?;
+                    worker.defer_claimed(&job, &format!("archive recovery group unavailable: {error:#}")).await?;
                     pause_or_shutdown(Duration::from_secs(settings.worker_retry_seconds), &shutdown).await;
                     return Ok(());
                 }
@@ -303,7 +303,7 @@ pub(super) async fn worker_loop(
                 pending_bytes = 0;
                 pending_manifest_memory = 0;
                 if deferred || shutdown.is_cancelled() {
-                    for member in &group { worker.defer(&member.id, "archive recovery postponed").await?; }
+                    for member in &group { worker.defer_claimed(member, "archive recovery postponed").await?; }
                     return Ok(());
                 }
                 let mut recovered = Vec::with_capacity(group.len());
@@ -311,12 +311,12 @@ pub(super) async fn worker_loop(
                     match checkpoint::load(&settings, member, &lookup_pool).await {
                         Ok(Some(prepared)) => recovered.push(StagedJob { job: member.clone(), prepared }),
                         Ok(None) => {
-                            for item in &group { worker.defer(&item.id, "archive checkpoint is missing").await?; }
+                            for item in &group { worker.defer_claimed(item, "archive checkpoint is missing").await?; }
                             return Ok(());
                         }
                         Err(error) => {
                             tracing::warn!(job_id=%member.id, %error, "archive checkpoint unavailable");
-                            for item in &group { worker.defer(&item.id, "archive checkpoint unavailable").await?; }
+                            for item in &group { worker.defer_claimed(item, "archive checkpoint unavailable").await?; }
                             return Ok(());
                         }
                     }
@@ -342,7 +342,7 @@ pub(super) async fn worker_loop(
                         incoming.materialize_hot(hot, id),
                     ).await {
                         worker
-                            .defer(&job.id, &format!("hot source unavailable: {error:#}"))
+                            .defer_claimed(&job, &format!("hot source unavailable: {error:#}"))
                             .await?;
                         pause_or_shutdown(
                             Duration::from_secs(settings.s3_timeout_seconds),
@@ -382,7 +382,7 @@ pub(super) async fn worker_loop(
                     }
                 }
                 worker
-                    .defer(&job.id, "backend unavailable before whole-file operation")
+                    .defer_claimed(&job, "backend unavailable before whole-file operation")
                     .await?;
                 pause_or_shutdown(
                     Duration::from_secs(settings.worker_retry_seconds),
@@ -433,7 +433,7 @@ pub(super) async fn worker_loop(
                             let reservation = tokio::select! {
                                 reservation = upload_memory.clone().acquire_many_owned(permits) => reservation?,
                                 _ = shutdown.cancelled() => {
-                                    worker.defer(&job.id, "worker shutdown before resource upload").await?;
+                                    worker.defer_claimed(&job, "worker shutdown before resource upload").await?;
                                     if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
                                         if let Err(error) = incoming.discard_hot_local(id).await {
                                             tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
@@ -521,14 +521,14 @@ pub(super) async fn worker_loop(
             match result {
                 Ok(()) => tracing::info!(job_id=%job.id, "whole-file operation complete"),
                 Err(error) if is_backend_failure(&error) => {
-                    worker.defer(&job.id, &format!("{error:#}")).await?;
+                    worker.defer_claimed(&job, &format!("{error:#}")).await?;
                     pause_or_shutdown(
                         Duration::from_secs(settings.worker_retry_seconds),
                         &shutdown,
                     )
                     .await;
                 }
-                Err(error) => worker.finish(&job.id, Some(&format!("{error:#}"))).await?,
+                Err(error) => worker.finish_claimed(&job, Some(&format!("{error:#}"))).await?,
             }
             return Ok(());
         }
@@ -550,7 +550,7 @@ pub(super) async fn worker_loop(
             pending_manifest_memory = 0;
             if deferred {
                 worker
-                    .defer(&job.id, "backend unavailable before metadata operation")
+                    .defer_claimed(&job, "backend unavailable before metadata operation")
                     .await?;
                 pause_or_shutdown(
                     Duration::from_secs(settings.worker_retry_seconds),
@@ -591,17 +591,17 @@ pub(super) async fn worker_loop(
                     tracing::info!(job_id=%job.id, operation=%job.operation, "dedup metadata operation complete")
                 }
                 Err(err) if err.is::<crate::loader::dedup::commit::ReservationBusy>() => {
-                    worker.defer_for(&job.id, &format!("{err:#}"), settings.pack_confirm_interval_seconds).await?;
+                    worker.defer_claimed_for(&job, &format!("{err:#}"), settings.pack_confirm_interval_seconds).await?;
                 }
                 Err(err) if is_backend_failure(&err) => {
-                    worker.defer(&job.id, &format!("{err:#}")).await?;
+                    worker.defer_claimed(&job, &format!("{err:#}")).await?;
                     pause_or_shutdown(
                         Duration::from_secs(settings.worker_retry_seconds),
                         &shutdown,
                     )
                     .await;
                 }
-                Err(err) => worker.finish(&job.id, Some(&format!("{err:#}"))).await?,
+                Err(err) => worker.finish_claimed(&job, Some(&format!("{err:#}"))).await?,
             }
             return Ok(());
         }
@@ -624,7 +624,7 @@ pub(super) async fn worker_loop(
                     }
                 }
                 worker
-                    .defer(&job.id, "backend unavailable before replacement")
+                    .defer_claimed(&job, "backend unavailable before replacement")
                     .await?;
                 pause_or_shutdown(
                     Duration::from_secs(settings.worker_retry_seconds),
@@ -703,7 +703,7 @@ pub(super) async fn worker_loop(
                     pending_manifest_memory = 0;
                     if deferred {
                         worker
-                            .defer(&job.id, "backend unavailable after batch deferral")
+                            .defer_claimed(&job, "backend unavailable after batch deferral")
                             .await?;
                         pause_or_shutdown(
                             Duration::from_secs(settings.worker_retry_seconds),
@@ -747,10 +747,10 @@ pub(super) async fn worker_loop(
                 let detail = format!("{err:#}");
                 let backend_failure = is_backend_failure(&err);
                 if detail.contains("disk reserve reached") || backend_failure {
-                    worker.defer(&job.id, &detail).await?;
+                    worker.defer_claimed(&job, &detail).await?;
                     for item in pending.drain(..) {
                         worker
-                            .defer(&item.job.id, "backend unavailable during batch preparation")
+                            .defer_claimed(&item.job, "backend unavailable during batch preparation")
                             .await?;
                     }
                     pending_bytes = 0;
@@ -761,7 +761,7 @@ pub(super) async fn worker_loop(
                     )
                     .await;
                 } else {
-                    worker.finish(&job.id, Some(&detail)).await?;
+                    worker.finish_claimed(&job, Some(&detail)).await?;
                 }
             }
         }

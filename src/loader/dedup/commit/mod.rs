@@ -34,7 +34,7 @@ use pack::upload_registered_pack;
 pub(crate) use pack::PackOutcomeUnknown;
 use pack::{drain_packs, queue_pack, resume_packs};
 pub(crate) use reconcile::reconcile_interrupted_intents;
-pub(crate) use reservation::ReservationBusy;
+pub(crate) use reservation::{AttemptSuperseded, ReservationBusy};
 pub use single::commit_archive;
 
 pub(crate) fn encode_manifest_bounded(

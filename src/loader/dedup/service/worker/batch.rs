@@ -93,8 +93,8 @@ pub(super) async fn flush_staged(
             ids.push_unseparated(")");
             let existing: i64 = query.build_query_scalar().fetch_one(&mut *worker.connection).await?;
             if existing != 0 {
-                let jobs: Vec<_> = pending.iter().map(|item| item.job.id.as_str()).collect();
-                worker.defer_many_for(&jobs, &format!("{err:#}"), pending[0].prepared.metrics.s3_confirm_interval.as_secs()).await?;
+                let jobs: Vec<_> = pending.iter().map(|item| &item.job).collect();
+                worker.defer_claimed_many_for(&jobs, &format!("{err:#}"), pending[0].prepared.metrics.s3_confirm_interval.as_secs()).await?;
                 pending.clear();
                 return Ok(false);
             }
@@ -113,8 +113,8 @@ pub(super) async fn flush_staged(
             } else {
                 pending[0].prepared.metrics.s3_confirm_timeout.as_secs()
             };
-            let jobs: Vec<_> = pending.iter().map(|item| item.job.id.as_str()).collect();
-            worker.defer_many_for(&jobs, &detail, delay).await?;
+            let jobs: Vec<_> = pending.iter().map(|item| &item.job).collect();
+            worker.defer_claimed_many_for(&jobs, &detail, delay).await?;
             pending.clear();
             Ok(false)
         }
@@ -123,7 +123,7 @@ pub(super) async fn flush_staged(
         {
             let detail = format!("{err:#}");
             for item in pending.iter() {
-                worker.defer(&item.job.id, &detail).await?;
+                worker.defer_claimed(&item.job, &detail).await?;
             }
             pending.clear();
             Ok(true)
@@ -136,7 +136,7 @@ pub(super) async fn flush_staged(
             for mut item in pending.drain(..) {
                 if deferred {
                     worker
-                        .defer(&item.job.id, "backend unavailable after batch fallback")
+                        .defer_claimed(&item.job, "backend unavailable after batch fallback")
                         .await?;
                     continue;
                 }
@@ -162,10 +162,10 @@ pub(super) async fn flush_staged(
                 if let Err(error) = result {
                     let detail = format!("{error:#}");
                     if is_backend_failure(&error) || detail.contains("disk reserve reached") {
-                        worker.defer(&item.job.id, &detail).await?;
+                        worker.defer_claimed(&item.job, &detail).await?;
                         deferred = true;
                     } else {
-                        worker.finish(&item.job.id, Some(&detail)).await?;
+                        worker.finish_claimed(&item.job, Some(&detail)).await?;
                     }
                 }
             }
@@ -173,7 +173,7 @@ pub(super) async fn flush_staged(
         }
         Err(err) => {
             let detail = format!("{err:#}");
-            worker.finish(&pending[0].job.id, Some(&detail)).await?;
+            worker.finish_claimed(&pending[0].job, Some(&detail)).await?;
             pending.clear();
             Ok(false)
         }

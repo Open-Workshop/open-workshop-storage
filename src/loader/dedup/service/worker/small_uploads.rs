@@ -117,12 +117,14 @@ pub(super) async fn finish(
         }
         Err(error) if is_backend_failure(&error) => {
             tracing::warn!(job_id=%job.id, %error, "resource upload deferred");
-            worker.defer(&job.id, &format!("{error:#}")).await?;
+            worker.defer_claimed(&job, &format!("{error:#}")).await?;
             Ok(true)
         }
         Err(error) => {
             tracing::warn!(job_id=%job.id, %error, "resource upload failed");
-            worker.finish(&job.id, Some(&format!("{error:#}"))).await?;
+            worker
+                .finish_claimed(&job, Some(&format!("{error:#}")))
+                .await?;
             Ok(false)
         }
     }

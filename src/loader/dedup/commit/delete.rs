@@ -59,10 +59,11 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
     if job.operation != "delete" || job.status != "running" {
         anyhow::bail!("expected a running delete job");
     }
+    reservation::ensure_job_attempt(worker, job).await?;
     delete_with_reservation(
         worker,
         &job.object_key,
-        Some(&job.id),
+        Some(job),
         job.attributes.get("expected_generation"),
     )
     .await
@@ -71,21 +72,24 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
 async fn delete_with_reservation(
     worker: &mut Worker,
     object_key: &str,
-    job_id: Option<&str>,
+    job: Option<&Job>,
     expected_generation: Option<&serde_json::Value>,
 ) -> anyhow::Result<bool> {
     worker.assert_lock().await?;
-    let (intent, manifest) = reservation::acquire_delete(worker, object_key, job_id).await?;
+    let (intent, manifest) =
+        reservation::acquire_delete(worker, object_key, job.map(|job| job.id.as_str())).await?;
     let result = delete_archive_transaction(
         worker,
         object_key,
-        job_id,
+        job,
         expected_generation,
         intent,
         manifest.as_deref(),
     )
     .await;
-    if result.is_err() {
+    if result.as_ref().is_err_and(|e| e.is::<AttemptSuperseded>()) {
+        reservation::cancel_empty_unstarted(worker, intent).await;
+    } else if result.is_err() {
         reservation::cancel_unstarted(worker, intent).await;
     }
     result
@@ -94,7 +98,7 @@ async fn delete_with_reservation(
 async fn delete_archive_transaction(
     worker: &mut Worker,
     object_key: &str,
-    job_id: Option<&str>,
+    job: Option<&Job>,
     expected_generation: Option<&serde_json::Value>,
     intent: uuid::Uuid,
     reserved_manifest: Option<&[u8]>,
@@ -146,16 +150,16 @@ async fn delete_archive_transaction(
         if whole != 0 { anyhow::bail!("logical key belongs to a whole file"); }
         false
     };
-    if let Some(id) = job_id {
-        crate::loader::dedup::queue::record_result(&mut tx, id, &serde_json::json!({
+    if let Some(job) = job {
+        crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
             "version": 1, "kind": "archive", "operation": "delete",
             "object_key": object_key, "removed": removed
         })).await?;
-        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-            .bind(id).execute(&mut *tx).await?.rows_affected();
-        if changed != 1 { anyhow::bail!("delete job is not running"); }
+        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND attempts=?")
+            .bind(&job.id).bind(job.attempts).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 { return Err(AttemptSuperseded.into()); }
         let changed = sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
-            .bind(id).execute(&mut *tx).await?.rows_affected();
+            .bind(&job.id).execute(&mut *tx).await?.rows_affected();
         if changed != 1 { anyhow::bail!("delete job attempt is not running"); }
     }
     Ok(removed)

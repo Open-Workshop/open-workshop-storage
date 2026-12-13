@@ -353,12 +353,29 @@ impl Worker {
     }
 
     pub async fn finish(&mut self, id: &str, error: Option<&str>) -> anyhow::Result<()> {
+        self.finish_inner(id, None, error).await
+    }
+
+    pub(crate) async fn finish_claimed(
+        &mut self,
+        job: &Job,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.finish_inner(&job.id, Some(job.attempts), error).await
+    }
+
+    async fn finish_inner(
+        &mut self,
+        id: &str,
+        attempt: Option<u32>,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.connection.begin().await?;
-        let result = sqlx::query("UPDATE ow_dedup_jobs SET status=?, error=?, finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-            .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id)
+        let result = sqlx::query("UPDATE ow_dedup_jobs SET status=?, error=?, finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND (? IS NULL OR attempts=?)")
+            .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id).bind(attempt).bind(attempt)
             .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
-            anyhow::bail!("job is not running");
+            return Err(crate::loader::dedup::commit::AttemptSuperseded.into());
         }
         sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status=?,a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
             .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id).execute(&mut *tx).await?;
@@ -370,14 +387,15 @@ impl Worker {
     pub(crate) async fn finish_with_result(
         &mut self,
         id: &str,
+        attempt: u32,
         result: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let mut tx = self.connection.begin().await?;
         super::record_result(&mut tx, id, result).await?;
-        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',error=NULL,finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-            .bind(id).execute(&mut *tx).await?.rows_affected();
+        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',error=NULL,finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND attempts=?")
+            .bind(id).bind(attempt).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
-            anyhow::bail!("job is not running");
+            return Err(crate::loader::dedup::commit::AttemptSuperseded.into());
         }
         let changed = sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
             .bind(id).execute(&mut *tx).await?.rows_affected();
@@ -393,7 +411,22 @@ impl Worker {
     }
 
     pub async fn defer(&mut self, id: &str, reason: &str) -> anyhow::Result<()> {
-        self.defer_inner(&[id], reason, None).await
+        self.defer_inner(&[(id, None)], reason, None).await
+    }
+
+    pub(crate) async fn defer_claimed(&mut self, job: &Job, reason: &str) -> anyhow::Result<()> {
+        self.defer_inner(&[(&job.id, Some(job.attempts))], reason, None)
+            .await
+    }
+
+    pub(crate) async fn defer_claimed_for(
+        &mut self,
+        job: &Job,
+        reason: &str,
+        delay_seconds: u64,
+    ) -> anyhow::Result<()> {
+        self.defer_claimed_many_for(&[job], reason, delay_seconds)
+            .await
     }
 
     /// Retain the job and its durable reservations while allowing unrelated
@@ -420,21 +453,42 @@ impl Worker {
         {
             anyhow::bail!("invalid deferred group or retry interval");
         }
-        self.defer_inner(ids, reason, Some(delay_seconds)).await
+        let jobs: Vec<_> = ids.iter().map(|id| (*id, None)).collect();
+        self.defer_inner(&jobs, reason, Some(delay_seconds)).await
+    }
+
+    pub(crate) async fn defer_claimed_many_for(
+        &mut self,
+        jobs: &[&Job],
+        reason: &str,
+        delay_seconds: u64,
+    ) -> anyhow::Result<()> {
+        if jobs.is_empty()
+            || jobs.len() > 64
+            || delay_seconds == 0
+            || delay_seconds > i32::MAX as u64
+        {
+            anyhow::bail!("invalid deferred group or retry interval");
+        }
+        let claims: Vec<_> = jobs
+            .iter()
+            .map(|job| (job.id.as_str(), Some(job.attempts)))
+            .collect();
+        self.defer_inner(&claims, reason, Some(delay_seconds)).await
     }
 
     async fn defer_inner(
         &mut self,
-        ids: &[&str],
+        ids: &[(&str, Option<u32>)],
         reason: &str,
         delay_seconds: Option<u64>,
     ) -> anyhow::Result<()> {
         let mut tx = self.connection.begin().await?;
-        for id in ids {
-            let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running'")
-            .bind(reason).bind(*id).execute(&mut *tx).await?;
+        for (id, attempt) in ids {
+            let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running' AND (? IS NULL OR attempts=?)")
+            .bind(reason).bind(*id).bind(*attempt).bind(*attempt).execute(&mut *tx).await?;
             if result.rows_affected() != 1 {
-                anyhow::bail!("job is not running");
+                return Err(crate::loader::dedup::commit::AttemptSuperseded.into());
             }
             sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='deferred',a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
             .bind(reason).bind(*id).execute(&mut *tx).await?;

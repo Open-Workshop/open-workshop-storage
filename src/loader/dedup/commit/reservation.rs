@@ -5,11 +5,43 @@ use crate::loader::dedup::queue::operation_locks::{self, Resource};
 #[error("another operation reserves one of the chunks or packs")]
 pub(crate) struct ReservationBusy;
 
+#[derive(Debug, thiserror::Error)]
+#[error("archive job attempt is no longer current")]
+pub(crate) struct AttemptSuperseded;
+
 pub(super) struct ArchiveCheckpoint<'a> {
     pub job: &'a Job,
     pub manifest: &'a ArchiveManifest,
     pub source_sha256: [u8; 32],
     pub source_bytes: u64,
+}
+
+/// A reclaimed job has a new attempt number. The old worker must not create
+/// or publish work under that later attempt, even if its process is still alive.
+pub(super) async fn ensure_job_attempt(worker: &mut Worker, job: &Job) -> anyhow::Result<()> {
+    let current: Option<(String, u32)> =
+        sqlx::query_as("SELECT CAST(status AS CHAR),attempts FROM ow_dedup_jobs WHERE id=?")
+            .bind(&job.id)
+            .fetch_optional(&mut *worker.connection)
+            .await?;
+    if current
+        .as_ref()
+        .map(|(status, attempt)| (status.as_str(), *attempt))
+        != Some(("running", job.attempts))
+    {
+        return Err(AttemptSuperseded.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn ensure_attempts(
+    worker: &mut Worker,
+    archives: &[ArchiveCheckpoint<'_>],
+) -> anyhow::Result<()> {
+    for archive in archives {
+        ensure_job_attempt(worker, archive.job).await?;
+    }
+    Ok(())
 }
 
 /// A retried job must reuse its existing intent, not compete with its own
@@ -119,6 +151,19 @@ pub(super) async fn record_archives(
         anyhow::bail!("archive intent is not reserved");
     }
     for (ordinal, archive) in archives.iter().enumerate() {
+        let current: Option<(String, u32)> = sqlx::query_as(
+            "SELECT CAST(status AS CHAR),attempts FROM ow_dedup_jobs WHERE id=? FOR UPDATE",
+        )
+        .bind(&archive.job.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current
+            .as_ref()
+            .map(|(status, attempt)| (status.as_str(), *attempt))
+            != Some(("running", archive.job.attempts))
+        {
+            return Err(AttemptSuperseded.into());
+        }
         let manifest = encode_manifest_bounded(archive.manifest, MAX_MANIFEST_BYTES)?;
         sqlx::query("INSERT INTO ow_dedup_operation_archives (intent_id,job_id,ordinal,object_key,manifest,source_sha256,source_bytes) VALUES (?,?,?,?,?,?,?)")
             .bind(intent.as_bytes().to_vec()).bind(&archive.job.id)
@@ -245,5 +290,24 @@ pub(super) async fn cancel_unstarted(worker: &mut Worker, intent: uuid::Uuid) {
     }
     if let Err(error) = operation_locks::cancel(&worker.pool, intent).await {
         tracing::warn!(%intent, %error, "archive intent retained for S3 reconciliation");
+    }
+}
+
+/// A lost claim between acquiring an intent and recording its manifests can
+/// leave a job attached to an unusable, empty intent. Remove only that exact
+/// empty reservation; never release an intent with recorded work or S3 actions.
+pub(super) async fn cancel_empty_unstarted(worker: &mut Worker, intent: uuid::Uuid) {
+    if let Err(error) = sqlx::query("SELECT 1")
+        .execute(&mut *worker.connection)
+        .await
+    {
+        tracing::warn!(%intent, %error, "could not finish the transaction before empty intent cleanup");
+        return;
+    }
+    let result = sqlx::query("DELETE FROM ow_dedup_operation_intents WHERE id=? AND phase='reserved' AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_archives WHERE intent_id=?) AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_packs WHERE intent_id=?)")
+        .bind(intent.as_bytes().to_vec()).bind(intent.as_bytes().to_vec()).bind(intent.as_bytes().to_vec())
+        .execute(&worker.pool).await;
+    if let Err(error) = result {
+        tracing::warn!(%intent, %error, "empty intent cleanup deferred");
     }
 }

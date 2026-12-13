@@ -11,6 +11,75 @@ struct LostPutStore {
     hidden_gets: usize,
 }
 
+#[tokio::test]
+async fn superseded_attempt_releases_only_an_empty_intent() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &name).await?;
+    let pool = queue.read_pool();
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let id = queue
+        .enqueue(
+            &format!("test/empty-intent/{}", uuid::Uuid::new_v4()),
+            "source",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let mut worker = queue.worker().await?;
+    let job = worker.next().await?.unwrap();
+    assert_eq!(job.id, id);
+    let empty = uuid::Uuid::new_v4();
+    assert!(
+        crate::loader::dedup::queue::operation_locks::try_reserve_for_jobs(
+            &pool,
+            empty,
+            &[],
+            &[&id]
+        )
+        .await?
+    );
+    reservation::cancel_empty_unstarted(&mut worker, empty).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_operation_intents WHERE id=?")
+            .bind(empty.as_bytes().to_vec())
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 0);
+    let recorded = uuid::Uuid::new_v4();
+    assert!(
+        crate::loader::dedup::queue::operation_locks::try_reserve_for_jobs(
+            &pool,
+            recorded,
+            &[],
+            &[&id]
+        )
+        .await?
+    );
+    sqlx::query("INSERT INTO ow_dedup_operation_archives (intent_id,job_id,ordinal,object_key,manifest,source_sha256,source_bytes) VALUES (?,?,0,?,?,?,0)")
+        .bind(recorded.as_bytes().to_vec()).bind(&id).bind(job.object_key.as_bytes()).bind(vec![1u8]).bind(vec![0u8;32]).execute(&pool).await?;
+    reservation::cancel_empty_unstarted(&mut worker, recorded).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_operation_intents WHERE id=?")
+            .bind(recorded.as_bytes().to_vec())
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        count, 1,
+        "an intent with a recorded manifest must remain reserved"
+    );
+    crate::loader::dedup::queue::operation_locks::cancel(&pool, recorded).await?;
+    worker.finish(&id, None).await?;
+    worker.shutdown().await?;
+    Ok(())
+}
+
 impl std::fmt::Display for LostPutStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "lost-put-test-store")

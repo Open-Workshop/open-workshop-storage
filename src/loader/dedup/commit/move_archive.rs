@@ -15,6 +15,7 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| anyhow::anyhow!("archive move requires replacement mode"))?;
     worker.assert_lock().await?;
+    reservation::ensure_job_attempt(worker, job).await?;
     let source_blob: Vec<u8> =
         sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.source.as_bytes())
@@ -34,7 +35,9 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
     )
     .await?;
     let result = commit_reserved_archive_move(worker, job, replace, intent, &source_blob).await;
-    if result.is_err() {
+    if result.as_ref().is_err_and(|e| e.is::<AttemptSuperseded>()) {
+        reservation::cancel_empty_unstarted(worker, intent).await;
+    } else if result.is_err() {
         reservation::cancel_unstarted(worker, intent).await;
     }
     result
@@ -123,9 +126,9 @@ async fn commit_reserved_archive_move(
         }),
     )
     .await?;
-    if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-        .bind(&job.id).execute(&mut *tx).await?.rows_affected() != 1 {
-        anyhow::bail!("move job is not running");
+    if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND attempts=?")
+        .bind(&job.id).bind(job.attempts).execute(&mut *tx).await?.rows_affected() != 1 {
+        return Err(AttemptSuperseded.into());
     }
     if sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
         .bind(&job.id).execute(&mut *tx).await?.rows_affected() != 1 {

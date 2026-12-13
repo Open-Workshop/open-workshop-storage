@@ -86,6 +86,12 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     );
     assert!(!clear_multipart(&mut worker, old_id, "different-id").await?);
     assert!(clear_multipart(&mut worker, old_id, "upload-id-1").await?);
+    let mut stale = first.clone();
+    stale.attempts = first.attempts.saturating_sub(1);
+    assert!(
+        publish_version(&mut worker, &stale, old_id).await.is_err(),
+        "a superseded resource attempt must not publish"
+    );
     let mut forged = first.clone();
     forged.object_key.push_str("-other");
     assert!(publish_version(&mut worker, &forged, old_id).await.is_err());

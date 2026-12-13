@@ -1,6 +1,53 @@
 use super::*;
 
 #[tokio::test]
+async fn stale_worker_cannot_finish_or_defer_the_new_attempt() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let pool = queue.read_pool();
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let id = queue
+        .enqueue(
+            &format!("test/stale-queue/{}", uuid::Uuid::new_v4()),
+            "source",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let mut worker = queue.worker().await?;
+    let current = worker.next().await?.unwrap();
+    assert_eq!(current.id, id);
+    let mut stale = current.clone();
+    stale.attempts = current.attempts.saturating_sub(1);
+    assert!(worker
+        .finish_claimed(&stale, Some("old failure"))
+        .await
+        .is_err());
+    assert!(worker.defer_claimed(&stale, "old retry").await.is_err());
+    assert!(worker
+        .defer_claimed_for(&stale, "old scheduled retry", 1)
+        .await
+        .is_err());
+    assert_eq!(queue.get(&id).await?.unwrap().status, "running");
+    let scheduled: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_retry_schedule WHERE job_id=?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(scheduled, 0);
+    worker.finish_claimed(&current, None).await?;
+    worker.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn conflict_lookup_uses_key_indexes_in_mysql_plan() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");

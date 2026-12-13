@@ -28,6 +28,7 @@ pub async fn commit_batch(
             source_bytes: item.source_bytes,
         })
         .collect();
+    reservation::ensure_attempts(worker, &checkpoints).await?;
     let existing = reservation::resume(worker, &checkpoints).await?;
     let intent = match existing {
         Some(intent) => intent,
@@ -48,6 +49,8 @@ pub async fn commit_batch(
         for item in items.iter_mut() {
             item.spool.release_checkpoint();
         }
+    } else if result.as_ref().is_err_and(|e| e.is::<AttemptSuperseded>()) {
+        reservation::cancel_empty_unstarted(worker, intent).await;
     } else {
         reservation::cancel_unstarted(worker, intent).await;
     }
@@ -420,9 +423,9 @@ async fn commit_reserved_batch(
             }),
         )
         .await?;
-        if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-            .bind(&item.job.id).execute(&mut *tx).await?.rows_affected() != 1 {
-            anyhow::bail!("batch job is not running");
+        if sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND attempts=?")
+            .bind(&item.job.id).bind(item.job.attempts).execute(&mut *tx).await?.rows_affected() != 1 {
+            return Err(AttemptSuperseded.into());
         }
         sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
             .bind(&item.job.id).execute(&mut *tx).await?;

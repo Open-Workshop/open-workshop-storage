@@ -242,8 +242,8 @@ pub async fn interrupted_multiparts(
 }
 
 async fn finish_job(tx: &mut Transaction<'_, MySql>, job: &Job) -> anyhow::Result<()> {
-    let changed = sqlx::query("UPDATE ow_dedup_jobs j INNER JOIN ow_dedup_job_operations o ON o.job_id=j.id SET j.status='complete',j.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND j.status='running' AND j.object_key=? AND o.kind=?")
-        .bind(&job.id).bind(job.object_key.as_bytes()).bind(&job.operation).execute(&mut **tx).await?.rows_affected();
+    let changed = sqlx::query("UPDATE ow_dedup_jobs j INNER JOIN ow_dedup_job_operations o ON o.job_id=j.id SET j.status='complete',j.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND j.status='running' AND j.attempts=? AND j.object_key=? AND o.kind=?")
+        .bind(&job.id).bind(job.attempts).bind(job.object_key.as_bytes()).bind(&job.operation).execute(&mut **tx).await?.rows_affected();
     if changed != 1 {
         anyhow::bail!("file job is not running");
     }
@@ -325,8 +325,8 @@ pub async fn delete_file(
     }
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
-    let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? AND j.status='running' AND j.object_key=? AND o.kind='delete_file'")
-        .bind(&job.id).bind(job.object_key.as_bytes()).fetch_one(&mut *tx).await?;
+    let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? AND j.status='running' AND j.attempts=? AND j.object_key=? AND o.kind='delete_file'")
+        .bind(&job.id).bind(job.attempts).bind(job.object_key.as_bytes()).fetch_one(&mut *tx).await?;
     if valid != 1 {
         anyhow::bail!("file job is not running");
     }

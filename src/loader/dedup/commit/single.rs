@@ -36,6 +36,7 @@ pub async fn commit_archive(
         source_sha256,
         source_bytes,
     };
+    reservation::ensure_attempts(worker, std::slice::from_ref(&checkpoint)).await?;
     let existing = reservation::resume(worker, std::slice::from_ref(&checkpoint)).await?;
     let intent = match existing {
         Some(intent) => intent,
@@ -74,6 +75,8 @@ pub async fn commit_archive(
     };
     if result.is_ok() {
         spool.release_checkpoint();
+    } else if result.as_ref().is_err_and(|e| e.is::<AttemptSuperseded>()) {
+        reservation::cancel_empty_unstarted(worker, intent).await;
     } else {
         reservation::cancel_unstarted(worker, intent).await;
     }
@@ -142,6 +145,7 @@ async fn commit_reserved_archive(
         worker
             .finish_with_result(
                 &job.id,
+                job.attempts,
                 &serde_json::json!({
                     "version": 1, "kind": "archive", "operation": "ingest",
                 "object_key": job.object_key, "source_bytes": old.source_bytes,
@@ -410,10 +414,10 @@ async fn commit_reserved_archive(
         }),
     )
     .await?;
-    let result = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running'")
-        .bind(&job.id).execute(&mut *tx).await?;
+    let result = sqlx::query("UPDATE ow_dedup_jobs SET status='complete',finished_at=CURRENT_TIMESTAMP(6) WHERE id=? AND status='running' AND attempts=?")
+        .bind(&job.id).bind(job.attempts).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
-        anyhow::bail!("job is not running");
+        return Err(AttemptSuperseded.into());
     }
     sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
         .bind(&job.id).execute(&mut *tx).await?;

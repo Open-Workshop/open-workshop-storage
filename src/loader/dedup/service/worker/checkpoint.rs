@@ -38,14 +38,14 @@ pub(super) fn save(
         "lookup_existing_plain_bytes": metrics.lookup.existing_plain_bytes,
         "lookup_elapsed_ms": metrics.lookup.elapsed_ms,
     });
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let mut tx = pool.begin().await?;
-        let inserted = sqlx::query("INSERT INTO ow_dedup_prepared_archives (job_id,spool_name,spool_bytes,manifest,source_sha256,source_bytes,metrics) SELECT id,?,?,?,?,?,? FROM ow_dedup_jobs WHERE id=? AND status='running'")
+        let inserted = sqlx::query("INSERT INTO ow_dedup_prepared_archives (job_id,spool_name,spool_bytes,manifest,source_sha256,source_bytes,metrics) SELECT id,?,?,?,?,?,? FROM ow_dedup_jobs WHERE id=? AND status='running' AND attempts=?")
             .bind(snapshot.file_name.as_bytes()).bind(snapshot.bytes).bind(manifest)
             .bind(prepared.source_sha.to_vec()).bind(prepared.source_bytes)
-            .bind(stored_metrics.to_string()).bind(&job.id)
+            .bind(stored_metrics.to_string()).bind(&job.id).bind(job.attempts)
             .execute(&mut *tx).await?.rows_affected();
-        if inserted != 1 { anyhow::bail!("checkpoint job is not running"); }
+        if inserted != 1 { return Err(crate::loader::dedup::commit::AttemptSuperseded.into()); }
         for batch in snapshot.chunks.chunks(INSERT_BATCH) {
             let mut query: QueryBuilder<MySql> = QueryBuilder::new("INSERT INTO ow_dedup_prepared_chunks (job_id,digest,spool_offset,plain_bytes,stored_bytes) ");
             query.push_values(batch, |mut row, (digest, chunk)| {
@@ -56,7 +56,16 @@ pub(super) fn save(
         }
         tx.commit().await?;
         Ok::<(), anyhow::Error>(())
-    })
+    });
+    if result
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::loader::dedup::commit::AttemptSuperseded>())
+    {
+        // The INSERT affected no row, so this spool definitely was not
+        // published. Ambiguous database failures keep their spool for recovery.
+        prepared.spool.release_checkpoint();
+    }
+    result
 }
 
 pub(super) async fn load(

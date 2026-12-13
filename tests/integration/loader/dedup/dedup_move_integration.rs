@@ -393,6 +393,12 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         .enqueue_archive_move(&source, &destination, true, request)
         .await?;
     let job = worker.next().await?.unwrap();
+    let mut stale_move = job.clone();
+    stale_move.attempts = job.attempts.saturating_sub(1);
+    assert!(
+        commit_archive_move(&mut worker, &stale_move).await.is_err(),
+        "a superseded move must not run"
+    );
     let conflict = uuid::Uuid::new_v4();
     let old_pack = uuid::Uuid::from_slice(&old_pack)?;
     assert!(
@@ -424,11 +430,24 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         queue.get(&request.to_string()).await?.unwrap().status,
         "complete"
     );
-    open_workshop_storage::loader::dedup::commit::delete_archive_metadata(
-        &mut worker,
-        &destination,
-    )
-    .await?;
+    let delete_id = queue
+        .enqueue_delete(&destination, uuid::Uuid::new_v4())
+        .await?;
+    let delete = worker.next().await?.unwrap();
+    assert_eq!(delete.id, delete_id);
+    let mut stale_delete = delete.clone();
+    stale_delete.attempts = delete.attempts.saturating_sub(1);
+    assert!(
+        commit_delete(&mut worker, &stale_delete).await.is_err(),
+        "a superseded delete must not run"
+    );
+    let remains: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
+            .bind(destination.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(remains, 1);
+    assert!(commit_delete(&mut worker, &delete).await?);
     open_workshop_storage::loader::dedup::commit::delete_archive_metadata(&mut worker, &other)
         .await?;
     worker.shutdown().await?;
