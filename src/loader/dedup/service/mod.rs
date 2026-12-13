@@ -19,7 +19,7 @@ use axum::{
 use object_store::{
     aws::{AmazonS3Builder, Checksum},
     prefix::PrefixStore,
-    ClientOptions, ObjectStore,
+    BackoffConfig, ClientOptions, ObjectStore, RetryConfig,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -172,23 +172,41 @@ pub async fn run(
         )
         .with_allow_http(allow_http)
         .with_virtual_hosted_style_request(false);
-    let store = if settings.s3_checksum_verified {
+    let store_builder = if settings.s3_checksum_verified {
         store_builder.with_checksum_algorithm(Checksum::SHA256)
     } else {
         store_builder
-    }
-    .build()?;
-    let store: Arc<dyn ObjectStore> = if settings.s3_prefix.is_empty() {
-        Arc::new(store)
-    } else {
-        Arc::new(PrefixStore::new(store, settings.s3_prefix.as_str()))
     };
-    let store = crate::shared::s3_telemetry::instrument(
-        store,
-        &settings.s3_endpoint,
-        &settings.s3_bucket,
-        "primary",
-    )?;
+    // Archive PUTs must not be automatically repeated while an earlier
+    // request might still complete. We retry confirmation reads instead.
+    let archive_client = store_builder
+        .clone()
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            retry_timeout: Duration::from_secs(settings.s3_timeout_seconds),
+            backoff: BackoffConfig {
+                init_backoff: Duration::from_secs(settings.worker_retry_seconds),
+                max_backoff: Duration::from_secs(settings.worker_retry_seconds),
+                base: 2.0,
+            },
+        })
+        .build()?;
+    let resource_client = store_builder.build()?;
+    let wrap_store = |store: object_store::aws::AmazonS3| -> anyhow::Result<Arc<dyn ObjectStore>> {
+        let store: Arc<dyn ObjectStore> = if settings.s3_prefix.is_empty() {
+            Arc::new(store)
+        } else {
+            Arc::new(PrefixStore::new(store, settings.s3_prefix.as_str()))
+        };
+        crate::shared::s3_telemetry::instrument(
+            store,
+            &settings.s3_endpoint,
+            &settings.s3_bucket,
+            "primary",
+        )
+    };
+    let archive_store = wrap_store(archive_client)?;
+    let resource_store = wrap_store(resource_client)?;
     let credentials = s3::creds::Credentials::new(
         Some(&settings.s3_access_key),
         Some(&settings.s3_secret_key),
@@ -328,7 +346,7 @@ pub async fn run(
                 worker,
                 lookup_pool.clone(),
                 settings.clone(),
-                store.clone(),
+                resource_store.clone(),
                 bucket.clone(),
                 worker::Sources {
                     incoming: incoming.clone(),
@@ -343,7 +361,7 @@ pub async fn run(
         worker,
         lookup_pool.clone(),
         settings.clone(),
-        store.clone(),
+        archive_store.clone(),
         bucket.clone(),
         worker::Sources {
             incoming: incoming.clone(),

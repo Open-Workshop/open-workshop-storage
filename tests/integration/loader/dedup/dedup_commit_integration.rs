@@ -98,7 +98,10 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         &mut spool,
         1024 * 1024,
         4,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     let wall_ms = started.elapsed().as_millis() as u64;
@@ -234,7 +237,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 source_read_bytes: 1234,
                 source_read_calls: 4,
                 source_seek_calls: 2,
-                ..IngestMetrics::default()
+                ..IngestMetrics::new(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(1),
+                )?
             },
         )
         .await?;
@@ -260,7 +266,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 &mut spool,
                 1024 * 1024,
                 2,
-                &IngestMetrics::default(),
+                &IngestMetrics::new(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(1),
+                )?,
             )
             .await?;
             let retry_result = queue.result(&retry_id).await?.unwrap();
@@ -380,7 +389,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default()
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1)
+        )?
     )
     .await
     .is_err());
@@ -410,7 +422,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default()
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1)
+        )?
     )
     .await
     .is_err());
@@ -445,7 +460,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     drop(spool);
@@ -550,7 +568,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             &mut spool,
             1024 * 1024,
             2,
-            &IngestMetrics::default(),
+            &IngestMetrics::new(
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(1),
+            )?,
         )
         .await?;
         let count: u64 =

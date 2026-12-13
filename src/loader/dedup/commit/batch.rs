@@ -17,12 +17,16 @@ pub async fn commit_batch(
     {
         anyhow::bail!("invalid ingest batch limits");
     }
+    for item in items.iter() {
+        item.metrics.validate_s3_confirmation()?;
+    }
     worker.assert_lock().await?;
     let checksum_verified = items[0].metrics.s3_checksum_verified;
-    if items
-        .iter()
-        .any(|item| item.metrics.s3_checksum_verified != checksum_verified)
-    {
+    if items.iter().any(|item| {
+        item.metrics.s3_checksum_verified != checksum_verified
+            || item.metrics.s3_confirm_timeout != items[0].metrics.s3_confirm_timeout
+            || item.metrics.s3_confirm_interval != items[0].metrics.s3_confirm_interval
+    }) {
         anyhow::bail!("batch mixes S3 verification modes");
     }
     let mut keys = HashSet::new();
@@ -194,6 +198,8 @@ pub async fn commit_batch(
                 &mut timings,
                 concurrency,
                 checksum_verified,
+                items[0].metrics.s3_confirm_timeout,
+                items[0].metrics.s3_confirm_interval,
             )
             .await?;
         }
@@ -226,6 +232,8 @@ pub async fn commit_batch(
             &mut timings,
             concurrency,
             checksum_verified,
+            items[0].metrics.s3_confirm_timeout,
+            items[0].metrics.s3_confirm_interval,
         )
         .await?;
     }

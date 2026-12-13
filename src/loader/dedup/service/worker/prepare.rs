@@ -182,6 +182,8 @@ pub(super) fn prepare(
             source_seek_calls: input.seek_calls,
             lookup,
             s3_checksum_verified: settings.s3_checksum_verified,
+            s3_confirm_timeout: Duration::from_secs(settings.s3_timeout_seconds),
+            s3_confirm_interval: Duration::from_secs(settings.worker_retry_seconds),
         },
     })
 }

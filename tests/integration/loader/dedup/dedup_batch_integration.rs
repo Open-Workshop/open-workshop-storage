@@ -84,7 +84,10 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
         &mut seed_spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     let id1 = queue
@@ -124,7 +127,10 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
         ],
     )?;
     let shared_id = m1.files[1].content.chunks[0].id;
-    let metrics = IngestMetrics::default();
+    let metrics = IngestMetrics::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
+    )?;
     let mut items = [
         BatchItem {
             job: &job1,
@@ -218,7 +224,10 @@ async fn corrupt_batch_does_not_publish_any_archive() -> anyhow::Result<()> {
     let m2 = manifest(&mut spool2, &[("file", data2.as_bytes())])?;
     let path = std::fs::read_dir(&second)?.next().unwrap()?.path();
     std::fs::write(path, b"corrupt")?;
-    let metrics = IngestMetrics::default();
+    let metrics = IngestMetrics::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
+    )?;
     let mut items = [
         BatchItem {
             job: &job1,
@@ -324,7 +333,10 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
     let data2 = format!("two-{token}");
     let m1 = manifest(&mut spool1, &[("file", data1.as_slice())])?;
     let m2 = manifest(&mut spool2, &[("file", data2.as_bytes())])?;
-    let metrics = IngestMetrics::default();
+    let metrics = IngestMetrics::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
+    )?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);

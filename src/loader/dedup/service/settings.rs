@@ -166,6 +166,7 @@ impl Settings {
             || settings.cleanup_grace_seconds < 86_400
             || !(1..=100).contains(&settings.cleanup_batch_size)
             || settings.s3_timeout_seconds == 0
+            || settings.worker_retry_seconds > settings.s3_timeout_seconds
             || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
             || settings.max_source == 0

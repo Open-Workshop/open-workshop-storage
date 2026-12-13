@@ -139,7 +139,10 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await;
     assert!(
@@ -371,7 +374,10 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     drop(spool);

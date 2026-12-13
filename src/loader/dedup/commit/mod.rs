@@ -76,7 +76,7 @@ struct NewPack {
 }
 
 /// Counters measured while preparing the original; no source re-read required.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct IngestMetrics {
     pub hash_ms: u64,
     pub prepare_ms: u64,
@@ -87,6 +87,43 @@ pub struct IngestMetrics {
     /// True only when the S3 client sends SHA-256 checksums and the
     /// configured provider is known to reject incorrect checksums.
     pub s3_checksum_verified: bool,
+    pub s3_confirm_timeout: std::time::Duration,
+    pub s3_confirm_interval: std::time::Duration,
+}
+
+impl IngestMetrics {
+    pub fn new(
+        s3_confirm_timeout: std::time::Duration,
+        s3_confirm_interval: std::time::Duration,
+    ) -> anyhow::Result<Self> {
+        if s3_confirm_timeout.is_zero()
+            || s3_confirm_interval.is_zero()
+            || s3_confirm_interval > s3_confirm_timeout
+        {
+            anyhow::bail!("invalid S3 confirmation policy");
+        }
+        Ok(Self {
+            hash_ms: 0,
+            prepare_ms: 0,
+            source_read_bytes: 0,
+            source_read_calls: 0,
+            source_seek_calls: 0,
+            lookup: LookupMetrics::default(),
+            s3_checksum_verified: false,
+            s3_confirm_timeout,
+            s3_confirm_interval,
+        })
+    }
+
+    fn validate_s3_confirmation(&self) -> anyhow::Result<()> {
+        if self.s3_confirm_timeout.is_zero()
+            || self.s3_confirm_interval.is_zero()
+            || self.s3_confirm_interval > self.s3_confirm_timeout
+        {
+            anyhow::bail!("invalid S3 confirmation policy");
+        }
+        Ok(())
+    }
 }
 
 /// A bounded batch lets independent small archives share immutable S3 packs.

@@ -78,6 +78,8 @@ pub(super) async fn queue_pack<'a>(
     timings: &mut UploadTimings,
     concurrency: usize,
     checksum_verified: bool,
+    confirm_timeout: std::time::Duration,
+    confirm_interval: std::time::Duration,
 ) -> anyhow::Result<()> {
     worker.assert_lock().await?;
     let id = *uuid::Uuid::new_v4().as_bytes();
@@ -94,6 +96,8 @@ pub(super) async fn queue_pack<'a>(
         key,
         hash,
         checksum_verified,
+        confirm_timeout,
+        confirm_interval,
     )));
     if uploads.len() >= concurrency {
         collect_pack(
@@ -105,6 +109,10 @@ pub(super) async fn queue_pack<'a>(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The complete immutable pack and its explicit confirmation policy travel together"
+)]
 pub(super) async fn upload_registered_pack(
     store: &dyn ObjectStore,
     data: Vec<u8>,
@@ -113,7 +121,13 @@ pub(super) async fn upload_registered_pack(
     key: String,
     hash: Vec<u8>,
     checksum_verified: bool,
+    confirm_timeout: std::time::Duration,
+    confirm_interval: std::time::Duration,
 ) -> anyhow::Result<(NewPack, UploadTimings)> {
+    if confirm_timeout.is_zero() || confirm_interval.is_zero() || confirm_interval > confirm_timeout
+    {
+        anyhow::bail!("invalid S3 confirmation policy");
+    }
     let mut timings = UploadTimings::default();
     let path = Path::from(key);
     let started = Instant::now();
@@ -153,12 +167,35 @@ pub(super) async fn upload_registered_pack(
     // A provider can persist a PUT and lose its response. A conditional retry
     // may then report "already exists" even though our exact bytes are there.
     // Read back and verify the immutable object before treating that as failure.
-    let recovered = async { store.get(&path).await?.bytes().await }.await;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(confirm_timeout)
+        .ok_or_else(|| anyhow::anyhow!("S3 confirmation deadline overflow"))?;
+    let mut last_error = None;
+    let recovered = loop {
+        let attempt =
+            tokio::time::timeout_at(deadline, async { store.get(&path).await?.bytes().await })
+                .await;
+        match attempt {
+            Ok(Ok(bytes)) => break Ok(bytes),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => break Err(last_error),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break Err(last_error);
+        }
+        tracing::warn!("pack confirmation unavailable; retrying readback without another PUT");
+        let next = now
+            .checked_add(confirm_interval)
+            .map_or(deadline, |time| std::cmp::min(time, deadline));
+        tokio::time::sleep_until(next).await;
+    };
     timings.verify_ms = timings.verify_ms.saturating_add(elapsed_ms(started));
     let recovered = match (put_result, recovered) {
         (_, Ok(bytes)) => bytes,
         (Err(put_error), Err(_)) => return Err(put_error.into()),
-        (Ok(_), Err(read_error)) => return Err(read_error.into()),
+        (Ok(_), Err(Some(read_error))) => return Err(read_error.into()),
+        (Ok(_), Err(None)) => anyhow::bail!("S3 pack confirmation timed out"),
     };
     if Sha256::digest(&recovered).as_slice() != hash {
         anyhow::bail!("S3 pack verification failed");

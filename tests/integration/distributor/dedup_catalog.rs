@@ -164,7 +164,10 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     sqlx::query("UPDATE ow_dedup_archives SET logical_bytes=logical_bytes+1 WHERE object_key=?")

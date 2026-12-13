@@ -28,6 +28,7 @@ pub async fn commit_archive(
     concurrency: usize,
     metrics: &IngestMetrics,
 ) -> anyhow::Result<()> {
+    metrics.validate_s3_confirmation()?;
     if !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit) {
         anyhow::bail!("pack size limit must be between 1 and 128 MiB");
     }
@@ -158,6 +159,8 @@ pub async fn commit_archive(
                 &mut timings,
                 concurrency,
                 metrics.s3_checksum_verified,
+                metrics.s3_confirm_timeout,
+                metrics.s3_confirm_interval,
             )
             .await?;
         }
@@ -191,6 +194,8 @@ pub async fn commit_archive(
             &mut timings,
             concurrency,
             metrics.s3_checksum_verified,
+            metrics.s3_confirm_timeout,
+            metrics.s3_confirm_interval,
         )
         .await?;
     }

@@ -65,7 +65,10 @@ async fn put_archive(
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::default(),
+        &IngestMetrics::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )?,
     )
     .await?;
     Ok(manifest)
