@@ -254,9 +254,17 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             raw_name
         }
         .to_owned();
-        let mode = entry
+        let mut mode = entry
             .unix_mode()
             .unwrap_or(if directory { 0o755 } else { 0o644 });
+        // Some DOS ZIPs mark an empty directory only by the trailing slash;
+        // zip's synthesized Unix mode then incorrectly says regular file.
+        // Preserve the permissions and add directory search bits wherever
+        // their corresponding read bits were present.
+        if directory && entry.size() == 0 && mode & 0o170000 == 0o100000 {
+            let permissions = mode & 0o7777;
+            mode = 0o040000 | permissions | ((permissions & 0o444) >> 2);
+        }
         let kind = mode & 0o170000;
         let symlink = !directory && kind == 0o120000;
         if !symlink && kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {

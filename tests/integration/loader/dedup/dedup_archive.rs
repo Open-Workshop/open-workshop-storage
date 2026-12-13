@@ -46,6 +46,52 @@ fn zip_files(names: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
+fn dos_directory_without_directory_attribute_is_preserved() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_directory("folder/", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("folder/file.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"contents").unwrap();
+    let mut source = writer.finish().unwrap().into_inner();
+    let header = source
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x01\x02")
+        .unwrap();
+    // Reproduce a DOS directory whose name ends in '/', but whose DOS
+    // attributes do not include the directory bit (seen in real archives).
+    source[header + 5] = 0;
+    source[header + 38..header + 42].copy_from_slice(&0x20u32.to_le_bytes());
+    let mut store = Store::default();
+    let manifest = prepare_zip(Cursor::new(&source), params(), 1, limits(), &mut store).unwrap();
+    assert_eq!(manifest.directories, ["folder"]);
+    assert_eq!(manifest.directory_metadata[0].unix_mode & 0o777, 0o775);
+    assert_eq!(manifest.files.len(), 1);
+    assert_eq!(manifest.files[0].content.path, "folder/file.txt");
+    let chunk = manifest.files[0].content.chunks[0].id;
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+        b"contents"
+    );
+}
+
+#[test]
+fn slash_terminated_entry_with_data_is_not_silently_discarded() {
+    let source = zip_files(&[("folder/", b"must-not-disappear")]);
+    let error = prepare_zip(
+        Cursor::new(source),
+        params(),
+        1,
+        limits(),
+        &mut Store::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ArchiveError::UnsupportedFileType));
+}
+
+#[test]
 fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
     use sha2::{Digest, Sha256};
     let original = zip_files(&[
