@@ -29,7 +29,7 @@ use crate::{
     loader::dedup::archive::{prepare_zip, ArchiveLimits},
     loader::dedup::commit::{
         cleanup_abandoned_packs, commit_archive, commit_archive_move, commit_batch, commit_delete,
-        BatchItem, IngestMetrics,
+        reconcile_interrupted_intents, BatchItem, IngestMetrics,
     },
     loader::dedup::experimental::{ArchiveManifest, ChunkParams},
     loader::dedup::queue::{Job, Queue, StoragePaused, Worker},
@@ -143,9 +143,34 @@ pub async fn run(
     } else {
         format!("{}/{}", settings.s3_bucket, settings.s3_prefix)
     };
-    let (worker, resource_worker) = queue
+    let (mut worker, resource_worker) = queue
         .workers_for_storage(&settings.s3_endpoint, &bucket_identity, &settings.s3_region)
         .await?;
+    let checkpoint_rows: Vec<(Vec<u8>, u64)> =
+        sqlx::query_as("SELECT spool_name,spool_bytes FROM ow_dedup_prepared_archives")
+            .fetch_all(&queue.read_pool())
+            .await?;
+    let mut checkpoints = std::collections::HashSet::with_capacity(checkpoint_rows.len());
+    for (name, expected_bytes) in checkpoint_rows {
+        let name = String::from_utf8(name)?;
+        let path = Staging::checkpoint_path(&settings.staging_root, &name)?;
+        checkpoints.insert(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                settings
+                    .staging_budget
+                    .account_checkpoint(&path, metadata.len())?;
+                if metadata.len() != expected_bytes {
+                    tracing::warn!("prepared archive spool size differs from its checkpoint");
+                }
+            }
+            Ok(_) => tracing::warn!("prepared archive spool is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!("prepared archive spool is missing")
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     for entry in std::fs::read_dir(&settings.staging_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -156,7 +181,10 @@ pub async fn run(
         else {
             continue;
         };
-        if uuid::Uuid::parse_str(id).is_ok() && entry.file_type()?.is_file() {
+        if uuid::Uuid::parse_str(id).is_ok()
+            && !checkpoints.contains(name)
+            && entry.file_type()?.is_file()
+        {
             std::fs::remove_file(entry.path())?;
         }
     }
@@ -177,16 +205,16 @@ pub async fn run(
     } else {
         store_builder
     };
-    // Archive PUTs must not be automatically repeated while an earlier
-    // request might still complete. We retry confirmation reads instead.
+    // Archive PUTs must not be automatically repeated when a previous request
+    // may still complete. Confirmation retries issue only GET requests.
     let archive_client = store_builder
         .clone()
         .with_retry(RetryConfig {
             max_retries: 0,
             retry_timeout: Duration::from_secs(settings.s3_timeout_seconds),
             backoff: BackoffConfig {
-                init_backoff: Duration::from_secs(settings.worker_retry_seconds),
-                max_backoff: Duration::from_secs(settings.worker_retry_seconds),
+                init_backoff: Duration::from_secs(settings.pack_confirm_interval_seconds),
+                max_backoff: Duration::from_secs(settings.pack_confirm_interval_seconds),
                 base: 2.0,
             },
         })
@@ -207,6 +235,19 @@ pub async fn run(
     };
     let archive_store = wrap_store(archive_client)?;
     let resource_store = wrap_store(resource_client)?;
+    match tokio::time::timeout(
+        Duration::from_secs(settings.cleanup_timeout_seconds),
+        reconcile_interrupted_intents(&mut worker, settings.cleanup_batch_size),
+    )
+    .await
+    {
+        Ok(Ok(count)) if count > 0 => {
+            tracing::info!(count, "interrupted archive intents reconciled")
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "archive intent reconciliation deferred"),
+        Err(_) => tracing::warn!("archive intent reconciliation timed out"),
+    }
     let credentials = s3::creds::Credentials::new(
         Some(&settings.s3_access_key),
         Some(&settings.s3_secret_key),

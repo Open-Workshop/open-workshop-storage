@@ -367,7 +367,11 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         .with_secret_access_key("test")
         .with_allow_http(true)
         .with_virtual_hosted_style_request(false)
-        .with_client_options(ClientOptions::new().with_timeout(std::time::Duration::from_secs(2)))
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(std::time::Duration::from_secs(2)),
+        )
         .with_retry(RetryConfig {
             max_retries: 0,
             ..Default::default()
@@ -379,7 +383,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             .await?
             .into_iter()
             .collect();
-    assert!(commit_archive(
+    let offline_result = commit_archive(
         &mut worker,
         &offline,
         &update_job,
@@ -389,13 +393,22 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         &mut spool,
         1024 * 1024,
         2,
-        &IngestMetrics::new(
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(1)
-        )?
+        &IngestMetrics {
+            s3_put_retries_disabled: true,
+            ..IngestMetrics::new(
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(1),
+            )?
+        },
     )
-    .await
-    .is_err());
+    .await;
+    assert!(offline_result.is_err());
+    let (retry_pack, action): (Vec<u8>, String) = sqlx::query_as("SELECT a.pack_id,CAST(a.state AS CHAR) FROM ow_dedup_operation_packs a JOIN ow_dedup_operation_jobs j ON j.intent_id=a.intent_id WHERE j.job_id=?")
+        .bind(&update_id).fetch_one(&db).await?;
+    assert_eq!(
+        action, "ready",
+        "a refused TCP connection must leave the pack safe to retry"
+    );
     let still_original: u64 =
         sqlx::query_scalar("SELECT source_bytes FROM ow_dedup_archives WHERE object_key=?")
             .bind(keys[0].as_bytes())
@@ -406,6 +419,8 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         "failed S3 write leaves old archive visible"
     );
     worker.defer(&update_id, "temporary S3 failure").await?;
+    worker.shutdown().await?;
+    let mut worker = queue.worker().await?;
     let update_job = worker.next().await?.expect("deferred replacement retried");
     assert_eq!(update_job.id, update_id);
     sqlx::query("UPDATE ow_dedup_chunks SET reference_count=0 WHERE digest=?")
@@ -466,6 +481,15 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         )?,
     )
     .await?;
+    let retry_state: String =
+        sqlx::query_scalar("SELECT CAST(state AS CHAR) FROM ow_dedup_packs WHERE id=?")
+            .bind(retry_pack)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        retry_state, "committed",
+        "retry must reuse the original pack intent"
+    );
     drop(spool);
     let after: std::collections::HashSet<Vec<u8>> =
         sqlx::query_scalar("SELECT id FROM ow_dedup_packs WHERE state='pending'")

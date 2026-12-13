@@ -73,6 +73,77 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // A job with an unresolved S3 outcome must not monopolize the queue.
+        // Its resource intent remains held until the outcome is known.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_retry_schedule (job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, retry_at TIMESTAMP(6) NOT NULL, FOREIGN KEY(job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE) ENGINE=InnoDB")
+            .execute(&pool).await?;
+        // A prepared archive is reusable after process or S3 failure. The
+        // spool itself is a private file; all recovery metadata is in MySQL.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_prepared_archives (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            spool_name VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,\
+            spool_bytes BIGINT UNSIGNED NOT NULL, manifest LONGBLOB NOT NULL,\
+            source_sha256 BINARY(32) NOT NULL, source_bytes BIGINT UNSIGNED NOT NULL,\
+            metrics JSON NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            FOREIGN KEY(job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_prepared_chunks (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            digest BINARY(32) NOT NULL, spool_offset BIGINT UNSIGNED NOT NULL,\
+            plain_bytes INT UNSIGNED NOT NULL, stored_bytes INT UNSIGNED NOT NULL,\
+            PRIMARY KEY(job_id,digest), UNIQUE KEY by_offset(job_id,spool_offset),\
+            FOREIGN KEY(job_id) REFERENCES ow_dedup_prepared_archives(job_id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Reservations are committed before touching S3.  A crashed process
+        // must not silently release an operation whose outcome is unknown.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_intents (\
+            id BINARY(16) PRIMARY KEY,\
+            phase ENUM('reserved','s3_pending','s3_complete') NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_jobs (\
+            intent_id BINARY(16) NOT NULL, job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            PRIMARY KEY(intent_id,job_id), KEY by_job(job_id),\
+            FOREIGN KEY(intent_id) REFERENCES ow_dedup_operation_intents(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_archives (\
+            intent_id BINARY(16) NOT NULL, job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            ordinal INT UNSIGNED NOT NULL,\
+            object_key VARBINARY(512) NOT NULL, manifest LONGBLOB NOT NULL,\
+            source_sha256 BINARY(32) NOT NULL, source_bytes BIGINT UNSIGNED NOT NULL,\
+            PRIMARY KEY(intent_id,job_id), UNIQUE KEY by_ordinal(intent_id,ordinal),\
+            FOREIGN KEY(intent_id,job_id) REFERENCES ow_dedup_operation_jobs(intent_id,job_id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_resources (\
+            kind ENUM('chunk','pack') NOT NULL, resource BINARY(32) NOT NULL,\
+            intent_id BINARY(16) NOT NULL, PRIMARY KEY(kind,resource),\
+            KEY by_intent(intent_id),\
+            FOREIGN KEY(intent_id) REFERENCES ow_dedup_operation_intents(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_claim_lock (id TINYINT PRIMARY KEY) ENGINE=InnoDB",
         )
@@ -170,10 +241,73 @@ impl Queue {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_packs (\
             id BINARY(16) PRIMARY KEY, s3_key VARBINARY(512) NOT NULL UNIQUE,\
-            state ENUM('pending','committed') NOT NULL, stored_bytes BIGINT UNSIGNED NOT NULL,\
+            state ENUM('pending','committed','uploaded') NOT NULL, stored_bytes BIGINT UNSIGNED NOT NULL,\
             frame_count BIGINT UNSIGNED NOT NULL, sha256 BINARY(32) NOT NULL,\
             created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
             KEY pending_age (state,created_at)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        let pack_state_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_packs' AND column_name='state'")
+            .fetch_one(&pool).await?;
+        if pack_state_type == "enum('pending','committed')" {
+            sqlx::query("ALTER TABLE ow_dedup_packs MODIFY state ENUM('pending','committed','uploaded') NOT NULL, ALGORITHM=INPLACE, LOCK=NONE")
+                .execute(&pool).await?;
+        } else if pack_state_type != "enum('pending','committed','uploaded')" {
+            anyhow::bail!("unsupported dedup pack state schema");
+        }
+        // The exact newly allocated packs are persisted with their owner, so
+        // a lost S3 response can be reconciled without guessing from age.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_packs (\
+            intent_id BINARY(16) NOT NULL, pack_id BINARY(16) NOT NULL,\
+            state ENUM('pending','verified','ready') NOT NULL DEFAULT 'ready',\
+            PRIMARY KEY(intent_id,pack_id), UNIQUE KEY by_pack(pack_id),\
+            FOREIGN KEY(intent_id) REFERENCES ow_dedup_operation_intents(id) ON DELETE CASCADE,\
+            FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Append the new variant so existing enum ordinals remain unchanged.
+        let pack_action_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ow_dedup_operation_packs' AND COLUMN_NAME='state'")
+            .fetch_one(&pool).await?;
+        if !pack_action_type.contains("'ready'") {
+            sqlx::query("ALTER TABLE ow_dedup_operation_packs MODIFY state ENUM('pending','verified','ready') NOT NULL DEFAULT 'ready', ALGORITHM=INPLACE, LOCK=NONE")
+                .execute(&pool).await?;
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_operation_pack_chunks (\
+            pack_id BINARY(16) NOT NULL, digest BINARY(32) NOT NULL,\
+            plain_bytes INT UNSIGNED NOT NULL, pack_offset BIGINT UNSIGNED NOT NULL,\
+            stored_bytes INT UNSIGNED NOT NULL, reference_count BIGINT UNSIGNED NOT NULL,\
+            PRIMARY KEY(pack_id,digest), UNIQUE KEY by_offset(pack_id,pack_offset),\
+            FOREIGN KEY(pack_id) REFERENCES ow_dedup_operation_packs(pack_id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // Pins survive Distributor/MySQL disconnects. Their absence must be
+        // checked under the pack row lock before any physical S3 deletion.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_pack_read_pins (\
+            reader_id BINARY(16) NOT NULL, pack_id BINARY(16) NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            PRIMARY KEY(reader_id,pack_id), KEY by_pack(pack_id),\
+            FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
+        // A zero-reference transition schedules the containing pack without
+        // repeatedly scanning the full chunk catalog.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_pack_gc_queue (\
+            pack_id BINARY(16) PRIMARY KEY,\
+            queued_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            KEY by_queued_at(queued_at),\
+            FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)

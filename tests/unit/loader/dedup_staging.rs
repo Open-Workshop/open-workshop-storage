@@ -4,6 +4,46 @@ use crate::loader::dedup::queue::Queue;
 use sha2::{Digest, Sha256};
 
 #[test]
+fn checkpoint_survives_drop_and_restart_without_bypassing_budget() -> anyhow::Result<()> {
+    let root = std::env::temp_dir().join(format!("ow-stage-checkpoint-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let budget = Arc::new(StagingBudget::new(8)?);
+    let chunk = ChunkId([7; 32]);
+    let mut spool = Staging::create_with_budget(&root, 8, 0, budget.clone())?;
+    spool.put(chunk, 4, b"1234")?;
+    let snapshot = spool.checkpoint()?;
+    assert!(spool.put(ChunkId([8; 32]), 1, b"x").is_err());
+    assert!(
+        Staging::restore_checkpoint(&root, snapshot.clone(), 8, 0, budget.clone()).is_err(),
+        "one checkpoint cannot be active twice"
+    );
+    let path = root.join(&snapshot.file_name);
+    drop(spool);
+    assert!(path.exists());
+    let mut other = Staging::create_with_budget(&root, 8, 0, budget.clone())?;
+    assert!(
+        other.write_whole_file(b"12345").is_err(),
+        "preserved bytes remain charged"
+    );
+    drop(other);
+    let restarted = Arc::new(StagingBudget::new(8)?);
+    restarted.account_checkpoint(&path, snapshot.bytes)?;
+    let mut invalid = snapshot.clone();
+    invalid.chunks[0].1.offset = 1;
+    assert!(Staging::restore_checkpoint(&root, invalid, 8, 0, restarted.clone()).is_err());
+    let mut restored = Staging::restore_checkpoint(&root, snapshot, 8, 0, restarted.clone())?;
+    assert_eq!(restored.read_frame(chunk)?, b"1234");
+    restored.release_checkpoint();
+    drop(restored);
+    assert!(!path.exists());
+    let mut next = Staging::create_with_budget(&root, 8, 0, restarted)?;
+    next.write_whole_file(b"12345678")?;
+    drop(next);
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 fn budget_tracks_bytes_reserved_before_they_reach_disk() -> anyhow::Result<()> {
     let budget = StagingBudget::new(10)?;
     let root = std::env::temp_dir();

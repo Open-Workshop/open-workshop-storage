@@ -5,7 +5,7 @@ impl Queue {
     pub async fn stats(&self) -> anyhow::Result<StorageStats> {
         let archives = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(source_bytes),0) AS UNSIGNED) AS source, CAST(COALESCE(SUM(logical_bytes),0) AS UNSIGNED) AS logical, CAST(COALESCE(SUM(chunk_occurrences),0) AS UNSIGNED) AS occurrences FROM ow_dedup_archives").fetch_one(&self.pool).await?;
         let chunks = sqlx::query("SELECT COUNT(*) AS n, CAST(COALESCE(SUM(plain_bytes),0) AS UNSIGNED) AS plain_total, CAST(COALESCE(SUM(stored_bytes),0) AS UNSIGNED) AS stored_total, CAST(COALESCE(SUM(reference_count=0),0) AS UNSIGNED) AS unreferenced, CAST(COALESCE(SUM(IF(reference_count=0,plain_bytes,0)),0) AS UNSIGNED) AS unreferenced_plain, CAST(COALESCE(SUM(IF(reference_count=0,stored_bytes,0)),0) AS UNSIGNED) AS unreferenced_stored FROM ow_dedup_chunks").fetch_one(&self.pool).await?;
-        let packs = sqlx::query("SELECT CAST(COALESCE(SUM(state='committed'),0) AS UNSIGNED) AS committed, CAST(COALESCE(SUM(IF(state='committed',stored_bytes,0)),0) AS UNSIGNED) AS committed_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(IF(state='pending',stored_bytes,0)),0) AS UNSIGNED) AS pending_bytes FROM ow_dedup_packs").fetch_one(&self.pool).await?;
+        let packs = sqlx::query("SELECT CAST(COALESCE(SUM(state='committed'),0) AS UNSIGNED) AS committed, CAST(COALESCE(SUM(IF(state='committed',stored_bytes,0)),0) AS UNSIGNED) AS committed_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(IF(state='pending',stored_bytes,0)),0) AS UNSIGNED) AS pending_bytes, CAST(COALESCE(SUM(state='uploaded'),0) AS UNSIGNED) AS uploaded, CAST(COALESCE(SUM(IF(state='uploaded',stored_bytes,0)),0) AS UNSIGNED) AS uploaded_bytes FROM ow_dedup_packs").fetch_one(&self.pool).await?;
         let files = sqlx::query("SELECT CAST(COALESCE(SUM(state='live'),0) AS UNSIGNED) AS live, CAST(COALESCE(SUM(IF(state='live',size_bytes,0)),0) AS UNSIGNED) AS live_bytes, CAST(COALESCE(SUM(state='pending'),0) AS UNSIGNED) AS pending, CAST(COALESCE(SUM(state='retired'),0) AS UNSIGNED) AS retired, CAST(COALESCE(SUM(IF(state='retired',size_bytes,0)),0) AS UNSIGNED) AS retired_bytes FROM ow_dedup_file_versions").fetch_one(&self.pool).await?;
         let multipart: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_file_uploads")
             .fetch_one(&self.pool)
@@ -32,6 +32,8 @@ impl Queue {
             committed_pack_bytes: packs.try_get("committed_bytes")?,
             pending_packs: packs.try_get("pending")?,
             pending_pack_bytes: packs.try_get("pending_bytes")?,
+            uploaded_packs: packs.try_get("uploaded")?,
+            uploaded_pack_bytes: packs.try_get("uploaded_bytes")?,
             queued_jobs: jobs.try_get("queued")?,
             running_jobs: jobs.try_get("running")?,
             failed_jobs: jobs.try_get("failed")?,

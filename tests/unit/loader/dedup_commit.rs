@@ -150,6 +150,159 @@ async fn unresolved_put_stops_after_configured_confirmation_deadline() {
 }
 
 #[tokio::test]
+async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Result<()> {
+    use crate::loader::dedup::experimental::{prepare_file, ArchiveManifest, ChunkParams};
+    use crate::loader::dedup::queue::Queue;
+    use crate::loader::dedup::staging::{Staging, StagingBudget};
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let pool = queue.read_pool();
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let root = std::env::temp_dir().join(format!("ow-resume-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let budget = Arc::new(StagingBudget::new(1024 * 1024)?);
+    let mut spool = Staging::create_with_budget(&root, 1024 * 1024, 0, budget)?;
+    let content = prepare_file(
+        "data".into(),
+        b"durable archive content".as_slice(),
+        ChunkParams {
+            min: 32768,
+            average: 131072,
+            max: 524288,
+        },
+        1,
+        &mut spool,
+    )?;
+    let manifest = ArchiveManifest {
+        version: 1,
+        chunker: "fastcdc-2020".into(),
+        parameters: [32768, 131072, 524288],
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(1),
+        files: vec![ArchiveFile {
+            content,
+            unix_mode: 0o100644,
+            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            source_metrics: None,
+        }],
+        directories: vec![],
+        directory_metadata: vec![],
+        symlinks: vec![],
+    };
+    let snapshot = spool.checkpoint()?;
+    let job_id = queue
+        .enqueue(
+            &format!("archive/test/{}", uuid::Uuid::new_v4()),
+            "source",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let mut worker = queue.worker().await?;
+    let job = worker
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("job not claimed"))?;
+    assert_eq!(job.id, job_id);
+    let store = LostPutStore {
+        inner: object_store::memory::InMemory::new(),
+        puts: AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
+        hidden_gets: 100,
+    };
+    let metrics = IngestMetrics::new(Duration::from_millis(120), Duration::from_millis(20))?;
+    let first_attempt = commit_archive(
+        &mut worker,
+        &store,
+        &job,
+        &manifest,
+        [3; 32],
+        23,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &metrics,
+    )
+    .await;
+    assert!(
+        first_attempt.is_err(),
+        "the simulated lost response must fail"
+    );
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    let action: String = sqlx::query_scalar("SELECT CAST(p.state AS CHAR) FROM ow_dedup_operation_packs p JOIN ow_dedup_operation_jobs j ON j.intent_id=p.intent_id WHERE j.job_id=?")
+        .bind(&job_id).fetch_one(&pool).await?;
+    assert_eq!(
+        action, "pending",
+        "an ambiguous upload must never be treated as unsent"
+    );
+    drop(spool);
+    worker.shutdown().await?;
+
+    // The original PUT appears after the restart. Restore the exact sealed
+    // spool and ensure the retry confirms that object instead of writing it.
+    store.gets.store(100, Ordering::SeqCst);
+    let mut worker = queue.worker().await?;
+    let retry = worker
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("interrupted job not recovered"))?;
+    assert_eq!(retry.id, job_id);
+    let mut spool = Staging::restore_checkpoint(
+        &root,
+        snapshot,
+        1024 * 1024,
+        0,
+        Arc::new(StagingBudget::new(1024 * 1024)?),
+    )?;
+    commit_archive(
+        &mut worker,
+        &store,
+        &retry,
+        &manifest,
+        [3; 32],
+        23,
+        &mut spool,
+        1024 * 1024,
+        2,
+        &metrics,
+    )
+    .await?;
+    assert_eq!(
+        store.puts.load(Ordering::SeqCst),
+        1,
+        "recovery must not repeat the pack PUT"
+    );
+    assert_eq!(
+        queue
+            .get(&job_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("job missing"))?
+            .status,
+        "complete"
+    );
+    drop(spool);
+    worker.shutdown().await?;
+    assert_eq!(std::fs::read_dir(&root)?.count(), 0);
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn s3_client_does_not_repeat_put_after_server_error() -> anyhow::Result<()> {
     use axum::{
         body::Body,

@@ -93,6 +93,7 @@ struct PreparedWhole {
 }
 
 mod batch;
+mod checkpoint;
 mod prepare;
 mod small_uploads;
 
@@ -288,6 +289,43 @@ pub(super) async fn worker_loop(
         super::observability::claimed(&job.operation);
         crate::shared::telemetry::operation("Storage: process job attempt", job_attributes(&job), async {
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
+        if matches!(job.operation.as_str(), "ingest" | "replace") {
+            let group = match worker.claim_resume_group(&job).await {
+                Ok(group) => group,
+                Err(error) => {
+                    worker.defer(&job.id, &format!("archive recovery group unavailable: {error:#}")).await?;
+                    pause_or_shutdown(Duration::from_secs(settings.worker_retry_seconds), &shutdown).await;
+                    return Ok(());
+                }
+            };
+            if let Some(group) = group {
+                let deferred = flush_staged(&mut worker, store.as_ref(), settings.pack_limit, settings.pack_upload_concurrency, &mut pending).await?;
+                pending_bytes = 0;
+                pending_manifest_memory = 0;
+                if deferred || shutdown.is_cancelled() {
+                    for member in &group { worker.defer(&member.id, "archive recovery postponed").await?; }
+                    return Ok(());
+                }
+                let mut recovered = Vec::with_capacity(group.len());
+                for member in &group {
+                    match checkpoint::load(&settings, member, &lookup_pool).await {
+                        Ok(Some(prepared)) => recovered.push(StagedJob { job: member.clone(), prepared }),
+                        Ok(None) => {
+                            for item in &group { worker.defer(&item.id, "archive checkpoint is missing").await?; }
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            tracing::warn!(job_id=%member.id, %error, "archive checkpoint unavailable");
+                            for item in &group { worker.defer(&item.id, "archive checkpoint unavailable").await?; }
+                            return Ok(());
+                        }
+                    }
+                }
+                let deferred = flush_staged(&mut worker, store.as_ref(), settings.pack_limit, settings.pack_upload_concurrency, &mut recovered).await?;
+                if deferred { pause_or_shutdown(Duration::from_secs(settings.worker_retry_seconds), &shutdown).await; }
+                return Ok(());
+            }
+        }
         let local_hot = if matches!(
             job.operation.as_str(),
             "ingest" | "replace" | "put_file" | "replace_file"
@@ -600,7 +638,12 @@ pub(super) async fn worker_loop(
         let prep_job = job.clone();
         let prep_pool = lookup_pool.clone();
         let runtime = tokio::runtime::Handle::current();
-        let prepared = crate::shared::telemetry::operation(
+        let prepared = match checkpoint::load(&settings, &job, &lookup_pool).await {
+            Ok(Some(prepared)) => {
+                tracing::info!(job_id=%job.id, "restored prepared archive checkpoint");
+                Ok(prepared)
+            }
+            Ok(None) => crate::shared::telemetry::operation(
             "Storage: prepare archive",
             job_attributes(&job),
             async move {
@@ -622,7 +665,9 @@ pub(super) async fn worker_loop(
                 result
             },
         )
-        .await?;
+            .await?,
+            Err(error) => Err(error),
+        };
         if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
             if let Err(error) = incoming.discard_hot_local(id).await {
                 tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
@@ -735,6 +780,8 @@ fn is_transaction_conflict(err: &anyhow::Error) -> bool {
 pub(crate) fn is_backend_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<object_store::Error>()
+            || cause.is::<crate::loader::dedup::commit::PackOutcomeUnknown>()
+            || cause.is::<crate::loader::dedup::commit::ReservationBusy>()
             || cause.is::<s3::error::S3Error>()
             || cause.is::<sqlx::Error>()
             || cause.is::<StoragePaused>()

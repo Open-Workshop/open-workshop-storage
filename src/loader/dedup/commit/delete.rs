@@ -25,6 +25,15 @@ pub(super) async fn decrement_manifest_refs(
         if query.build().execute(&mut **tx).await?.rows_affected() != batch.len() as u64 {
             anyhow::bail!("archive references missing or unreferenced chunks");
         }
+        let mut candidates: QueryBuilder<MySql> = QueryBuilder::new(
+            "INSERT INTO ow_dedup_pack_gc_queue (pack_id) SELECT DISTINCT pack_id FROM ow_dedup_chunks WHERE reference_count=0 AND digest IN ("
+        );
+        let mut selected = candidates.separated(",");
+        for id in batch {
+            selected.push_bind(id.0.to_vec());
+        }
+        selected.push_unseparated(") ON DUPLICATE KEY UPDATE queued_at=queued_at");
+        candidates.build().execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -42,7 +51,7 @@ pub async fn delete_archive_metadata(
     worker: &mut Worker,
     object_key: &str,
 ) -> anyhow::Result<bool> {
-    delete_archive_transaction(worker, object_key, None, None).await
+    delete_with_reservation(worker, object_key, None, None).await
 }
 
 /// Delete and complete the claimed durable job in the same transaction.
@@ -50,7 +59,7 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
     if job.operation != "delete" || job.status != "running" {
         anyhow::bail!("expected a running delete job");
     }
-    delete_archive_transaction(
+    delete_with_reservation(
         worker,
         &job.object_key,
         Some(&job.id),
@@ -59,23 +68,52 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
     .await
 }
 
+async fn delete_with_reservation(
+    worker: &mut Worker,
+    object_key: &str,
+    job_id: Option<&str>,
+    expected_generation: Option<&serde_json::Value>,
+) -> anyhow::Result<bool> {
+    worker.assert_lock().await?;
+    let (intent, manifest) = reservation::acquire_delete(worker, object_key, job_id).await?;
+    let result = delete_archive_transaction(
+        worker,
+        object_key,
+        job_id,
+        expected_generation,
+        intent,
+        manifest.as_deref(),
+    )
+    .await;
+    if result.is_err() {
+        reservation::cancel_unstarted(worker, intent).await;
+    }
+    result
+}
+
 async fn delete_archive_transaction(
     worker: &mut Worker,
     object_key: &str,
     job_id: Option<&str>,
     expected_generation: Option<&serde_json::Value>,
+    intent: uuid::Uuid,
+    reserved_manifest: Option<&[u8]>,
 ) -> anyhow::Result<bool> {
     if object_key.is_empty() || object_key.len() > 512 || object_key.contains('\0') {
         anyhow::bail!("invalid object key");
     }
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
+    crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
     let result: anyhow::Result<bool> = async {
     let blob: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=? FOR UPDATE")
             .bind(object_key.as_bytes())
             .fetch_optional(&mut *tx)
             .await?;
+    if blob.as_deref() != reserved_manifest {
+        return Err(ReservationBusy.into());
+    }
     if let Some(expected) = expected_generation {
         match expected {
             serde_json::Value::Null if blob.is_none() => {}
@@ -124,6 +162,7 @@ async fn delete_archive_transaction(
     }.await;
     match result {
         Ok(deleted) => {
+            crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
             tx.commit().await?;
             Ok(deleted)
         }

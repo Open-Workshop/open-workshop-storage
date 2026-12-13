@@ -333,10 +333,11 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
     let data2 = format!("two-{token}");
     let m1 = manifest(&mut spool1, &[("file", data1.as_slice())])?;
     let m2 = manifest(&mut spool2, &[("file", data2.as_bytes())])?;
-    let metrics = IngestMetrics::new(
+    let mut metrics = IngestMetrics::new(
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(1),
     )?;
+    metrics.s3_put_retries_disabled = true;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);
@@ -348,7 +349,11 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
         .with_secret_access_key("test")
         .with_allow_http(true)
         .with_virtual_hosted_style_request(false)
-        .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(2)))
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(Duration::from_secs(2)),
+        )
         .with_retry(RetryConfig {
             max_retries: 0,
             ..Default::default()
@@ -399,12 +404,20 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
         2,
         "both in-flight packs must be tracked before the S3 failure"
     );
-    let retried1 = worker.next().await?.unwrap();
-    let retried2 = worker.next().await?.unwrap();
-    assert_eq!((&retried1.id, &retried2.id), (&id1, &id2));
+    let first = worker.next().await?.unwrap();
+    let group = worker
+        .claim_resume_group(&first)
+        .await?
+        .expect("interrupted batch has an intent");
+    assert_eq!(
+        group.iter().map(|job| &job.id).collect::<Vec<_>>(),
+        vec![&id1, &id2]
+    );
+    let retried1 = &group[0];
+    let retried2 = &group[1];
     let mut retry_items = [
         BatchItem {
-            job: &retried1,
+            job: retried1,
             manifest: &m1,
             source_sha256: [1; 32],
             source_bytes: 1,
@@ -412,7 +425,7 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
             metrics: &metrics,
         },
         BatchItem {
-            job: &retried2,
+            job: retried2,
             manifest: &m2,
             source_sha256: [2; 32],
             source_bytes: 1,
@@ -428,7 +441,7 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
         2,
     )
     .await?;
-    for job in [&retried1, &retried2] {
+    for job in [retried1, retried2] {
         let states:Vec<String> = sqlx::query_scalar("SELECT CAST(status AS CHAR) FROM ow_dedup_job_attempts WHERE job_id=? ORDER BY attempt")
             .bind(&job.id).fetch_all(&db).await?;
         assert_eq!(states, ["deferred", "complete"]);

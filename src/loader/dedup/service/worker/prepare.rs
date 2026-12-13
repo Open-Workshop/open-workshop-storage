@@ -150,6 +150,8 @@ pub(super) fn prepare(
         settings.disk_reserve,
         settings.staging_budget.clone(),
     )?;
+    let checkpoint_pool = pool.clone();
+    let checkpoint_runtime = runtime.clone();
     let mut spool = BufferedStaging::new(staging, pool, runtime);
     let limits = ArchiveLimits {
         max_entries: settings.max_archive_entries,
@@ -169,7 +171,7 @@ pub(super) fn prepare(
     if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during processing");
     }
-    Ok(Prepared {
+    let mut prepared = Prepared {
         spool,
         manifest,
         source_sha: before,
@@ -182,10 +184,19 @@ pub(super) fn prepare(
             source_seek_calls: input.seek_calls,
             lookup,
             s3_checksum_verified: settings.s3_checksum_verified,
-            s3_confirm_timeout: Duration::from_secs(settings.s3_timeout_seconds),
-            s3_confirm_interval: Duration::from_secs(settings.worker_retry_seconds),
+            s3_put_retries_disabled: true,
+            s3_confirm_timeout: Duration::from_secs(settings.pack_confirm_timeout_seconds),
+            s3_confirm_interval: Duration::from_secs(settings.pack_confirm_interval_seconds),
         },
-    })
+    };
+    super::checkpoint::save(
+        settings,
+        job,
+        &mut prepared,
+        &checkpoint_pool,
+        &checkpoint_runtime,
+    )?;
+    Ok(prepared)
 }
 
 pub(super) fn prepare_whole(

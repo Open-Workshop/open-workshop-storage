@@ -15,11 +15,13 @@ use crate::loader::dedup::queue::{Job, Worker};
 use crate::loader::dedup::staging::{LookupMetrics, Staging};
 
 const LOOKUP_BATCH: usize = 300;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 mod batch;
 mod delete;
 mod move_archive;
 mod pack;
+mod reconcile;
+mod reservation;
 mod single;
 
 pub use batch::commit_batch;
@@ -29,10 +31,16 @@ pub use move_archive::commit_archive_move;
 pub use pack::cleanup_abandoned_packs;
 #[cfg(test)]
 use pack::upload_registered_pack;
-use pack::{drain_packs, queue_pack};
+pub(crate) use pack::PackOutcomeUnknown;
+use pack::{drain_packs, queue_pack, resume_packs};
+pub(crate) use reconcile::reconcile_interrupted_intents;
+pub(crate) use reservation::ReservationBusy;
 pub use single::commit_archive;
 
-fn encode_manifest_bounded(manifest: &ArchiveManifest, limit: usize) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn encode_manifest_bounded(
+    manifest: &ArchiveManifest,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     match encode_archive_manifest(manifest, limit) {
         Ok(bytes) => Ok(bytes),
         Err(ManifestCodecError::TooLarge) => {
@@ -87,11 +95,17 @@ pub struct IngestMetrics {
     /// True only when the S3 client sends SHA-256 checksums and the
     /// configured provider is known to reject incorrect checksums.
     pub s3_checksum_verified: bool,
+    /// True only when the caller constructed the archive S3 client with
+    /// automatic PUT retries disabled. Otherwise an earlier attempt may have
+    /// reached S3 even if the last attempt was refused before connecting.
+    pub s3_put_retries_disabled: bool,
+    /// Bounds confirmation reads after an ambiguous S3 PUT.
     pub s3_confirm_timeout: std::time::Duration,
     pub s3_confirm_interval: std::time::Duration,
 }
 
 impl IngestMetrics {
+    /// Empty counters for a caller which explicitly supplies retry policy.
     pub fn new(
         s3_confirm_timeout: std::time::Duration,
         s3_confirm_interval: std::time::Duration,
@@ -110,6 +124,7 @@ impl IngestMetrics {
             source_seek_calls: 0,
             lookup: LookupMetrics::default(),
             s3_checksum_verified: false,
+            s3_put_retries_disabled: false,
             s3_confirm_timeout,
             s3_confirm_interval,
         })

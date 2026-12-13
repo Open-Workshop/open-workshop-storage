@@ -29,6 +29,74 @@ pub async fn commit_archive(
     metrics: &IngestMetrics,
 ) -> anyhow::Result<()> {
     metrics.validate_s3_confirmation()?;
+    worker.assert_lock().await?;
+    let checkpoint = reservation::ArchiveCheckpoint {
+        job,
+        manifest,
+        source_sha256,
+        source_bytes,
+    };
+    let existing = reservation::resume(worker, std::slice::from_ref(&checkpoint)).await?;
+    let intent = match existing {
+        Some(intent) => intent,
+        None => {
+            reservation::acquire(
+                worker,
+                &[(&job.object_key, manifest, job.operation == "replace")],
+                &[&job.id],
+            )
+            .await?
+        }
+    };
+    let saved = if existing.is_some() {
+        Ok(())
+    } else {
+        reservation::record_archives(worker, intent, &[checkpoint]).await
+    };
+    let result = match saved {
+        Ok(()) => {
+            commit_reserved_archive(
+                worker,
+                store,
+                job,
+                manifest,
+                source_sha256,
+                source_bytes,
+                spool,
+                pack_limit,
+                concurrency,
+                metrics,
+                intent,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if result.is_ok() {
+        spool.release_checkpoint();
+    } else {
+        reservation::cancel_unstarted(worker, intent).await;
+    }
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The intent covers the same explicit archive inputs throughout the operation"
+)]
+async fn commit_reserved_archive(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    job: &Job,
+    manifest: &ArchiveManifest,
+    source_sha256: [u8; 32],
+    source_bytes: u64,
+    spool: &mut Staging,
+    pack_limit: usize,
+    concurrency: usize,
+    metrics: &IngestMetrics,
+    intent: uuid::Uuid,
+) -> anyhow::Result<()> {
     if !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit) {
         anyhow::bail!("pack size limit must be between 1 and 128 MiB");
     }
@@ -81,6 +149,7 @@ pub async fn commit_archive(
                 }),
             )
             .await?;
+        crate::loader::dedup::queue::operation_locks::cancel(&worker.pool, intent).await?;
         return Ok(());
     }
     let mut ordered = Vec::new();
@@ -132,14 +201,46 @@ pub async fn commit_archive(
             }
         }
     }
-    let mut new_packs = Vec::new();
+    let mut new_packs =
+        resume_packs(worker, store, intent, metrics, &mut [spool], pack_limit).await?;
+    let mut already_packed = HashSet::new();
+    let expected_sizes: HashMap<_, _> = manifest
+        .files
+        .iter()
+        .flat_map(|file| {
+            file.content
+                .chunks
+                .iter()
+                .map(|chunk| (chunk.id, chunk.plain_size))
+        })
+        .collect();
+    let mut new_plain = 0u64;
+    let mut new_stored = 0u64;
+    for pack in &new_packs {
+        for chunk in &pack.chunks {
+            if expected_sizes.get(&chunk.id) != Some(&chunk.plain)
+                || existing.contains_key(&chunk.id)
+                || chunk.references != 1
+                || !already_packed.insert(chunk.id)
+            {
+                anyhow::bail!("checkpoint pack does not match the archive manifest");
+            }
+            new_plain = new_plain
+                .checked_add(u64::from(chunk.plain))
+                .ok_or_else(|| anyhow::anyhow!("checkpoint plain size overflow"))?;
+            new_stored = new_stored
+                .checked_add(u64::from(chunk.stored))
+                .ok_or_else(|| anyhow::anyhow!("checkpoint stored size overflow"))?;
+        }
+    }
     let mut timings = UploadTimings::default();
     let mut uploads = FuturesUnordered::new();
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
-    let mut new_plain = 0u64;
-    let mut new_stored = 0u64;
-    for id in ordered.iter().filter(|id| !existing.contains_key(id)) {
+    for id in ordered
+        .iter()
+        .filter(|id| !existing.contains_key(id) && !already_packed.contains(id))
+    {
         let meta = *spool
             .chunks()
             .get(id)
@@ -159,6 +260,8 @@ pub async fn commit_archive(
                 &mut timings,
                 concurrency,
                 metrics.s3_checksum_verified,
+                metrics.s3_put_retries_disabled,
+                intent,
                 metrics.s3_confirm_timeout,
                 metrics.s3_confirm_interval,
             )
@@ -194,15 +297,29 @@ pub async fn commit_archive(
             &mut timings,
             concurrency,
             metrics.s3_checksum_verified,
+            metrics.s3_put_retries_disabled,
+            intent,
             metrics.s3_confirm_timeout,
             metrics.s3_confirm_interval,
         )
         .await?;
     }
-    drain_packs(&mut uploads, &mut new_packs, &mut timings).await?;
+    drain_packs(
+        &worker.pool,
+        intent,
+        &mut uploads,
+        &mut new_packs,
+        &mut timings,
+    )
+    .await?;
+    if !new_packs.is_empty() {
+        crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
+            .await?;
+    }
 
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
+    crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
     if job.operation == "replace" {
         let current: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT manifest FROM ow_dedup_archives WHERE object_key=? FOR UPDATE",
@@ -256,7 +373,7 @@ pub async fn commit_archive(
             query.build().execute(&mut *tx).await?;
         }
         let result = sqlx::query(
-            "UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='pending'",
+            "UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='uploaded'",
         )
         .bind(pack.verification_method)
         .bind(pack.id.to_vec())
@@ -300,6 +417,11 @@ pub async fn commit_archive(
     }
     sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
         .bind(&job.id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM ow_dedup_prepared_archives WHERE job_id=?")
+        .bind(&job.id)
+        .execute(&mut *tx)
+        .await?;
+    crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
     tx.commit().await?;
     Ok(())
 }

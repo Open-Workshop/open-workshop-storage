@@ -3,6 +3,61 @@
 use open_workshop_storage::loader::dedup::commit::commit_delete;
 use open_workshop_storage::loader::dedup::queue::Queue;
 
+#[tokio::test]
+async fn uncertain_pack_delays_only_related_queue_work() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(
+        database.ends_with("_test"),
+        "dedicated test database required"
+    );
+    let queue = Queue::open(&url, &database).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&db)
+    .await?;
+    let token = uuid::Uuid::new_v4();
+    let key = format!("test/{token}/shared");
+    let first = queue
+        .enqueue(&key, "one.zip", &serde_json::json!({}))
+        .await?;
+    let same = queue
+        .enqueue(&key, "two.zip", &serde_json::json!({}))
+        .await?;
+    let other = queue
+        .enqueue(
+            &format!("test/{token}/other"),
+            "three.zip",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let mut worker = queue.worker().await?;
+    assert_eq!(worker.next().await?.unwrap().id, first);
+    worker.defer_for(&first, "S3 outcome unknown", 3600).await?;
+    assert_eq!(
+        worker.next().await?.unwrap().id,
+        other,
+        "an unrelated archive can proceed"
+    );
+    worker.finish(&other, None).await?;
+    assert!(
+        worker.next().await?.is_none(),
+        "a later job for the same key remains blocked"
+    );
+    sqlx::query("UPDATE ow_dedup_retry_schedule SET retry_at=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE job_id=?")
+        .bind(&first).execute(&db).await?;
+    assert_eq!(worker.next().await?.unwrap().id, first);
+    worker.finish(&first, None).await?;
+    assert_eq!(worker.next().await?.unwrap().id, same);
+    worker.finish(&same, None).await?;
+    worker.shutdown().await?;
+    Ok(())
+}
+
 // Explicit opt-in: the database must be isolated and dedicated to tests.
 #[tokio::test]
 async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> {

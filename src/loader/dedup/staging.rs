@@ -190,6 +190,16 @@ pub struct Staging {
     budget: Option<Arc<StagingBudget>>,
     reserved: u64,
     pending: u64,
+    persistent: bool,
+}
+
+/// A durable spool name and index. Metadata is stored in MySQL; only the
+/// compressed frames themselves live in the staging directory.
+#[derive(Clone, Debug)]
+pub struct StagingSnapshot {
+    pub file_name: String,
+    pub bytes: u64,
+    pub chunks: Vec<(ChunkId, StagedChunk)>,
 }
 
 /// Shared by the archive and resource preparation lanes in one Loader.
@@ -202,6 +212,12 @@ pub struct StagingBudget {
 struct BudgetUsage {
     used: u64,
     pending: u64,
+    persistent: HashMap<PathBuf, PersistentReservation>,
+}
+
+struct PersistentReservation {
+    bytes: u64,
+    active: bool,
 }
 
 #[derive(Debug)]
@@ -274,9 +290,100 @@ impl StagingBudget {
             usage.pending = usage.pending.saturating_sub(pending);
         }
     }
+
+    fn preserve(&self, path: &Path, bytes: u64) -> io::Result<()> {
+        let mut usage = self
+            .usage
+            .lock()
+            .map_err(|_| io::Error::other("staging budget poisoned"))?;
+        if usage.persistent.contains_key(path) {
+            return Err(io::Error::other("staging checkpoint already registered"));
+        }
+        usage.persistent.insert(
+            path.to_path_buf(),
+            PersistentReservation {
+                bytes,
+                active: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Account a checkpoint at startup before any new staging work begins.
+    pub fn account_checkpoint(&self, path: &Path, bytes: u64) -> io::Result<()> {
+        let mut usage = self
+            .usage
+            .lock()
+            .map_err(|_| io::Error::other("staging budget poisoned"))?;
+        if let Some(existing) = usage.persistent.get(path) {
+            return if existing.bytes == bytes {
+                Ok(())
+            } else {
+                Err(io::Error::other("checkpoint size changed"))
+            };
+        }
+        let next = usage
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| io::Error::other(StagingBudgetExhausted))?;
+        if next > self.limit {
+            return Err(io::Error::other(StagingBudgetExhausted));
+        }
+        usage.used = next;
+        usage.persistent.insert(
+            path.to_path_buf(),
+            PersistentReservation {
+                bytes,
+                active: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn activate_checkpoint(&self, path: &Path, bytes: u64) -> io::Result<()> {
+        self.account_checkpoint(path, bytes)?;
+        let mut usage = self
+            .usage
+            .lock()
+            .map_err(|_| io::Error::other("staging budget poisoned"))?;
+        let entry = usage
+            .persistent
+            .get_mut(path)
+            .ok_or_else(|| io::Error::other("checkpoint accounting missing"))?;
+        if entry.active {
+            return Err(io::Error::other("checkpoint is already in use"));
+        }
+        entry.active = true;
+        Ok(())
+    }
+
+    fn deactivate_checkpoint(&self, path: &Path) {
+        if let Ok(mut usage) = self.usage.lock() {
+            if let Some(entry) = usage.persistent.get_mut(path) {
+                entry.active = false;
+            }
+        }
+    }
+
+    fn forget_checkpoint(&self, path: &Path) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.persistent.remove(path);
+        }
+    }
 }
 
 impl Staging {
+    pub fn checkpoint_path(directory: &Path, file_name: &str) -> io::Result<PathBuf> {
+        let id = file_name
+            .strip_prefix("ow-dedup-")
+            .and_then(|v| v.strip_suffix(".spool"))
+            .and_then(|v| uuid::Uuid::parse_str(v).ok())
+            .ok_or_else(|| io::Error::other("invalid checkpoint filename"))?;
+        if file_name != format!("ow-dedup-{id}.spool") {
+            return Err(io::Error::other("invalid checkpoint filename"));
+        }
+        Ok(directory.join(file_name))
+    }
     /// `directory` must be a dedicated Loader scratch directory, not the
     /// original storage tree. The generated filename is never user supplied.
     pub fn create(directory: &Path, limit: u64) -> io::Result<Self> {
@@ -313,6 +420,7 @@ impl Staging {
             budget: None,
             reserved: 0,
             pending: 0,
+            persistent: false,
         })
     }
 
@@ -358,6 +466,105 @@ impl Staging {
         self.bytes
     }
 
+    /// Sync and preserve a completed spool before recording its checkpoint.
+    /// Further writes are rejected once its on-disk contents are sealed.
+    pub fn checkpoint(&mut self) -> io::Result<StagingSnapshot> {
+        if self.persistent {
+            return Err(io::Error::other("staging already checkpointed"));
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("staging file closed"))?;
+        file.sync_all()?;
+        if file.metadata()?.len() != self.bytes {
+            return Err(io::Error::other("staging size changed"));
+        }
+        if self.budget.is_some() && self.reserved != self.bytes {
+            return Err(io::Error::other("staging reservation does not match spool"));
+        }
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or_else(|| io::Error::other("invalid staging filename"))?
+            .to_owned();
+        if let Some(budget) = &self.budget {
+            budget.preserve(&self.path, self.reserved)?;
+        }
+        self.persistent = true;
+        Ok(StagingSnapshot {
+            file_name,
+            bytes: self.bytes,
+            chunks: self
+                .chunks
+                .iter()
+                .map(|(id, chunk)| (*id, *chunk))
+                .collect(),
+        })
+    }
+
+    /// Reopen a previously recorded spool only after validating every frame
+    /// boundary. No user-controlled path can escape the dedicated directory.
+    pub fn restore_checkpoint(
+        directory: &Path,
+        snapshot: StagingSnapshot,
+        limit: u64,
+        minimum_free: u64,
+        budget: Arc<StagingBudget>,
+    ) -> io::Result<Self> {
+        if snapshot.bytes > limit {
+            return Err(io::Error::other("invalid checkpoint name or size"));
+        }
+        let path = Self::checkpoint_path(directory, &snapshot.file_name)?;
+        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(io::Error::other("checkpoint is not a regular file"));
+        }
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        if file.metadata()?.len() != snapshot.bytes {
+            return Err(io::Error::other("checkpoint file size changed"));
+        }
+        let mut ordered = snapshot.chunks.clone();
+        ordered.sort_unstable_by_key(|(_, chunk)| chunk.offset);
+        let mut end = 0u64;
+        let mut chunks = HashMap::with_capacity(ordered.len());
+        for (id, chunk) in ordered {
+            if chunk.offset != end
+                || chunk.plain_bytes == 0
+                || chunk.stored_bytes == 0
+                || chunks.insert(id, chunk).is_some()
+            {
+                return Err(io::Error::other("invalid checkpoint frame index"));
+            }
+            end = end
+                .checked_add(u64::from(chunk.stored_bytes))
+                .ok_or_else(|| io::Error::other("checkpoint size overflow"))?;
+        }
+        if end != snapshot.bytes {
+            return Err(io::Error::other(
+                "checkpoint frame index does not cover spool",
+            ));
+        }
+        budget.activate_checkpoint(&path, snapshot.bytes)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            chunks,
+            bytes: snapshot.bytes,
+            limit,
+            minimum_free,
+            budget: Some(budget),
+            reserved: snapshot.bytes,
+            pending: 0,
+            persistent: true,
+        })
+    }
+
+    /// Call only after the associated database checkpoint is durably removed.
+    pub fn release_checkpoint(&mut self) {
+        self.persistent = false;
+    }
+
     pub fn check_reserve(&self, additional: u64) -> io::Result<()> {
         if fs2::available_space(&self.path)? < self.minimum_free.saturating_add(additional) {
             return Err(io::Error::other(DiskReserveReached));
@@ -369,6 +576,9 @@ impl Staging {
     /// guarantees as an archive spool. The returned descriptor is for reading;
     /// keep this Staging value alive until the upload has finished.
     pub fn write_whole_file(&mut self, data: &[u8]) -> io::Result<File> {
+        if self.persistent {
+            return Err(io::Error::other("checkpointed staging is read-only"));
+        }
         if self.bytes != 0 || !self.chunks.is_empty() || data.is_empty() {
             return Err(io::Error::other("whole-file staging must be empty"));
         }
@@ -413,6 +623,9 @@ impl ChunkSink for Staging {
     }
 
     fn put(&mut self, id: ChunkId, plain_bytes: u32, frame: &[u8]) -> io::Result<()> {
+        if self.persistent {
+            return Err(io::Error::other("checkpointed staging is read-only"));
+        }
         if self.chunks.contains_key(&id) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -452,6 +665,12 @@ impl ChunkSink for Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         drop(self.file.take());
+        if self.persistent {
+            if let Some(budget) = &self.budget {
+                budget.deactivate_checkpoint(&self.path);
+            }
+            return;
+        }
         let removed = std::fs::remove_file(&self.path);
         let gone = match removed {
             Ok(()) => true,
@@ -465,7 +684,10 @@ impl Drop for Staging {
         if gone {
             if let Some(budget) = &self.budget {
                 budget.release(self.reserved, self.pending);
+                budget.forget_checkpoint(&self.path);
             }
+        } else if let Some(budget) = &self.budget {
+            budget.deactivate_checkpoint(&self.path);
         }
     }
 }

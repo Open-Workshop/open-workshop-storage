@@ -12,7 +12,7 @@ pub async fn cleanup_abandoned_packs(
         anyhow::bail!("invalid pending-pack cleanup limits");
     }
     worker.assert_lock().await?;
-    let rows = sqlx::query("SELECT p.id,p.s3_key FROM ow_dedup_packs p WHERE p.state='pending' AND p.created_at<=DATE_SUB(CURRENT_TIMESTAMP(6),INTERVAL ? SECOND) AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id) ORDER BY p.created_at LIMIT ?")
+    let rows = sqlx::query("SELECT p.id,p.s3_key FROM ow_dedup_packs p WHERE p.state='pending' AND p.created_at<=DATE_SUB(CURRENT_TIMESTAMP(6),INTERVAL ? SECOND) AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id) AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_packs a WHERE a.pack_id=p.id) ORDER BY p.created_at LIMIT ?")
         .bind(grace_seconds).bind(limit).fetch_all(&mut *worker.connection).await?;
     let mut removed = 0;
     for row in rows {
@@ -24,16 +24,41 @@ pub async fn cleanup_abandoned_packs(
         if key != format!("packs/{id}") {
             anyhow::bail!("refusing cleanup of unexpected pack key");
         }
+        // A pending pack can be adopted by a recovering operation after the
+        // initial scan. Reserve it and recheck before touching S3.
+        let intent = uuid::Uuid::new_v4();
+        if !crate::loader::dedup::queue::operation_locks::try_reserve(
+            &worker.pool,
+            intent,
+            &[crate::loader::dedup::queue::operation_locks::Resource::Pack(*id.as_bytes())],
+        )
+        .await?
+        {
+            continue;
+        }
+        let eligible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_packs p WHERE p.id=? AND p.state='pending' AND p.created_at<=DATE_SUB(CURRENT_TIMESTAMP(6),INTERVAL ? SECOND) AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id) AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_packs a WHERE a.pack_id=p.id)")
+            .bind(id.as_bytes().to_vec()).bind(grace_seconds).fetch_one(&mut *worker.connection).await?;
+        if eligible != 1 {
+            crate::loader::dedup::queue::operation_locks::cancel(&worker.pool, intent).await?;
+            continue;
+        }
+        crate::loader::dedup::queue::operation_locks::mark_s3_pending(&worker.pool, intent).await?;
         match store.delete(&Path::from(key)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(error.into()),
         }
+        crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
+            .await?;
         // Keep the row unless it is still pending and still unreferenced.
-        let result = sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=ow_dedup_packs.id)")
-            .bind(id.as_bytes().to_vec()).execute(&mut *worker.connection).await?;
+        let mut tx = worker.connection.begin().await?;
+        crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
+        let result = sqlx::query("DELETE FROM ow_dedup_packs WHERE id=? AND state='pending' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=ow_dedup_packs.id) AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_packs a WHERE a.pack_id=ow_dedup_packs.id)")
+            .bind(id.as_bytes().to_vec()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             anyhow::bail!("pending pack state changed during cleanup");
         }
+        crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
+        tx.commit().await?;
         removed += 1;
     }
     Ok(removed)
@@ -41,12 +66,21 @@ pub async fn cleanup_abandoned_packs(
 
 type PendingPacks<'a> = FuturesUnordered<BoxFuture<'a, anyhow::Result<(NewPack, UploadTimings)>>>;
 
-fn collect_pack(
+async fn collect_pack(
+    pool: &sqlx::MySqlPool,
+    intent: uuid::Uuid,
     result: anyhow::Result<(NewPack, UploadTimings)>,
     packs: &mut Vec<NewPack>,
     timings: &mut UploadTimings,
 ) -> anyhow::Result<()> {
     let (pack, item) = result?;
+    crate::loader::dedup::queue::operation_locks::mark_pack_verified(
+        pool,
+        intent,
+        uuid::Uuid::from_bytes(pack.id),
+        pack.verification_method,
+    )
+    .await?;
     timings.put_ms = timings.put_ms.saturating_add(item.put_ms);
     timings.verify_ms = timings.verify_ms.saturating_add(item.verify_ms);
     packs.push(pack);
@@ -54,14 +88,24 @@ fn collect_pack(
 }
 
 pub(super) async fn drain_packs(
+    pool: &sqlx::MySqlPool,
+    intent: uuid::Uuid,
     uploads: &mut PendingPacks<'_>,
     packs: &mut Vec<NewPack>,
     timings: &mut UploadTimings,
 ) -> anyhow::Result<()> {
+    let mut first_error = None;
     while let Some(result) = uploads.next().await {
-        collect_pack(result, packs, timings)?;
+        if let Err(error) = collect_pack(pool, intent, result, packs, timings).await {
+            if first_error.is_none() || error.is::<PackOutcomeUnknown>() {
+                first_error = Some(error);
+            }
+        }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[expect(
@@ -78,6 +122,8 @@ pub(super) async fn queue_pack<'a>(
     timings: &mut UploadTimings,
     concurrency: usize,
     checksum_verified: bool,
+    put_retries_disabled: bool,
+    intent: uuid::Uuid,
     confirm_timeout: std::time::Duration,
     confirm_interval: std::time::Duration,
 ) -> anyhow::Result<()> {
@@ -85,10 +131,113 @@ pub(super) async fn queue_pack<'a>(
     let id = *uuid::Uuid::new_v4().as_bytes();
     let key = format!("packs/{}", uuid::Uuid::from_bytes(id));
     let hash = Sha256::digest(&data).to_vec();
+    let mut tx = worker.connection.begin().await?;
     sqlx::query("INSERT INTO ow_dedup_packs (id,s3_key,state,stored_bytes,frame_count,sha256) VALUES (?,?,'pending',?,?,?)")
         .bind(id.to_vec()).bind(key.as_bytes()).bind(data.len() as u64).bind(chunks.len() as u64).bind(&hash)
-        .execute(&mut *worker.connection).await?;
-    uploads.push(Box::pin(upload_registered_pack(
+        .execute(&mut *tx).await?;
+    let frames: Vec<_> = chunks
+        .iter()
+        .map(
+            |chunk| crate::loader::dedup::queue::operation_locks::PackChunk {
+                digest: chunk.id.0,
+                plain_bytes: chunk.plain,
+                offset: chunk.offset,
+                stored_bytes: chunk.stored,
+                references: chunk.references,
+            },
+        )
+        .collect();
+    crate::loader::dedup::queue::operation_locks::register_new_pack(
+        &mut tx,
+        intent,
+        uuid::Uuid::from_bytes(id),
+        &frames,
+    )
+    .await?;
+    tx.commit().await?;
+    uploads.push(Box::pin(send_registered_pack(
+        worker.pool.clone(),
+        intent,
+        store,
+        data,
+        chunks,
+        id,
+        key,
+        hash,
+        checksum_verified,
+        put_retries_disabled,
+        confirm_timeout,
+        confirm_interval,
+    )));
+    if uploads.len() >= concurrency {
+        let completed = collect_pack(
+            &worker.pool,
+            intent,
+            uploads.next().await.expect("registered upload"),
+            packs,
+            timings,
+        )
+        .await;
+        if let Err(error) = completed {
+            // Let already-started PUTs resolve and record their outcomes.
+            // Dropping them here would turn known outcomes into ambiguous ones.
+            if let Err(other) = drain_packs(&worker.pool, intent, uploads, packs, timings).await {
+                tracing::warn!(%other, "another in-flight pack also failed");
+                if other.is::<PackOutcomeUnknown>() {
+                    return Err(other);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the last S3 connection attempt was refused: {0}")]
+struct PackNotSent(#[source] object_store::Error);
+
+#[derive(Debug, thiserror::Error)]
+#[error("S3 outcome for pack {pack} is still unknown")]
+pub(crate) struct PackOutcomeUnknown {
+    pack: uuid::Uuid,
+}
+
+fn connection_refused(error: &object_store::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if current
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The immutable pack and its durable intent must travel together"
+)]
+async fn send_registered_pack(
+    pool: sqlx::MySqlPool,
+    intent: uuid::Uuid,
+    store: &dyn ObjectStore,
+    data: Vec<u8>,
+    chunks: Vec<NewChunk>,
+    id: [u8; 16],
+    key: String,
+    hash: Vec<u8>,
+    checksum_verified: bool,
+    put_retries_disabled: bool,
+    confirm_timeout: std::time::Duration,
+    confirm_interval: std::time::Duration,
+) -> anyhow::Result<(NewPack, UploadTimings)> {
+    let pack_id = uuid::Uuid::from_bytes(id);
+    crate::loader::dedup::queue::operation_locks::mark_pack_sending(&pool, intent, pack_id).await?;
+    let result = upload_registered_pack(
         store,
         data,
         chunks,
@@ -98,15 +247,16 @@ pub(super) async fn queue_pack<'a>(
         checksum_verified,
         confirm_timeout,
         confirm_interval,
-    )));
-    if uploads.len() >= concurrency {
-        collect_pack(
-            uploads.next().await.expect("registered upload"),
-            packs,
-            timings,
-        )?;
+    )
+    .await;
+    if put_retries_disabled && result.as_ref().is_err_and(|e| e.is::<PackNotSent>()) {
+        crate::loader::dedup::queue::operation_locks::mark_pack_unsent(&pool, intent, pack_id)
+            .await?;
+    } else if result.as_ref().is_err_and(|e| e.is::<PackNotSent>()) {
+        // A client with internal retries may have sent an earlier attempt.
+        return Err(PackOutcomeUnknown { pack: pack_id }.into());
     }
-    Ok(())
+    result
 }
 
 #[expect(
@@ -130,6 +280,7 @@ pub(super) async fn upload_registered_pack(
     }
     let mut timings = UploadTimings::default();
     let path = Path::from(key);
+    let expected_size = data.len() as u64;
     let started = Instant::now();
     let put_result = store
         .put_opts(
@@ -141,6 +292,16 @@ pub(super) async fn upload_registered_pack(
             },
         )
         .await;
+    if let Err(error) = &put_result {
+        if connection_refused(error) {
+            return Err(PackNotSent(
+                put_result
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("missing connection error"))?,
+            )
+            .into());
+        }
+    }
     timings.put_ms = timings.put_ms.saturating_add(elapsed_ms(started));
     // Sample one out of 16 UUID-selected packs for independent readback.
     // Always read back after an ambiguous PUT because Bucket.ru does not
@@ -164,41 +325,33 @@ pub(super) async fn upload_registered_pack(
         "readback"
     };
     let started = Instant::now();
-    // A provider can persist a PUT and lose its response. A conditional retry
-    // may then report "already exists" even though our exact bytes are there.
-    // Read back and verify the immutable object before treating that as failure.
-    let deadline = tokio::time::Instant::now()
-        .checked_add(confirm_timeout)
-        .ok_or_else(|| anyhow::anyhow!("S3 confirmation deadline overflow"))?;
-    let mut last_error = None;
-    let recovered = loop {
-        let attempt =
-            tokio::time::timeout_at(deadline, async { store.get(&path).await?.bytes().await })
-                .await;
-        match attempt {
-            Ok(Ok(bytes)) => break Ok(bytes),
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => break Err(last_error),
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break Err(last_error);
-        }
-        tracing::warn!("pack confirmation unavailable; retrying readback without another PUT");
-        let next = now
-            .checked_add(confirm_interval)
-            .map_or(deadline, |time| std::cmp::min(time, deadline));
-        tokio::time::sleep_until(next).await;
-    };
+    let recovered = confirm_existing_pack(
+        store,
+        &path,
+        expected_size,
+        &hash,
+        confirm_timeout,
+        confirm_interval,
+    )
+    .await;
     timings.verify_ms = timings.verify_ms.saturating_add(elapsed_ms(started));
-    let recovered = match (put_result, recovered) {
-        (_, Ok(bytes)) => bytes,
-        (Err(put_error), Err(_)) => return Err(put_error.into()),
-        (Ok(_), Err(Some(read_error))) => return Err(read_error.into()),
-        (Ok(_), Err(None)) => anyhow::bail!("S3 pack confirmation timed out"),
-    };
-    if Sha256::digest(&recovered).as_slice() != hash {
-        anyhow::bail!("S3 pack verification failed");
+    match (put_result, recovered) {
+        (_, Ok(())) => {}
+        (_, Err(error)) if error.is::<PackIntegrityError>() => return Err(error),
+        (Err(put_error), Err(error)) => {
+            tracing::warn!(pack_id=%uuid::Uuid::from_bytes(id), %put_error, %error, "pack outcome requires later reconciliation");
+            return Err(PackOutcomeUnknown {
+                pack: uuid::Uuid::from_bytes(id),
+            }
+            .into());
+        }
+        (Ok(_), Err(error)) => {
+            tracing::warn!(pack_id=%uuid::Uuid::from_bytes(id), %error, "pack verification requires later reconciliation");
+            return Err(PackOutcomeUnknown {
+                pack: uuid::Uuid::from_bytes(id),
+            }
+            .into());
+        }
     }
     Ok((
         NewPack {
@@ -208,4 +361,228 @@ pub(super) async fn upload_registered_pack(
         },
         timings,
     ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("S3 pack size or hash does not match the recorded intent")]
+struct PackIntegrityError;
+
+/// Verify the same immutable object without issuing another PUT. Streaming
+/// bounds memory even when a provider returns unexpectedly large content.
+pub(super) async fn confirm_existing_pack(
+    store: &dyn ObjectStore,
+    path: &Path,
+    expected_size: u64,
+    hash: &[u8],
+    confirm_timeout: std::time::Duration,
+    confirm_interval: std::time::Duration,
+) -> anyhow::Result<()> {
+    if confirm_timeout.is_zero()
+        || confirm_interval.is_zero()
+        || confirm_interval > confirm_timeout
+        || hash.len() != 32
+    {
+        anyhow::bail!("invalid S3 pack confirmation parameters");
+    }
+    let deadline = tokio::time::Instant::now()
+        .checked_add(confirm_timeout)
+        .ok_or_else(|| anyhow::anyhow!("S3 confirmation deadline overflow"))?;
+    let mut last_error = None;
+    loop {
+        let attempt = tokio::time::timeout_at(deadline, async {
+            let mut stream = store.get(path).await?.into_stream();
+            let mut size = 0u64;
+            let mut hasher = Sha256::new();
+            while let Some(bytes) = stream.next().await {
+                let bytes = bytes?;
+                size = size
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(PackIntegrityError)?;
+                if size > expected_size {
+                    return Err(PackIntegrityError.into());
+                }
+                hasher.update(&bytes);
+            }
+            if size != expected_size || hasher.finalize().as_slice() != hash {
+                return Err(PackIntegrityError.into());
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        match attempt {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) if error.is::<PackIntegrityError>() => return Err(error),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => break,
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tracing::warn!("pack confirmation unavailable; retrying readback without another PUT");
+        let next = now
+            .checked_add(confirm_interval)
+            .map_or(deadline, |time| std::cmp::min(time, deadline));
+        tokio::time::sleep_until(next).await;
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("S3 pack confirmation timed out")))
+}
+
+/// Recover the exact pack plans already registered by this intent. An
+/// ambiguous PUT is confirmed by GET; it is never sent a second time.
+pub(super) async fn resume_packs(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    intent: uuid::Uuid,
+    metrics: &IngestMetrics,
+    spools: &mut [&mut Staging],
+    pack_limit: usize,
+) -> anyhow::Result<Vec<NewPack>> {
+    let rows = sqlx::query("SELECT p.id,p.s3_key,p.stored_bytes,p.frame_count,p.sha256,CAST(p.state AS CHAR) AS pack_state,CAST(p.verification_method AS CHAR) AS verification_method,CAST(a.state AS CHAR) AS action_state FROM ow_dedup_operation_packs a JOIN ow_dedup_packs p ON p.id=a.pack_id WHERE a.intent_id=? ORDER BY p.created_at,p.id")
+        .bind(intent.as_bytes().to_vec()).fetch_all(&mut *worker.connection).await?;
+    let mut result = Vec::with_capacity(rows.len());
+    let mut seen = HashSet::new();
+    for row in rows {
+        let id: Vec<u8> = row.try_get("id")?;
+        let id = uuid::Uuid::from_slice(&id)?;
+        let key: Vec<u8> = row.try_get("s3_key")?;
+        let key = String::from_utf8(key)?;
+        if key != format!("packs/{id}") {
+            anyhow::bail!("unexpected checkpoint pack key");
+        }
+        let expected_size: u64 = row.try_get("stored_bytes")?;
+        let frame_count: u64 = row.try_get("frame_count")?;
+        let hash: Vec<u8> = row.try_get("sha256")?;
+        let state: String = row.try_get("pack_state")?;
+        let action: String = row.try_get("action_state")?;
+        let method: Option<String> = row.try_get("verification_method")?;
+        let frames = sqlx::query("SELECT digest,plain_bytes,pack_offset,stored_bytes,reference_count FROM ow_dedup_operation_pack_chunks WHERE pack_id=? ORDER BY pack_offset")
+            .bind(id.as_bytes().to_vec()).fetch_all(&mut *worker.connection).await?;
+        if frames.len() as u64 != frame_count {
+            anyhow::bail!("checkpoint pack frame count mismatch");
+        }
+        let mut chunks = Vec::with_capacity(frames.len());
+        let mut end = 0u64;
+        for frame in frames {
+            let digest: Vec<u8> = frame.try_get("digest")?;
+            let digest = ChunkId(
+                digest
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid checkpoint chunk digest"))?,
+            );
+            let plain: u32 = frame.try_get("plain_bytes")?;
+            let offset: u64 = frame.try_get("pack_offset")?;
+            let stored: u32 = frame.try_get("stored_bytes")?;
+            let references: u64 = frame.try_get("reference_count")?;
+            if !seen.insert(digest) || offset != end || plain == 0 || stored == 0 || references == 0
+            {
+                anyhow::bail!("invalid checkpoint pack frame");
+            }
+            end = end
+                .checked_add(u64::from(stored))
+                .ok_or_else(|| anyhow::anyhow!("checkpoint pack size overflow"))?;
+            chunks.push(NewChunk {
+                id: digest,
+                plain,
+                offset,
+                stored,
+                references,
+            });
+        }
+        if end != expected_size {
+            anyhow::bail!("checkpoint pack size mismatch");
+        }
+        let method = match (state.as_str(), action.as_str(), method.as_deref()) {
+            ("pending", "ready", None) => {
+                tracing::info!(pack_id=%id, "resuming a pack confirmed not yet sent");
+                if expected_size > pack_limit as u64 {
+                    anyhow::bail!("checkpoint pack exceeds configured limit");
+                }
+                let mut data = Vec::with_capacity(expected_size as usize);
+                for chunk in &chunks {
+                    let spool = spools
+                        .iter_mut()
+                        .find(|spool| spool.chunks().contains_key(&chunk.id))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("checkpoint frame is missing from staged archives")
+                        })?;
+                    let frame = spool.read_frame(chunk.id)?;
+                    if frame.len() != chunk.stored as usize {
+                        anyhow::bail!("checkpoint frame size mismatch");
+                    }
+                    let plain = zstd::bulk::decompress(&frame, chunk.plain as usize)?;
+                    if plain.len() != chunk.plain as usize
+                        || Sha256::digest(&plain).as_slice() != chunk.id.0
+                    {
+                        anyhow::bail!("checkpoint frame failed verification");
+                    }
+                    data.extend_from_slice(&frame);
+                }
+                if data.len() as u64 != expected_size || Sha256::digest(&data).as_slice() != hash {
+                    anyhow::bail!("reconstructed checkpoint pack differs from its intent");
+                }
+                let (pack, _) = send_registered_pack(
+                    worker.pool.clone(),
+                    intent,
+                    store,
+                    data,
+                    chunks,
+                    *id.as_bytes(),
+                    key,
+                    hash,
+                    metrics.s3_checksum_verified,
+                    metrics.s3_put_retries_disabled,
+                    metrics.s3_confirm_timeout,
+                    metrics.s3_confirm_interval,
+                )
+                .await?;
+                crate::loader::dedup::queue::operation_locks::mark_pack_verified(
+                    &worker.pool,
+                    intent,
+                    id,
+                    pack.verification_method,
+                )
+                .await?;
+                result.push(pack);
+                continue;
+            }
+            ("pending", "pending", None) => {
+                if let Err(error) = confirm_existing_pack(
+                    store,
+                    &Path::from(key),
+                    expected_size,
+                    &hash,
+                    metrics.s3_confirm_timeout,
+                    metrics.s3_confirm_interval,
+                )
+                .await
+                {
+                    tracing::warn!(pack_id=%id, %error, "pack upload outcome remains unknown; retaining its reservation");
+                    if error.is::<PackIntegrityError>() {
+                        return Err(error);
+                    }
+                    return Err(PackOutcomeUnknown { pack: id }.into());
+                }
+                crate::loader::dedup::queue::operation_locks::mark_pack_verified(
+                    &worker.pool,
+                    intent,
+                    id,
+                    "readback_recovered",
+                )
+                .await?;
+                "readback_recovered"
+            }
+            ("uploaded", "verified", Some("readback")) => "readback",
+            ("uploaded", "verified", Some("checksum")) => "checksum",
+            ("uploaded", "verified", Some("checksum_sample")) => "checksum_sample",
+            ("uploaded", "verified", Some("readback_recovered")) => "readback_recovered",
+            _ => anyhow::bail!("inconsistent checkpoint pack state"),
+        };
+        result.push(NewPack {
+            id: *id.as_bytes(),
+            chunks,
+            verification_method: method,
+        });
+    }
+    Ok(result)
 }

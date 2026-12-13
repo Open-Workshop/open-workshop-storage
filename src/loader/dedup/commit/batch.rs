@@ -10,6 +10,58 @@ pub async fn commit_batch(
     pack_limit: usize,
     concurrency: usize,
 ) -> anyhow::Result<()> {
+    for item in items.iter() {
+        item.metrics.validate_s3_confirmation()?;
+    }
+    worker.assert_lock().await?;
+    let archives: Vec<_> = items
+        .iter()
+        .map(|item| (item.job.object_key.as_str(), item.manifest, false))
+        .collect();
+    let jobs: Vec<_> = items.iter().map(|item| item.job.id.as_str()).collect();
+    let checkpoints: Vec<_> = items
+        .iter()
+        .map(|item| reservation::ArchiveCheckpoint {
+            job: item.job,
+            manifest: item.manifest,
+            source_sha256: item.source_sha256,
+            source_bytes: item.source_bytes,
+        })
+        .collect();
+    let existing = reservation::resume(worker, &checkpoints).await?;
+    let intent = match existing {
+        Some(intent) => intent,
+        None => reservation::acquire(worker, &archives, &jobs).await?,
+    };
+    let saved = if existing.is_some() {
+        Ok(())
+    } else {
+        reservation::record_archives(worker, intent, &checkpoints).await
+    };
+    let result = match saved {
+        Ok(()) => {
+            commit_reserved_batch(worker, store, items, pack_limit, concurrency, intent).await
+        }
+        Err(error) => Err(error),
+    };
+    if result.is_ok() {
+        for item in items.iter_mut() {
+            item.spool.release_checkpoint();
+        }
+    } else {
+        reservation::cancel_unstarted(worker, intent).await;
+    }
+    result
+}
+
+async fn commit_reserved_batch(
+    worker: &mut Worker,
+    store: &dyn ObjectStore,
+    items: &mut [BatchItem<'_>],
+    pack_limit: usize,
+    concurrency: usize,
+    intent: uuid::Uuid,
+) -> anyhow::Result<()> {
     if items.len() < 2
         || items.len() > 64
         || !(1024 * 1024..=128 * 1024 * 1024).contains(&pack_limit)
@@ -17,13 +69,11 @@ pub async fn commit_batch(
     {
         anyhow::bail!("invalid ingest batch limits");
     }
-    for item in items.iter() {
-        item.metrics.validate_s3_confirmation()?;
-    }
     worker.assert_lock().await?;
     let checksum_verified = items[0].metrics.s3_checksum_verified;
     if items.iter().any(|item| {
         item.metrics.s3_checksum_verified != checksum_verified
+            || item.metrics.s3_put_retries_disabled != items[0].metrics.s3_put_retries_disabled
             || item.metrics.s3_confirm_timeout != items[0].metrics.s3_confirm_timeout
             || item.metrics.s3_confirm_interval != items[0].metrics.s3_confirm_interval
     }) {
@@ -171,12 +221,49 @@ pub async fn commit_batch(
             }
         }
     }
-    let mut packs = Vec::new();
+    let resume_metrics = items[0].metrics.clone();
+    let mut spools: Vec<&mut Staging> = items.iter_mut().map(|item| &mut *item.spool).collect();
+    let mut packs = resume_packs(
+        worker,
+        store,
+        intent,
+        &resume_metrics,
+        &mut spools,
+        pack_limit,
+    )
+    .await?;
+    let mut already_packed = HashSet::new();
+    for pack in &packs {
+        for chunk in &pack.chunks {
+            let info = chunks
+                .get(&chunk.id)
+                .ok_or_else(|| anyhow::anyhow!("checkpoint pack chunk is absent from the batch"))?;
+            if existing.contains_key(&chunk.id)
+                || info.plain != chunk.plain
+                || info.references != chunk.references
+                || !already_packed.insert(chunk.id)
+            {
+                anyhow::bail!("checkpoint pack does not match the batch manifests");
+            }
+            archives[info.owner].new_chunks += 1;
+            archives[info.owner].new_plain = archives[info.owner]
+                .new_plain
+                .checked_add(u64::from(chunk.plain))
+                .ok_or_else(|| anyhow::anyhow!("checkpoint plain size overflow"))?;
+            archives[info.owner].new_stored = archives[info.owner]
+                .new_stored
+                .checked_add(u64::from(chunk.stored))
+                .ok_or_else(|| anyhow::anyhow!("checkpoint stored size overflow"))?;
+        }
+    }
     let mut uploads = FuturesUnordered::new();
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut timings = UploadTimings::default();
-    for id in ordered.iter().filter(|id| !existing.contains_key(id)) {
+    for id in ordered
+        .iter()
+        .filter(|id| !existing.contains_key(id) && !already_packed.contains(id))
+    {
         let info = &chunks[id];
         let meta = *items[info.owner]
             .spool
@@ -198,6 +285,8 @@ pub async fn commit_batch(
                 &mut timings,
                 concurrency,
                 checksum_verified,
+                items[0].metrics.s3_put_retries_disabled,
+                intent,
                 items[0].metrics.s3_confirm_timeout,
                 items[0].metrics.s3_confirm_interval,
             )
@@ -232,14 +321,21 @@ pub async fn commit_batch(
             &mut timings,
             concurrency,
             checksum_verified,
+            items[0].metrics.s3_put_retries_disabled,
+            intent,
             items[0].metrics.s3_confirm_timeout,
             items[0].metrics.s3_confirm_interval,
         )
         .await?;
     }
-    drain_packs(&mut uploads, &mut packs, &mut timings).await?;
+    drain_packs(&worker.pool, intent, &mut uploads, &mut packs, &mut timings).await?;
+    if !packs.is_empty() {
+        crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
+            .await?;
+    }
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
+    crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
     let existing_ids: Vec<_> = ordered
         .iter()
         .filter(|id| existing.contains_key(id))
@@ -280,7 +376,7 @@ pub async fn commit_batch(
             });
             query.build().execute(&mut *tx).await?;
         }
-        if sqlx::query("UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='pending'")
+        if sqlx::query("UPDATE ow_dedup_packs SET state='committed',verification_method=? WHERE id=? AND state='uploaded'")
             .bind(pack.verification_method)
             .bind(pack.id.to_vec())
             .execute(&mut *tx)
@@ -330,7 +426,12 @@ pub async fn commit_batch(
         }
         sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='complete',a.finished_at=CURRENT_TIMESTAMP(6) WHERE j.id=? AND a.status='running'")
             .bind(&item.job.id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM ow_dedup_prepared_archives WHERE job_id=?")
+            .bind(&item.job.id)
+            .execute(&mut *tx)
+            .await?;
     }
+    crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
     tx.commit().await?;
     Ok(())
 }

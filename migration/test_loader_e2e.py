@@ -104,9 +104,13 @@ class LoaderEndToEnd(unittest.TestCase):
                     "OW_DEDUP_MAX_ARCHIVE_ENTRIES": "100000",
                     "OW_DEDUP_STAGING_LIMIT_BYTES": "1073741824",
                     "OW_DEDUP_STAGING_TOTAL_BYTES": "1073741824",
+                    "OW_DEDUP_CHECKPOINT_MAX_CHUNKS": "10000",
+                    "OW_DEDUP_CHECKPOINT_MAX_MANIFEST_BYTES": "1048576",
                     "OW_DEDUP_MAX_SOURCE_BYTES": "1073741824",
                     "OW_DEDUP_MAX_UNPACKED_BYTES": "1073741824",
                     "OW_DEDUP_S3_TIMEOUT_SECONDS": "60",
+                    "OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS": "3",
+                    "OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS": "1",
                     "OW_DEDUP_PUBLIC_ARCHIVE_UPLOADS": "0",
                     "OW_DEDUP_PUBLIC_IMAGE_UPLOADS": "0",
                     "OW_DEDUP_MANAGER_CALLBACKS": "0",
@@ -412,6 +416,64 @@ class LoaderEndToEnd(unittest.TestCase):
                     self.assertTrue(verification_methods <= {'checksum', 'checksum_sample', 'readback_recovered'}, verification_methods)
                 else:
                     self.assertEqual(verification_methods, {'readback'})
+                # Kill the real Loader after at least one pack is verified,
+                # then verify that the same pack is used after a restart.
+                # Use only the local isolated S3 so this fault test never
+                # interrupts a real upload or operates on a production bucket.
+                if not remote:
+                    interrupted_data = os.urandom(24 * 1024 * 1024)
+                    with zipfile.ZipFile(source / 'interrupted.zip', 'w', zipfile.ZIP_STORED) as z:
+                        z.writestr('interrupted.bin', interrupted_data)
+                    interrupted_id = str(uuid.uuid4())
+                    interrupted_key = 'e2e/interrupted/' + token
+                    migration.loader_request(sock, 'POST', '/jobs', {'request_id': interrupted_id,
+                        'object_key': interrupted_key, 'source': 'interrupted.zip'})
+                    uploaded = []
+                    deadline = time.monotonic() + 60
+                    while time.monotonic() < deadline:
+                        storage.commit()
+                        with storage.cursor() as cur:
+                            cur.execute("SELECT p.id FROM ow_dedup_operation_jobs j JOIN ow_dedup_operation_packs a ON a.intent_id=j.intent_id JOIN ow_dedup_packs p ON p.id=a.pack_id WHERE j.job_id=%s AND p.state='uploaded'", (interrupted_id,))
+                            uploaded = [row[0] for row in cur.fetchall()]
+                        if uploaded:
+                            break
+                        if process.poll() is not None:
+                            self.fail('Loader exited before the interruption test')
+                        time.sleep(0.005)
+                    self.assertTrue(uploaded, 'no verified pack observed before interruption')
+                    process.kill()
+                    process.wait(timeout=10)
+                    process = subprocess.Popen([os.environ['OW_E2E_LOADER_BIN'], '--dedup'], env=env, stdout=log, stderr=log)
+                    deadline = time.monotonic() + 90
+                    interrupted_job = None
+                    while time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            log.flush()
+                            log.seek(0)
+                            self.fail('Loader failed after restart: ' + log.read()[-3000:])
+                        try:
+                            interrupted_job = migration.loader_request(sock, 'GET', '/jobs/' + interrupted_id)
+                        except (OSError, ConnectionError):
+                            time.sleep(0.1)
+                            continue
+                        if interrupted_job['status'] in ('complete', 'failed'):
+                            break
+                        time.sleep(0.1)
+                    self.assertIsNotNone(interrupted_job)
+                    self.assertEqual(interrupted_job['status'], 'complete', interrupted_job.get('error'))
+                    storage.commit()
+                    with storage.cursor() as cur:
+                        cur.execute('SELECT manifest FROM ow_dedup_archives WHERE object_key=%s', (interrupted_key.encode(),))
+                        interrupted_blob = cur.fetchone()[0]
+                        interrupted_manifest = msgpack.unpackb(zstandard.ZstdDecompressor().decompress(interrupted_blob[4:]), raw=False)
+                        referenced = set()
+                        for chunk in interrupted_manifest['files'][0]['chunks']:
+                            cur.execute('SELECT pack_id FROM ow_dedup_chunks WHERE digest=%s', (chunk['id'],))
+                            referenced.add(cur.fetchone()[0])
+                        for pack_id in uploaded:
+                            cur.execute("SELECT state FROM ow_dedup_packs WHERE id=%s", (pack_id,))
+                            self.assertEqual(cur.fetchone(), ('committed',), 'verified pack was not reused')
+                            self.assertIn(pack_id, referenced, 'restarted archive must reference its already uploaded pack')
                 # Replace an existing archive through the real queue while
                 # keeping a shared chunk referenced by the second archive.
                 first_key = f"archive/mods/{ids[0]}/main.zip"

@@ -386,6 +386,8 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         staging_budget: Arc::new(crate::loader::dedup::staging::StagingBudget::new(
             10 * 1024 * 1024,
         )?),
+        checkpoint_max_chunks: 10000,
+        checkpoint_max_manifest_bytes: 1048576,
         disk_reserve: 0,
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
@@ -403,6 +405,8 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         max_archive_entries: 100_000,
         read_bytes_per_second: 100 * 1024 * 1024,
         s3_timeout_seconds: 30,
+        pack_confirm_timeout_seconds: 30,
+        pack_confirm_interval_seconds: 1,
         worker_retry_seconds: 60,
         worker_idle_seconds: 2,
         recovery_interval_seconds: 60,

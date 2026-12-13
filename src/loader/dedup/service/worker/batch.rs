@@ -81,6 +81,43 @@ pub(super) async fn flush_staged(
             pending.clear();
             Ok(false)
         }
+        Err(err) if err.is::<crate::loader::dedup::commit::ReservationBusy>() && pending.len() > 1 => {
+            // A group which already owns an intent must remain intact. If the
+            // reservation was never acquired, isolate conflicts so one shared
+            // chunk does not delay unrelated archives in the same batch.
+            let mut query: sqlx::QueryBuilder<sqlx::MySql> = sqlx::QueryBuilder::new(
+                "SELECT COUNT(*) FROM ow_dedup_operation_jobs WHERE job_id IN ("
+            );
+            let mut ids = query.separated(",");
+            for item in pending.iter() { ids.push_bind(&item.job.id); }
+            ids.push_unseparated(")");
+            let existing: i64 = query.build_query_scalar().fetch_one(&mut *worker.connection).await?;
+            if existing != 0 {
+                let jobs: Vec<_> = pending.iter().map(|item| item.job.id.as_str()).collect();
+                worker.defer_many_for(&jobs, &format!("{err:#}"), pending[0].prepared.metrics.s3_confirm_interval.as_secs()).await?;
+                pending.clear();
+                return Ok(false);
+            }
+            let mut delayed = false;
+            for item in pending.drain(..) {
+                let mut one = vec![item];
+                delayed |= Box::pin(flush_staged(worker, store, pack_limit, concurrency, &mut one)).await?;
+            }
+            Ok(delayed)
+        }
+        Err(err) if err.is::<crate::loader::dedup::commit::PackOutcomeUnknown>()
+            || err.is::<crate::loader::dedup::commit::ReservationBusy>() => {
+            let detail = format!("{err:#}");
+            let delay = if err.is::<crate::loader::dedup::commit::ReservationBusy>() {
+                pending[0].prepared.metrics.s3_confirm_interval.as_secs()
+            } else {
+                pending[0].prepared.metrics.s3_confirm_timeout.as_secs()
+            };
+            let jobs: Vec<_> = pending.iter().map(|item| item.job.id.as_str()).collect();
+            worker.defer_many_for(&jobs, &detail, delay).await?;
+            pending.clear();
+            Ok(false)
+        }
         Err(err)
             if is_backend_failure(&err) || format!("{err:#}").contains("disk reserve reached") =>
         {

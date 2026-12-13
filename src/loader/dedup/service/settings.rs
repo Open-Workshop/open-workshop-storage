@@ -23,6 +23,8 @@ pub struct Settings {
     pub s3_secret_key: String,
     pub staging_limit: u64,
     pub staging_budget: Arc<StagingBudget>,
+    pub checkpoint_max_chunks: usize,
+    pub checkpoint_max_manifest_bytes: usize,
     pub disk_reserve: u64,
     pub max_source: u64,
     pub max_unpacked: u64,
@@ -36,6 +38,8 @@ pub struct Settings {
     pub max_archive_entries: usize,
     pub read_bytes_per_second: u64,
     pub s3_timeout_seconds: u64,
+    pub pack_confirm_timeout_seconds: u64,
+    pub pack_confirm_interval_seconds: u64,
     pub worker_retry_seconds: u64,
     pub worker_idle_seconds: u64,
     pub recovery_interval_seconds: u64,
@@ -102,6 +106,10 @@ impl Settings {
             s3_secret_key: required("OW_DEDUP_S3_SECRET_KEY")?,
             staging_limit,
             staging_budget: Arc::new(StagingBudget::new(staging_total)?),
+            checkpoint_max_chunks: usize::try_from(number("OW_DEDUP_CHECKPOINT_MAX_CHUNKS")?)?,
+            checkpoint_max_manifest_bytes: usize::try_from(number(
+                "OW_DEDUP_CHECKPOINT_MAX_MANIFEST_BYTES",
+            )?)?,
             disk_reserve: number("OW_DEDUP_DISK_RESERVE_BYTES")?,
             max_source: number("OW_DEDUP_MAX_SOURCE_BYTES")?,
             max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES")?,
@@ -125,6 +133,8 @@ impl Settings {
             max_archive_entries: usize::try_from(number("OW_DEDUP_MAX_ARCHIVE_ENTRIES")?)?,
             read_bytes_per_second: number("OW_DEDUP_READ_BYTES_PER_SECOND")?,
             s3_timeout_seconds: number("OW_DEDUP_S3_TIMEOUT_SECONDS")?,
+            pack_confirm_timeout_seconds: number("OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS")?,
+            pack_confirm_interval_seconds: number("OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS")?,
             worker_retry_seconds: number("OW_DEDUP_WORKER_RETRY_SECONDS")?,
             worker_idle_seconds: number("OW_DEDUP_WORKER_IDLE_SECONDS")?,
             recovery_interval_seconds: number("OW_DEDUP_RECOVERY_INTERVAL_SECONDS")?,
@@ -166,9 +176,14 @@ impl Settings {
             || settings.cleanup_grace_seconds < 86_400
             || !(1..=100).contains(&settings.cleanup_batch_size)
             || settings.s3_timeout_seconds == 0
-            || settings.worker_retry_seconds > settings.s3_timeout_seconds
+            || settings.pack_confirm_timeout_seconds == 0
+            || settings.pack_confirm_timeout_seconds > i32::MAX as u64
+            || settings.pack_confirm_interval_seconds == 0
+            || settings.pack_confirm_interval_seconds > settings.pack_confirm_timeout_seconds
             || settings.read_bytes_per_second == 0
             || settings.staging_limit == 0
+            || settings.checkpoint_max_chunks == 0
+            || !(1..=64 * 1024 * 1024).contains(&settings.checkpoint_max_manifest_bytes)
             || settings.max_source == 0
             || settings.max_unpacked == 0
             || settings.max_archive_entries == 0

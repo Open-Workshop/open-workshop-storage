@@ -16,7 +16,8 @@ fn conflict_filter(hot_queue: bool) -> String {
     format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (object_queue) WHERE c.id<>j.id AND c.object_key=j.object_key AND {earlier})\
         AND ({is_move}=0 OR NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (object_queue) WHERE c.id<>j.id AND c.object_key=j.source AND {earlier}))\
         AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (incoming_source) JOIN ow_dedup_job_operations co ON co.job_id=c.id AND co.kind IN ('move_archive','move_file') WHERE c.id<>j.id AND c.source=j.object_key AND {earlier})\
-        AND ({is_move}=0 OR NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (incoming_source) JOIN ow_dedup_job_operations co ON co.job_id=c.id AND co.kind IN ('move_archive','move_file') WHERE c.id<>j.id AND c.source=j.source AND {earlier}))")
+        AND ({is_move}=0 OR NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (incoming_source) JOIN ow_dedup_job_operations co ON co.job_id=c.id AND co.kind IN ('move_archive','move_file') WHERE c.id<>j.id AND c.source=j.source AND {earlier}))\
+        AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_jobs own JOIN ow_dedup_operation_jobs sibling ON sibling.intent_id=own.intent_id AND sibling.job_id<>own.job_id JOIN ow_dedup_jobs active ON active.id=sibling.job_id AND active.status='running' WHERE own.job_id=j.id)")
 }
 
 impl Queue {
@@ -54,6 +55,7 @@ impl Queue {
         };
         Ok(Worker {
             connection,
+            pool: self.pool.clone(),
             lock_name,
             secondary_lock,
             lane,
@@ -97,6 +99,79 @@ impl Queue {
 }
 
 impl Worker {
+    /// Reclaim every member of one interrupted archive batch together. The
+    /// short claim gate prevents another worker from taking a sibling halfway
+    /// through recovery; the stored ordinal preserves original batch order.
+    pub async fn claim_resume_group(&mut self, first: &Job) -> anyhow::Result<Option<Vec<Job>>> {
+        let intents: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT intent_id FROM ow_dedup_operation_jobs WHERE job_id=?")
+                .bind(&first.id)
+                .fetch_all(&mut *self.connection)
+                .await?;
+        if intents.is_empty() {
+            return Ok(None);
+        }
+        if intents.len() != 1 {
+            anyhow::bail!("job has multiple pending archive intents");
+        }
+        let mut tx = self.connection.begin().await?;
+        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let expected: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_operation_jobs WHERE intent_id=?")
+                .bind(&intents[0])
+                .fetch_one(&mut *tx)
+                .await?;
+        let rows = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id,j.object_key,j.source,CAST(j.status AS CHAR) AS status,CAST(0 AS SIGNED) AS abandoned,j.attempts,CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error,CAST(j.attributes AS CHAR) AS attributes,COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_operation_archives a JOIN ow_dedup_jobs j ON j.id=a.job_id LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE a.intent_id=? ORDER BY a.ordinal FOR UPDATE")
+            .bind(&intents[0]).fetch_all(&mut *tx).await?;
+        if !(1..=64).contains(&expected) || rows.len() as i64 != expected {
+            anyhow::bail!("archive intent has an incomplete or invalid job group");
+        }
+        let mut jobs = Vec::with_capacity(rows.len());
+        let mut found_first = false;
+        for row in rows {
+            let mut job = row_to_job(row)?;
+            if job.id == first.id {
+                if job.status != "running" {
+                    anyhow::bail!("selected recovery job is not running");
+                }
+                found_first = true;
+            } else {
+                if job.status != "queued" || !matches!(job.operation.as_str(), "ingest" | "replace")
+                {
+                    anyhow::bail!("another member of the archive intent is not available");
+                }
+                let conflict: i64 = sqlx::query_scalar("SELECT (EXISTS(SELECT 1 FROM ow_dedup_jobs c FORCE INDEX(object_queue) WHERE c.status='running' AND c.object_key=? AND c.id<>?) OR EXISTS(SELECT 1 FROM ow_dedup_jobs c FORCE INDEX(incoming_source) JOIN ow_dedup_job_operations o ON o.job_id=c.id AND o.kind IN ('move_archive','move_file') WHERE c.status='running' AND c.source=? AND c.id<>?))")
+                    .bind(job.object_key.as_bytes()).bind(&first.id).bind(job.object_key.as_bytes()).bind(&first.id)
+                    .fetch_one(&mut *tx).await?;
+                if conflict != 0 {
+                    anyhow::bail!("a recovered archive key is in use");
+                }
+                let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='running',attempts=attempts+1,started_at=CURRENT_TIMESTAMP(6),error=NULL WHERE id=? AND status='queued'")
+                    .bind(&job.id).execute(&mut *tx).await?.rows_affected();
+                if changed != 1 {
+                    anyhow::bail!("archive group changed during recovery");
+                }
+                sqlx::query("DELETE FROM ow_dedup_retry_schedule WHERE job_id=?")
+                    .bind(&job.id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("INSERT INTO ow_dedup_job_attempts (job_id,attempt,status) VALUES (?,?,'running')")
+                    .bind(&job.id).bind(job.attempts + 1).execute(&mut *tx).await?;
+                job.status = "running".to_owned();
+                job.attempts += 1;
+                job.error = None;
+            }
+            jobs.push(job);
+        }
+        if !found_first {
+            anyhow::bail!("selected job is absent from archive intent");
+        }
+        tx.commit().await?;
+        Ok(Some(jobs))
+    }
+
     pub(crate) fn lane(&self) -> WorkerLane {
         self.lane
     }
@@ -235,7 +310,7 @@ impl Worker {
         let conflict_filter = conflict_filter(hot_queue);
         let query = query.replacen(
             " WHERE j.status='queued'",
-            &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter}"),
+            &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter} AND NOT EXISTS (SELECT 1 FROM ow_dedup_retry_schedule retry WHERE retry.job_id=j.id AND retry.retry_at>CURRENT_TIMESTAMP(6))"),
             1,
         );
         let row = sqlx::query(&query).fetch_optional(&mut *tx).await?;
@@ -259,6 +334,10 @@ impl Worker {
         }
         sqlx::query("UPDATE ow_dedup_jobs SET status='running', attempts=attempts+1, started_at=CURRENT_TIMESTAMP(6), error=NULL WHERE id=?")
             .bind(&job.id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM ow_dedup_retry_schedule WHERE job_id=?")
+            .bind(&job.id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO ow_dedup_job_attempts (job_id,attempt,status) VALUES (?,?,'running')",
         )
@@ -305,19 +384,70 @@ impl Worker {
         if changed != 1 {
             anyhow::bail!("job attempt is not running");
         }
+        sqlx::query("DELETE FROM ow_dedup_prepared_archives WHERE job_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn defer(&mut self, id: &str, reason: &str) -> anyhow::Result<()> {
-        let mut tx = self.connection.begin().await?;
-        let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running'")
-            .bind(reason).bind(id).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
-            anyhow::bail!("job is not running");
+        self.defer_inner(&[id], reason, None).await
+    }
+
+    /// Retain the job and its durable reservations while allowing unrelated
+    /// queue entries to run until the next reconciliation attempt.
+    pub async fn defer_for(
+        &mut self,
+        id: &str,
+        reason: &str,
+        delay_seconds: u64,
+    ) -> anyhow::Result<()> {
+        if delay_seconds == 0 || delay_seconds > i32::MAX as u64 {
+            anyhow::bail!("invalid deferred retry interval");
         }
-        sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='deferred',a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
-            .bind(reason).bind(id).execute(&mut *tx).await?;
+        self.defer_many_for(&[id], reason, delay_seconds).await
+    }
+
+    pub(crate) async fn defer_many_for(
+        &mut self,
+        ids: &[&str],
+        reason: &str,
+        delay_seconds: u64,
+    ) -> anyhow::Result<()> {
+        if ids.is_empty() || ids.len() > 64 || delay_seconds == 0 || delay_seconds > i32::MAX as u64
+        {
+            anyhow::bail!("invalid deferred group or retry interval");
+        }
+        self.defer_inner(ids, reason, Some(delay_seconds)).await
+    }
+
+    async fn defer_inner(
+        &mut self,
+        ids: &[&str],
+        reason: &str,
+        delay_seconds: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.connection.begin().await?;
+        for id in ids {
+            let result = sqlx::query("UPDATE ow_dedup_jobs SET status='queued', error=?, started_at=NULL WHERE id=? AND status='running'")
+            .bind(reason).bind(*id).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                anyhow::bail!("job is not running");
+            }
+            sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status='deferred',a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
+            .bind(reason).bind(*id).execute(&mut *tx).await?;
+            if let Some(seconds) = delay_seconds {
+                sqlx::query("INSERT INTO ow_dedup_retry_schedule (job_id,retry_at) VALUES (?,DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL ? SECOND)) ON DUPLICATE KEY UPDATE retry_at=VALUES(retry_at)")
+                .bind(*id).bind(seconds).execute(&mut *tx).await?;
+            } else {
+                sqlx::query("DELETE FROM ow_dedup_retry_schedule WHERE job_id=?")
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }

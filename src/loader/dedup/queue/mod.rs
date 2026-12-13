@@ -25,6 +25,7 @@ pub struct Job {
 /// A worker must stop if the connection fails; only then may another take over.
 pub struct Worker {
     pub(crate) connection: PoolConnection<MySql>,
+    pub(crate) pool: MySqlPool,
     lock_name: String,
     secondary_lock: Option<String>,
     lane: WorkerLane,
@@ -76,6 +77,8 @@ pub struct StorageStats {
     pub committed_pack_bytes: u64,
     pub pending_packs: u64,
     pub pending_pack_bytes: u64,
+    pub uploaded_packs: u64,
+    pub uploaded_pack_bytes: u64,
     pub queued_jobs: u64,
     pub running_jobs: u64,
     pub failed_jobs: u64,
@@ -100,6 +103,7 @@ pub struct QueueDepth {
 
 mod incoming;
 mod notifications;
+pub mod operation_locks;
 mod schema;
 mod stats;
 mod submit;

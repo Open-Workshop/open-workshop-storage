@@ -209,7 +209,9 @@ Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
 `OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
 `OW_DEDUP_CHUNK_MAX_BYTES`, `OW_DEDUP_COMPRESSION_LEVEL` (1–3),
 `OW_DEDUP_MAX_ARCHIVE_ENTRIES`,
-`OW_DEDUP_READ_BYTES_PER_SECOND`, and `OW_DEDUP_S3_TIMEOUT_SECONDS`.
+`OW_DEDUP_READ_BYTES_PER_SECOND`, `OW_DEDUP_S3_TIMEOUT_SECONDS`,
+`OW_DEDUP_PACK_CONFIRM_TIMEOUT_SECONDS`, `OW_DEDUP_PACK_CONFIRM_INTERVAL_SECONDS`,
+`OW_DEDUP_CHECKPOINT_MAX_CHUNKS` and `OW_DEDUP_CHECKPOINT_MAX_MANIFEST_BYTES`.
 The service refuses to start if a limit is missing. Host cgroup bandwidth
 limits may apply on top of the source read ceiling. These safeguards do not replace a filesystem quota, external monitoring,
 or a test under real traffic. A separate S3 service must have its own I/O and
@@ -247,8 +249,21 @@ NULL on older rows means that per-pack method was not recorded. Two packs can
 upload concurrently for pack limits up to 16 MiB; larger packs remain serial
 to bound memory. S3 PUT and readback timings are sums of request durations and
 can exceed elapsed wall time when uploads overlap. Chunk references, manifest,
-pack state and job completion are committed in one database transaction. A
-crash may leave pending S3 objects or spool files.
+pack state and job completion are committed in one database transaction.
+Preparation is checkpointed in MySQL and in a bounded, fsynced staging file,
+so retries and process restarts can reuse already verified packs without
+reading the original archive again. The staging file is retained until the job
+commits; it is included in the shared staging budget after a restart.
+
+A pack recorded as ready has not been sent and can be reconstructed from the
+checkpoint. A pending pack has a potentially ambiguous PUT; Loader checks its
+size and SHA-256 in S3, retaining the intent if the outcome is still unknown.
+It postpones that job while independent jobs continue. A pack that is still
+absent after an ambiguous PUT is not automatically re-sent: an earlier request
+could still complete, and a second overlapping write would violate the pack
+reservation. Such an outcome needs further reconciliation; it is logged with
+the pack identifier. Verified packs remain uploaded but unpublished until all
+packs and the archive metadata commit together.
 Old unreferenced pending packs are cleaned after a grace period; archive
 replacement and deletion update references transactionally and retain published
 packs until a reader-safe deletion protocol exists. See `migration/README.md` for the
@@ -265,6 +280,12 @@ multiple chunks share a pack and readers may already have resolved it, pack
 removal also needs an explicit protocol protecting in-flight reads. Once S3
 confirms deletion, Loader can commit the final database state. None of these
 future chunk-deletion or NATS steps is implemented by resource deletion above.
+
+When a chunk loses its final reference, its pack is enqueued in
+`ow_dedup_pack_gc_queue` in the same transaction. This is only a candidate:
+chunks may be reused later and the eventual cleanup must recheck references and
+reader pins while holding the appropriate pack lock. Existing orphaned packs
+from before this queue was introduced are not automatically discovered yet.
 
 ZIP symbolic links are stored as raw link-target bytes and metadata, without
 following them. Such archives use manifest version 2; a future reader must
