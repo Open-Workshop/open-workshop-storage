@@ -1,6 +1,61 @@
 use super::*;
 
 #[tokio::test]
+async fn archive_children_stop_after_supervisor_loses_the_lock() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open_with_capacity(&url, &name, 7).await?;
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&queue.read_pool())
+    .await?;
+    let (mut supervisor, resources) = queue
+        .workers_for_storage("http://test.invalid", "test", "test")
+        .await?;
+    let mut first = queue.archive_child(&mut supervisor).await?;
+    let mut second = queue.archive_child(&mut supervisor).await?;
+    let id1 = queue
+        .enqueue(
+            &format!("test/parallel/{}", uuid::Uuid::new_v4()),
+            "source",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let id2 = queue
+        .enqueue(
+            &format!("test/parallel/{}", uuid::Uuid::new_v4()),
+            "source",
+            &serde_json::json!({}),
+        )
+        .await?;
+    let (a, b) = tokio::try_join!(first.next(), second.next())?;
+    let ids = [
+        a.as_ref().unwrap().id.as_str(),
+        b.as_ref().unwrap().id.as_str(),
+    ];
+    assert!(ids.contains(&id1.as_str()) && ids.contains(&id2.as_str()));
+    supervisor.shutdown().await?;
+    assert!(first.next().await.is_err());
+    assert!(second.next().await.is_err());
+    first.shutdown().await?;
+    second.shutdown().await?;
+    resources.shutdown().await?;
+    let (supervisor, resources) = queue
+        .workers_for_storage("http://test.invalid", "test", "test")
+        .await?;
+    assert_eq!(queue.get(&id1).await?.unwrap().status, "queued");
+    assert_eq!(queue.get(&id2).await?.unwrap().status, "queued");
+    supervisor.shutdown().await?;
+    resources.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_worker_cannot_finish_or_defer_the_new_attempt() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());

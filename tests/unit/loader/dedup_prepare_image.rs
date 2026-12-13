@@ -69,6 +69,8 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        archive_workers: 1,
+        db_max_connections: 5,
         pack_upload_concurrency: 2,
         pack_upload_memory_limit: 1024 * 1024 * 1024,
         resource_upload_concurrency: 2,

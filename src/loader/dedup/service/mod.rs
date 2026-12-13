@@ -137,7 +137,12 @@ pub async fn run(
             Err(err) => return Err(err.into()),
         }
     }
-    let queue = Queue::open(&settings.database_url, &settings.database_name).await?;
+    let queue = Queue::open_with_capacity(
+        &settings.database_url,
+        &settings.database_name,
+        settings.db_max_connections,
+    )
+    .await?;
     let bucket_identity = if settings.s3_prefix.is_empty() {
         settings.s3_bucket.clone()
     } else {
@@ -247,6 +252,10 @@ pub async fn run(
         Ok(Ok(_)) => {}
         Ok(Err(error)) => tracing::warn!(%error, "archive intent reconciliation deferred"),
         Err(_) => tracing::warn!("archive intent reconciliation timed out"),
+    }
+    let mut archive_children = Vec::with_capacity(settings.archive_workers);
+    for _ in 0..settings.archive_workers {
+        archive_children.push(queue.archive_child(&mut worker).await?);
     }
     let credentials = s3::creds::Credentials::new(
         Some(&settings.s3_access_key),
@@ -398,18 +407,33 @@ pub async fn run(
             .await
         }
     };
-    let worker = worker::worker_loop(
-        worker,
-        lookup_pool.clone(),
-        settings.clone(),
-        archive_store.clone(),
-        bucket.clone(),
-        worker::Sources {
-            incoming: incoming.clone(),
-            hot: hot.clone(),
-        },
-        shutdown.clone(),
-    );
+    let archive_futures: Vec<_> = archive_children
+        .into_iter()
+        .map(|child| {
+            let mut per_worker = settings.clone();
+            per_worker.pack_upload_concurrency /= settings.archive_workers;
+            per_worker.read_bytes_per_second /= settings.archive_workers as u64;
+            worker::worker_loop(
+                child,
+                lookup_pool.clone(),
+                per_worker,
+                archive_store.clone(),
+                bucket.clone(),
+                worker::Sources {
+                    incoming: incoming.clone(),
+                    hot: hot.clone(),
+                },
+                shutdown.clone(),
+            )
+        })
+        .collect();
+    let worker = async move {
+        // The lock remains held until every child is stopped or dropped.
+        let result = futures_util::future::try_join_all(archive_futures).await;
+        let released = worker.shutdown().await;
+        result?;
+        released
+    };
     let notify_shutdown = shutdown.clone();
     let notify = async move {
         match callbacks {

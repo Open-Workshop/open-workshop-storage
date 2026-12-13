@@ -59,6 +59,7 @@ impl Queue {
             lock_name,
             secondary_lock,
             lane,
+            supervisor_id: None,
         })
     }
 
@@ -96,6 +97,27 @@ impl Queue {
         resources.recover_interrupted().await?;
         Ok((archives, resources))
     }
+
+    /// An archive worker may act only while the supervisor retains its lock.
+    pub(crate) async fn archive_child(&self, supervisor: &mut Worker) -> anyhow::Result<Worker> {
+        if supervisor.lane != WorkerLane::Archives || supervisor.supervisor_id.is_some() {
+            anyhow::bail!("archive supervisor does not own its lock");
+        }
+        supervisor.assert_lock_owner().await?;
+        let supervisor_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *supervisor.connection)
+            .await?;
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
+        Ok(Worker {
+            connection,
+            pool: self.pool.clone(),
+            lock_name: supervisor.lock_name.clone(),
+            secondary_lock: None,
+            lane: WorkerLane::Archives,
+            supervisor_id: Some(supervisor_id),
+        })
+    }
 }
 
 impl Worker {
@@ -118,6 +140,17 @@ impl Worker {
         sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
             .fetch_one(&mut *tx)
             .await?;
+        if let Some(supervisor_id) = self.supervisor_id {
+            let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = ?")
+                .bind(&self.lock_name)
+                .bind(supervisor_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if owns != Some(1) {
+                tx.rollback().await?;
+                anyhow::bail!("archive supervisor lost its database lock");
+            }
+        }
         let expected: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_operation_jobs WHERE intent_id=?")
                 .bind(&intents[0])
@@ -179,6 +212,10 @@ impl Worker {
     pub(crate) async fn recover_interrupted(&mut self) -> anyhow::Result<()> {
         let lane = self.lane_name();
         let mut tx = self.connection.begin().await?;
+        // A successor must not recover while an older child is claiming work.
+        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
         sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id SET a.status='interrupted',a.finished_at=CURRENT_TIMESTAMP(6),a.error='worker interrupted' WHERE j.status='running' AND a.status='running' AND (?='combined' OR (?='resources' AND o.kind IN ('put_file','replace_file','delete_file','move_file')) OR (?='archives' AND (o.kind IS NULL OR o.kind NOT IN ('put_file','replace_file','delete_file','move_file'))))")
             .bind(lane).bind(lane).bind(lane)
             .execute(&mut *tx).await?;
@@ -255,16 +292,23 @@ impl Worker {
         Ok(value != 0)
     }
 
-    pub(crate) async fn assert_lock(&mut self) -> anyhow::Result<()> {
+    async fn assert_lock_owner(&mut self) -> anyhow::Result<()> {
         for lock in std::iter::once(&self.lock_name).chain(self.secondary_lock.iter()) {
-            let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = CONNECTION_ID()")
-                .bind(lock)
-                .fetch_one(&mut *self.connection)
-                .await?;
+            let owns: Option<i64> =
+                sqlx::query_scalar("SELECT IS_USED_LOCK(?) = COALESCE(?,CONNECTION_ID())")
+                    .bind(lock)
+                    .bind(self.supervisor_id)
+                    .fetch_one(&mut *self.connection)
+                    .await?;
             if owns != Some(1) {
                 anyhow::bail!("dedup worker lost its database lock");
             }
         }
+        Ok(())
+    }
+
+    pub(crate) async fn assert_lock(&mut self) -> anyhow::Result<()> {
+        self.assert_lock_owner().await?;
         if self.disk_paused().await? {
             return Err(StoragePaused.into());
         }
@@ -288,6 +332,17 @@ impl Worker {
         sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
             .fetch_one(&mut *tx)
             .await?;
+        if let Some(supervisor_id) = self.supervisor_id {
+            let owns: Option<i64> = sqlx::query_scalar("SELECT IS_USED_LOCK(?) = ?")
+                .bind(&self.lock_name)
+                .bind(supervisor_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if owns != Some(1) {
+                tx.rollback().await?;
+                anyhow::bail!("archive supervisor lost its database lock");
+            }
+        }
         if hot_queue {
             // Hot-ticket registration must also serialize with this choice.
             sqlx::query("SELECT id FROM ow_hot_admission_lock WHERE id=1 FOR UPDATE")
@@ -507,6 +562,9 @@ impl Worker {
     }
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        if self.supervisor_id.is_some() {
+            return Ok(());
+        }
         if let Some(lock) = &self.secondary_lock {
             let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
                 .bind(lock)

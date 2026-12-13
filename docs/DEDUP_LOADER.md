@@ -101,8 +101,9 @@ Manager's `STORAGE_URL` without an old `/loader` suffix. WebSocket pings use the
 configured notification interval so an idle queue stays visible to the proxy.
 
 All incoming-queue settings are mandatory; see `config/hot-queue.env.example`.
-Archive writes and whole-resource writes use separate sequential workers, so
-one lane can progress while the other is waiting or processing. Admission
+Archive writes and whole-resource writes use separate worker lanes, so one
+lane can progress while the other is waiting or processing. Multiple archive
+workers are permitted when their chunk and pack reservations do not overlap. Admission
 maintains FIFO inside each lane and a shared file-count and byte limit across
 both; the head of one lane may use remaining capacity when the other head does
 not fit. Local materialization reserves its expected size against the shared
@@ -204,6 +205,7 @@ Configure all limits explicitly: `OW_DEDUP_DISK_RESERVE_BYTES`,
 `OW_DEDUP_STAGING_LIMIT_BYTES` (per file), `OW_DEDUP_STAGING_TOTAL_BYTES`
 (shared by archive and resource preparation), `OW_DEDUP_MAX_SOURCE_BYTES`,
 `OW_DEDUP_MAX_UNPACKED_BYTES`, `OW_DEDUP_PACK_BYTES`,
+`OW_DEDUP_ARCHIVE_WORKERS`, `OW_DEDUP_DB_MAX_CONNECTIONS`,
 `OW_DEDUP_PACK_UPLOAD_CONCURRENCY` (1–16), `OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES`,
 `OW_DEDUP_RESOURCE_UPLOAD_CONCURRENCY` (1–64), `OW_DEDUP_RESOURCE_UPLOAD_MEMORY_BYTES`,
 `OW_DEDUP_CHUNK_MIN_BYTES`, `OW_DEDUP_CHUNK_AVERAGE_BYTES`,
@@ -217,8 +219,13 @@ limits may apply on top of the source read ceiling. These safeguards do not repl
 or a test under real traffic. A separate S3 service must have its own I/O and
 memory limits. Reserve checks operate on the staging filesystem, so local S3
 data and staging should be on that same filesystem for the reserve to apply.
-The configured pack-upload memory budget must cover `(2 * concurrency + 1)`
-packs: the assembling pack and an upload and readback buffer per active pack.
+Archive worker count may not exceed pack-upload concurrency. Each worker gets
+`floor(concurrency / archive_workers)` upload slots and the source read rate is
+divided between workers. The database pool must have at least the number of
+archive workers plus four connections for the supervisor, resource lane and
+shared database operations. The pack-upload memory budget must cover
+`archive_workers * (2 * floor(concurrency / archive_workers) + 1)` packs:
+one assembling pack per worker and an upload and readback buffer per slot.
 This limits these buffers, not the process's total memory consumption. Archive
 and whole-file lanes claim independent jobs concurrently, but overlapping
 logical keys (including move sources and destinations) must wait for one another.

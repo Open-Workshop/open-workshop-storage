@@ -7,6 +7,14 @@ impl Queue {
     /// Only a separately named database may be used. This prevents a typo from
     /// creating new tables in the old application database.
     pub async fn open(url: &str, expected_database: &str) -> anyhow::Result<Self> {
+        Self::open_with_capacity(url, expected_database, 4).await
+    }
+
+    pub(crate) async fn open_with_capacity(
+        url: &str,
+        expected_database: &str,
+        max_connections: u32,
+    ) -> anyhow::Result<Self> {
         if !expected_database.starts_with("ow_dedup_")
             || expected_database.len() > 48
             || !expected_database
@@ -16,7 +24,7 @@ impl Queue {
             anyhow::bail!("dedup database name must start with ow_dedup_");
         }
         let pool = MySqlPoolOptions::new()
-            .max_connections(4)
+            .max_connections(max_connections)
             // Claims lock rows while API requests concurrently insert jobs.
             // Under MySQL's default REPEATABLE READ, the status-index range
             // acquires gap locks and can deadlock with those inserts.

@@ -29,6 +29,8 @@ pub struct Worker {
     lock_name: String,
     secondary_lock: Option<String>,
     lane: WorkerLane,
+    /// Connection owning the supervisor lock; None means this worker owns it.
+    supervisor_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -29,6 +29,8 @@ pub struct Settings {
     pub max_source: u64,
     pub max_unpacked: u64,
     pub pack_limit: usize,
+    pub archive_workers: usize,
+    pub db_max_connections: u32,
     pub pack_upload_concurrency: usize,
     pub pack_upload_memory_limit: usize,
     pub resource_upload_concurrency: usize,
@@ -114,6 +116,8 @@ impl Settings {
             max_source: number("OW_DEDUP_MAX_SOURCE_BYTES")?,
             max_unpacked: number("OW_DEDUP_MAX_UNPACKED_BYTES")?,
             pack_limit: usize::try_from(number("OW_DEDUP_PACK_BYTES")?)?,
+            archive_workers: usize::try_from(number("OW_DEDUP_ARCHIVE_WORKERS")?)?,
+            db_max_connections: u32::try_from(number("OW_DEDUP_DB_MAX_CONNECTIONS")?)?,
             pack_upload_concurrency: usize::try_from(number("OW_DEDUP_PACK_UPLOAD_CONCURRENCY")?)?,
             pack_upload_memory_limit: usize::try_from(number(
                 "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES",
@@ -234,11 +238,20 @@ impl Settings {
         if !(1..=16).contains(&settings.pack_upload_concurrency) {
             anyhow::bail!("OW_DEDUP_PACK_UPLOAD_CONCURRENCY must be between 1 and 16");
         }
+        if settings.archive_workers == 0
+            || settings.archive_workers > settings.pack_upload_concurrency
+            || usize::try_from(settings.db_max_connections)? < settings.archive_workers + 4
+            || settings.read_bytes_per_second < settings.archive_workers as u64
+        {
+            anyhow::bail!("archive worker count or database connection limit is insufficient");
+        }
         // Account for an assembling pack, each upload and each readback.
         let required = settings
             .pack_upload_concurrency
-            .checked_mul(2)
+            .checked_div(settings.archive_workers)
+            .and_then(|n| n.checked_mul(2))
             .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(settings.archive_workers))
             .and_then(|n| n.checked_mul(settings.pack_limit))
             .ok_or_else(|| anyhow::anyhow!("pack upload memory limit overflow"))?;
         if required > settings.pack_upload_memory_limit {
