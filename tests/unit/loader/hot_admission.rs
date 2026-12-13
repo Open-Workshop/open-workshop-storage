@@ -252,6 +252,71 @@ async fn migration_lanes_exclude_overlapping_keys_but_claim_independent_jobs() -
         moved
     );
     resources.finish(&moved, None).await?;
+    let prepared = format!("prepared/file/{}", uuid::Uuid::new_v4());
+    let moving = queue
+        .enqueue_file_move(
+            &prepared,
+            "resource/test-moving",
+            false,
+            uuid::Uuid::new_v4(),
+        )
+        .await?;
+    assert_eq!(
+        resources
+            .next_ordered(false)
+            .await?
+            .expect("move running")
+            .id,
+        moving
+    );
+    let later = queue
+        .enqueue(&prepared, "archive-source", &serde_json::json!({}))
+        .await?;
+    assert!(
+        archives.next_ordered(false).await?.is_none(),
+        "write must wait for a move using its key as a source"
+    );
+    resources.finish(&moving, None).await?;
+    assert_eq!(
+        archives
+            .next_ordered(false)
+            .await?
+            .expect("write after move")
+            .id,
+        later
+    );
+    archives.finish(&later, None).await?;
+    let prepared = format!("prepared/file/{}", uuid::Uuid::new_v4());
+    let first = queue
+        .enqueue_file_move(&prepared, "resource/test-a", false, uuid::Uuid::new_v4())
+        .await?;
+    let second = queue
+        .enqueue_file_move(&prepared, "resource/test-b", false, uuid::Uuid::new_v4())
+        .await?;
+    sqlx::query(
+        "UPDATE ow_dedup_jobs SET created_at=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",
+    )
+    .bind(&first)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        resources.next_ordered(false).await?.expect("first move").id,
+        first
+    );
+    assert!(
+        resources.next_ordered(false).await?.is_none(),
+        "moves cannot share a source concurrently"
+    );
+    resources.finish(&first, None).await?;
+    assert_eq!(
+        resources
+            .next_ordered(false)
+            .await?
+            .expect("second move")
+            .id,
+        second
+    );
+    resources.finish(&second, None).await?;
     archives.shutdown().await?;
     resources.shutdown().await?;
     Ok(())

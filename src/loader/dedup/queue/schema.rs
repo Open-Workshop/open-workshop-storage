@@ -96,6 +96,12 @@ impl Queue {
                 .execute(&pool)
                 .await?;
         }
+        let object_index: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='ow_dedup_jobs' AND index_name='object_queue'")
+            .fetch_one(&pool).await?;
+        if object_index == 0 {
+            sqlx::query("ALTER TABLE ow_dedup_jobs ADD INDEX object_queue (object_key,status,created_at,id)")
+                .execute(&pool).await?;
+        }
         // Results outlive the current logical object mapping. A caller can
         // reconcile a lost response even after a later replacement or delete.
         sqlx::query(

@@ -1,5 +1,24 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "../../../../tests/unit/loader/queue_conflicts.rs"]
+mod conflict_tests;
+
+fn conflict_filter(hot_queue: bool) -> String {
+    let earlier = if hot_queue {
+        "c.status='running'"
+    } else {
+        "(c.status='running' OR (c.status='queued' AND (c.created_at<j.created_at OR (c.created_at=j.created_at AND c.id<j.id))))"
+    };
+    let is_move = "COALESCE(o.kind IN ('move_archive','move_file'),0)";
+    // Keep each key comparison in its own indexed lookup. A combined OR
+    // makes MySQL scan the whole active queue for every candidate.
+    format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (object_queue) WHERE c.id<>j.id AND c.object_key=j.object_key AND {earlier})\
+        AND ({is_move}=0 OR NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (object_queue) WHERE c.id<>j.id AND c.object_key=j.source AND {earlier}))\
+        AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (incoming_source) JOIN ow_dedup_job_operations co ON co.job_id=c.id AND co.kind IN ('move_archive','move_file') WHERE c.id<>j.id AND c.source=j.object_key AND {earlier})\
+        AND ({is_move}=0 OR NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (incoming_source) JOIN ow_dedup_job_operations co ON co.job_id=c.id AND co.kind IN ('move_archive','move_file') WHERE c.id<>j.id AND c.source=j.source AND {earlier}))")
+}
+
 impl Queue {
     async fn acquire_worker(&self, lane: WorkerLane) -> anyhow::Result<Worker> {
         let mut connection = self.pool.acquire().await?;
@@ -213,15 +232,7 @@ impl Worker {
         // A move touches both its source and destination; other operations
         // touch their object key. Never claim overlapping running operations.
         // Preserve submission order for overlapping queued migration jobs.
-        let earlier = if hot_queue {
-            "c.status='running'"
-        } else {
-            "(c.status='running' OR (c.status='queued' AND (c.created_at<j.created_at OR (c.created_at=j.created_at AND c.id<j.id))))"
-        };
-        // MySQL can otherwise choose a full scan of all historical jobs for
-        // every queued candidate because this predicate contains several ORs.
-        // This mandatory index exists in every supported queue schema.
-        let conflict_filter = format!(" AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs c FORCE INDEX (pending) LEFT JOIN ow_dedup_job_operations co ON co.job_id=c.id WHERE c.id<>j.id AND {earlier} AND (c.object_key=j.object_key OR (o.kind IN ('move_archive','move_file') AND c.object_key=j.source) OR (co.kind IN ('move_archive','move_file') AND c.source=j.object_key) OR (o.kind IN ('move_archive','move_file') AND co.kind IN ('move_archive','move_file') AND c.source=j.source)))");
+        let conflict_filter = conflict_filter(hot_queue);
         let query = query.replacen(
             " WHERE j.status='queued'",
             &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter}"),
