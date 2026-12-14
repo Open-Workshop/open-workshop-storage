@@ -29,6 +29,7 @@ pub struct SharedRanges {
 #[derive(Debug, Default)]
 struct ProgressState {
     bytes: BytesMut,
+    completed: Option<Bytes>,
     done: bool,
     error: Option<String>,
 }
@@ -59,6 +60,7 @@ impl Progress {
     fn reset(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.bytes.clear();
+        state.completed = None;
         state.done = false;
         state.error = None;
         drop(state);
@@ -69,20 +71,49 @@ impl Progress {
             return Err(io::Error::other("invalidated S3 range"));
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.completed.is_some() {
+            return Err(io::Error::other("S3 range is already complete"));
+        }
         if state.bytes.len().saturating_add(bytes.len()) > self.expected {
             return Err(io::Error::other("S3 range exceeded expected length"));
+        }
+        // The entire range is already covered by the caller's reservation.
+        // Reserve once on the first byte to avoid repeated reallocations and
+        // excessive spare capacity in the subsequently frozen cache entry.
+        if !bytes.is_empty() && state.bytes.is_empty() && state.bytes.capacity() < self.expected {
+            state.bytes.reserve(self.expected);
         }
         state.bytes.extend_from_slice(bytes);
         drop(state);
         self.notify();
         Ok(())
     }
+
+    /// Freeze the one buffer built while streaming. The returned bytes and
+    /// subsequent slices share its allocation with the completed range cache.
+    pub(super) fn seal(&self) -> io::Result<Bytes> {
+        if self.invalidated.load(Ordering::Acquire) {
+            return Err(io::Error::other("invalidated S3 range"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.bytes.len() != self.expected || state.completed.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete S3 range",
+            ));
+        }
+        let bytes = std::mem::take(&mut state.bytes).freeze();
+        state.completed = Some(bytes.clone());
+        drop(state);
+        self.notify();
+        Ok(bytes)
+    }
     fn finish(&self, result: &Result<(Bytes, bool), Arc<io::Error>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok((bytes, _)) if bytes.len() == self.expected => {
-                state.bytes.clear();
-                state.bytes.extend_from_slice(bytes);
+                state.bytes = BytesMut::new();
+                state.completed = Some(bytes.clone());
                 state.error = None;
             }
             Ok(_) => state.error = Some("incomplete S3 range".into()),
@@ -105,6 +136,9 @@ impl Progress {
                 }
                 if let Some(error) = &state.error {
                     return Err(io::Error::other(error.clone()));
+                }
+                if let Some(bytes) = &state.completed {
+                    return Ok(bytes.slice(start..end));
                 }
                 if end <= state.bytes.len() {
                     return Ok(Bytes::copy_from_slice(&state.bytes[start..end]));
@@ -218,3 +252,7 @@ impl SharedRanges {
         result
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/distributor/shared_ranges.rs"]
+mod tests;

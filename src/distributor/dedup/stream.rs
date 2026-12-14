@@ -40,7 +40,7 @@ async fn cold_range(
     start: u64,
     end: u64,
     progress: Option<&super::shared_ranges::Progress>,
-) -> Result<Bytes, io::Error> {
+) -> Result<Option<Bytes>, io::Error> {
     let started = std::time::Instant::now();
     let result = async {
         let response = store
@@ -53,9 +53,24 @@ async fn cold_range(
             )
             .await?;
         let mut body = response.into_stream();
-        let mut output = BytesMut::new();
+        // A shared read already owns the range's streaming buffer. Building a
+        // second whole-range buffer here doubles its memory and copy traffic.
+        let mut output = progress.is_none().then(BytesMut::new);
+        let mut received = 0u64;
         while let Some(part) = body.next().await {
             let part = part?;
+            received = received.checked_add(part.len() as u64).ok_or_else(|| {
+                object_store::Error::Generic {
+                    store: "stream",
+                    source: Box::new(io::Error::other("S3 range length overflow")),
+                }
+            })?;
+            if received > end - start {
+                return Err(object_store::Error::Generic {
+                    store: "stream",
+                    source: Box::new(io::Error::other("S3 range exceeded expected length")),
+                });
+            }
             if let Some(progress) = progress {
                 progress
                     .append(&part)
@@ -64,12 +79,14 @@ async fn cold_range(
                         source: Box::new(e),
                     })?;
             }
-            output.extend_from_slice(&part);
+            if let Some(output) = &mut output {
+                output.extend_from_slice(&part);
+            }
         }
-        Ok::<Bytes, object_store::Error>(output.freeze())
+        Ok::<(Option<Bytes>, u64), object_store::Error>((output.map(BytesMut::freeze), received))
     }
     .await;
-    let bytes = match result {
+    let (bytes, received) = match result {
         Ok(bytes) => bytes,
         Err(error) => {
             super::observability::read("archive", "primary", "error", 0, started.elapsed());
@@ -78,20 +95,14 @@ async fn cold_range(
             )));
         }
     };
-    if bytes.len() as u64 != end - start {
+    if received != end - start {
         super::observability::read("archive", "primary", "invalid", 0, started.elapsed());
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "S3 returned an incomplete archive range",
         ));
     }
-    super::observability::read(
-        "archive",
-        "primary",
-        "success",
-        bytes.len() as u64,
-        started.elapsed(),
-    );
+    super::observability::read("archive", "primary", "success", received, started.elapsed());
     Ok(bytes)
 }
 
@@ -118,7 +129,7 @@ pub(super) async fn read_range_progress(
         .ok_or_else(|| io::Error::other("S3 range overflow"))?;
     if let Some((hot_store, index, events, timeout)) = hot {
         if let Some(entries) = index.by_object.get(key) {
-            let mut result = BytesMut::new();
+            let mut result = progress.is_none().then(BytesMut::new);
             let mut cursor = start;
             let mut candidates = entries
                 .range(start..end)
@@ -247,28 +258,48 @@ pub(super) async fn read_range_progress(
                         }
                     }
                     if cursor < source_offset {
-                        result.extend_from_slice(
-                            &cold_range(store, key, cursor, source_offset, progress).await?,
-                        );
+                        let cold = cold_range(store, key, cursor, source_offset, progress).await?;
+                        if let Some(result) = &mut result {
+                            result
+                                .extend_from_slice(&cold.ok_or_else(|| {
+                                    io::Error::other("missing cold range buffer")
+                                })?);
+                        }
                     }
                     let begin = (item.entry.offset - hit.entry.offset) as usize;
                     let finish = begin + item.entry.length as usize;
                     if let Some(progress) = progress {
                         progress.append(&bytes[begin..finish])?;
                     }
-                    result.extend_from_slice(&bytes[begin..finish]);
+                    if let Some(result) = &mut result {
+                        result.extend_from_slice(&bytes[begin..finish]);
+                    }
                     cursor = source_offset + item.entry.length;
                 }
             }
             if cursor != start {
                 if cursor < end {
-                    result.extend_from_slice(&cold_range(store, key, cursor, end, progress).await?);
+                    let cold = cold_range(store, key, cursor, end, progress).await?;
+                    if let Some(result) = &mut result {
+                        result.extend_from_slice(
+                            &cold.ok_or_else(|| io::Error::other("missing cold range buffer"))?,
+                        );
+                    }
                 }
-                return Ok(result.freeze());
+                return match progress {
+                    Some(progress) => progress.seal(),
+                    None => result
+                        .map(BytesMut::freeze)
+                        .ok_or_else(|| io::Error::other("missing archive buffer")),
+                };
             }
         }
     }
-    cold_range(store, key, start, end, progress).await
+    let bytes = cold_range(store, key, start, end, progress).await?;
+    match progress {
+        Some(progress) => progress.seal(),
+        None => bytes.ok_or_else(|| io::Error::other("missing cold range buffer")),
+    }
 }
 
 pub fn body(plan: ArchivePlan, store: Arc<dyn ObjectStore>) -> Body {

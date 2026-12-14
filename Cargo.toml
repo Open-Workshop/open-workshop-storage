@@ -255,3 +255,8 @@ required-features = ["dedup-storage"]
 name = "config_required"
 path = "tests/integration/shared/config_required.rs"
 required-features = ["dedup-storage"]
+
+[[test]]
+name = "range_memory_bench"
+path = "tests/benchmark/distributor/range_memory.rs"
+required-features = ["dedup-storage"]
