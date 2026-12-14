@@ -598,6 +598,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         popularity_window_seconds: 60,
         max_candidates: 1000,
         queue_capacity: 1000,
+        demand_batch_size: 256,
         request_timeout_seconds: 5,
         flush_interval_seconds: 1,
         recovery_grace_seconds: 15,

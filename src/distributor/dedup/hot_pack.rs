@@ -248,6 +248,10 @@ impl Builder {
         })
     }
 
+    pub fn contains_source(&self, source: &SourceRange) -> bool {
+        self.by_source.contains_key(source)
+    }
+
     /// Add a full cold range; this does not read any neighbouring pack bytes.
     /// A failed insert leaves the existing builder untouched.
     pub fn add(&mut self, source: SourceRange, bytes: &[u8]) -> Result<&CachedRange, PackError> {

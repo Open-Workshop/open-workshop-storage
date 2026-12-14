@@ -126,6 +126,11 @@ required-features = ["dedup-storage"]
 # Integration test targets are grouped by component under tests/integration.
 
 [[test]]
+name = "hot_popularity_db"
+path = "tests/integration/distributor/hot_popularity_db.rs"
+required-features = ["dedup-storage"]
+
+[[test]]
 name = "manifest_readers"
 path = "tests/integration/shared/manifest_readers.rs"
 required-features = ["dedup-storage"]

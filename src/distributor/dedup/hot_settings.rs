@@ -22,6 +22,7 @@ pub struct HotSettings {
     pub popularity_window_seconds: u64,
     pub max_candidates: u64,
     pub queue_capacity: usize,
+    pub demand_batch_size: usize,
     pub request_timeout_seconds: u64,
     pub flush_interval_seconds: u64,
     pub recovery_grace_seconds: u64,
@@ -107,6 +108,13 @@ impl HotSettings {
         if recovery_grace_seconds <= request_timeout_seconds {
             anyhow::bail!("hot cache recovery grace must exceed the S3 request timeout");
         }
+        let queue_capacity =
+            usize::try_from(number(&mut lookup, "OW_DISTRIBUTOR_HOT_QUEUE_CAPACITY")?)?;
+        let demand_batch_size =
+            usize::try_from(number(&mut lookup, "OW_DISTRIBUTOR_HOT_DEMAND_BATCH_SIZE")?)?;
+        if demand_batch_size > queue_capacity || demand_batch_size > 1024 {
+            anyhow::bail!("hot cache demand batch exceeds configured queue or safety limit");
+        }
         Ok(Some(Self {
             cache_id: required(&mut lookup, "OW_DISTRIBUTOR_HOT_CACHE_ID")?.parse()?,
             database_url: required(&mut lookup, "OW_DISTRIBUTOR_HOT_DATABASE_URL")?,
@@ -129,10 +137,8 @@ impl HotSettings {
                 "OW_DISTRIBUTOR_HOT_POPULARITY_WINDOW_SECONDS",
             )?,
             max_candidates: number(&mut lookup, "OW_DISTRIBUTOR_HOT_MAX_CANDIDATES")?,
-            queue_capacity: usize::try_from(number(
-                &mut lookup,
-                "OW_DISTRIBUTOR_HOT_QUEUE_CAPACITY",
-            )?)?,
+            queue_capacity,
+            demand_batch_size,
             request_timeout_seconds,
             flush_interval_seconds: number(
                 &mut lookup,

@@ -232,6 +232,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
         popularity_window_seconds: 60,
         max_candidates: 10,
         queue_capacity: 32,
+        demand_batch_size: 16,
         request_timeout_seconds: 10,
         flush_interval_seconds: 1,
         recovery_grace_seconds: 30,

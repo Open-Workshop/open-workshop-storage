@@ -129,7 +129,7 @@ impl HotCache {
         let bucket_scope =
             serde_json::to_string(&(settings.endpoint.trim_end_matches('/'), &settings.bucket))?;
         let ledger = Ledger::open_scoped(
-            pool,
+            pool.clone(),
             settings.cache_id,
             &identity,
             &bucket_scope,
@@ -151,6 +151,7 @@ impl HotCache {
         });
         let worker = Worker {
             settings,
+            pool,
             cold,
             hot,
             ledger,
@@ -188,6 +189,7 @@ impl HotCache {
 
 struct Worker {
     settings: HotSettings,
+    pool: MySqlPool,
     cold: Arc<dyn ObjectStore>,
     hot: Arc<dyn ObjectStore>,
     ledger: Ledger,
@@ -272,7 +274,7 @@ impl Worker {
         if !matches!(result, Ok(true)) {
             if let Some(popularity) = &self.popularity {
                 for entry in &pack.entries {
-                    popularity.forget(&entry.source).await;
+                    popularity.forget(&entry.source).await?;
                 }
             }
         }
@@ -322,7 +324,7 @@ impl Worker {
         Ok(true)
     }
 
-    async fn observe(&mut self, source: SourceRange) -> anyhow::Result<()> {
+    async fn promote(&mut self, source: SourceRange) -> anyhow::Result<()> {
         if source.length == 0
             || source.length > self.settings.max_pack_bytes as u64
             || source.offset.checked_add(source.length).is_none()
@@ -332,12 +334,10 @@ impl Worker {
         if self.index.read().await.get(&source).is_some() {
             return Ok(());
         }
-        if !self
-            .popularity
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
-            .observe(&source)
-            .await
+        if self
+            .builder
+            .as_ref()
+            .is_some_and(|builder| builder.contains_source(&source))
         {
             return Ok(());
         }
@@ -348,7 +348,7 @@ impl Worker {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
                     .forget(&source)
-                    .await;
+                    .await?;
                 return Ok(());
             }
         };
@@ -365,7 +365,7 @@ impl Worker {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
                     .forget(&source)
-                    .await;
+                    .await?;
                 return Ok(());
             }
         };
@@ -389,6 +389,36 @@ impl Worker {
         Ok(())
     }
 
+    async fn observe_batch(&mut self, first: SourceRange) -> anyhow::Result<()> {
+        let mut batch = vec![first];
+        while batch.len() < self.settings.demand_batch_size {
+            match self.receiver.try_recv() {
+                Ok(Event::Observe(source)) => batch.push(source),
+                Ok(Event::Hit(id)) => {
+                    let count = self.hits.entry(id).or_default();
+                    *count = count.saturating_add(1);
+                }
+                Ok(Event::Invalid(id)) => self.discard_invalid(id).await?,
+                Err(_) => break,
+            }
+        }
+        batch.retain(|source| {
+            source.length > 0
+                && source.length <= self.settings.max_pack_bytes as u64
+                && source.offset.checked_add(source.length).is_some()
+        });
+        let ready = self
+            .popularity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
+            .observe_many(&batch)
+            .await?;
+        for source in ready {
+            self.promote(source).await?;
+        }
+        Ok(())
+    }
+
     async fn flush_hits(&mut self) -> anyhow::Result<()> {
         if self.hits.is_empty() {
             return Ok(());
@@ -405,7 +435,7 @@ impl Worker {
             self.refresh().await?;
             if let Some(popularity) = &self.popularity {
                 for source in affected {
-                    popularity.forget(&source).await;
+                    popularity.forget(&source).await?;
                 }
             }
             if let Some(pack) = self.ledger.recovery_one(id).await? {
@@ -434,11 +464,16 @@ impl Worker {
     }
 
     async fn run(mut self) -> anyhow::Result<()> {
-        self.popularity = Some(Popularity::new(
-            self.settings.max_candidates,
-            self.settings.promotion_threshold,
-            Duration::from_secs(self.settings.popularity_window_seconds),
-        )?);
+        self.popularity = Some(
+            Popularity::new(
+                self.pool.clone(),
+                self.settings.cache_id,
+                self.settings.max_candidates,
+                self.settings.promotion_threshold,
+                Duration::from_secs(self.settings.popularity_window_seconds),
+            )
+            .await?,
+        );
         self.builder = Some(Builder::new(
             self.settings.max_pack_bytes,
             self.settings.max_pack_entries,
@@ -449,7 +484,7 @@ impl Worker {
         loop {
             let outcome: anyhow::Result<bool> = tokio::select! {
                 event = self.receiver.recv() => match event {
-                    Some(Event::Observe(source)) => self.observe(source).await.map(|()| false),
+                    Some(Event::Observe(source)) => self.observe_batch(source).await.map(|()| false),
                     Some(Event::Hit(id)) => { let count = self.hits.entry(id).or_default(); *count = count.saturating_add(1); Ok(false) },
                     Some(Event::Invalid(id)) => self.discard_invalid(id).await.map(|()| false),
                     None => { self.flush_hits().await?; self.flush().await?; Ok(true) }
