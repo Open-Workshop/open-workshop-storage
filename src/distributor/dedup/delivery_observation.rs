@@ -24,10 +24,11 @@ pub(super) struct Delivery<S> {
     unpolled_total: Duration,
     unpolled_max: Duration,
     bytes: u64,
+    expected: u64,
 }
 
 impl<S> Delivery<S> {
-    pub(super) fn new(source: S) -> Self {
+    pub(super) fn new(source: S, expected: u64) -> Self {
         let parent = Context::current();
         let sampled = {
             let span = parent.span();
@@ -54,6 +55,7 @@ impl<S> Delivery<S> {
             unpolled_total: Duration::ZERO,
             unpolled_max: Duration::ZERO,
             bytes: 0,
+            expected,
         }
     }
     fn finish(&mut self, outcome: &'static str) {
@@ -136,6 +138,11 @@ impl<S: Stream<Item = Result<Bytes, io::Error>>> Stream for Delivery<S> {
 }
 impl<S> Drop for Delivery<S> {
     fn drop(&mut self) {
-        self.finish("cancelled");
+        let outcome = if self.bytes == self.expected {
+            "complete"
+        } else {
+            "cancelled"
+        };
+        self.finish(outcome);
     }
 }

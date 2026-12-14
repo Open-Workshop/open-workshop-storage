@@ -376,6 +376,7 @@ pub fn body(
     policy: Arc<IntegrityPolicy>,
     settings: Settings,
 ) -> Body {
+    let expected = plan.compressed_bytes;
     let windows = Windows {
         segments: plan.segments.into_iter().peekable(),
         chunks: settings.chunks,
@@ -407,7 +408,7 @@ pub fn body(
                 bytes
             })
         });
-    Body::from_stream(super::delivery_observation::Delivery::new(source))
+    Body::from_stream(super::delivery_observation::Delivery::new(source, expected))
 }
 
 #[cfg(test)]

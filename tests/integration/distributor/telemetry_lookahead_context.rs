@@ -134,6 +134,22 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
         response.into_body().collect().await.unwrap().to_bytes(),
         "efghabcd"
     );
+    // An HTTP consumer may stop as soon as Content-Length bytes arrive,
+    // without polling the stream once more for EOF.
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/file")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = response.into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    assert!(body.frame().await.unwrap().is_ok());
+    drop(body);
     app.oneshot(
         axum::http::Request::builder()
             .uri("/verified")
@@ -181,6 +197,21 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
         Some("complete")
     );
     assert!(attr("ow.storage.delivery.max_pending_ms").is_some());
+    let deliveries: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "Storage: deliver archive window")
+        .filter(|span| {
+            span.attributes.iter().any(|a| {
+                a.key.as_str() == "ow.storage.delivery.bytes" && a.value.to_string() == "8"
+            })
+        })
+        .collect();
+    assert_eq!(deliveries.len(), 2);
+    assert!(deliveries.iter().all(|span| span
+        .attributes
+        .iter()
+        .any(|a| a.key.as_str() == "ow.storage.delivery.outcome"
+            && a.value.to_string() == "complete")));
     let verified = spans
         .iter()
         .find(|span| span.name == "GET /verified")
