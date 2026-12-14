@@ -16,6 +16,8 @@ pub mod manifest_lease;
 mod observability;
 pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_cache_metrics};
 pub mod plan;
+pub mod prefetch_cache;
+pub mod prefetch_settings;
 pub mod reader;
 pub use crate::shared::dedup_response_layout as response_layout;
 mod s3_idle;

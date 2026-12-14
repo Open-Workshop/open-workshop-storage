@@ -27,6 +27,7 @@ pub struct HotSettings {
     pub flush_interval_seconds: u64,
     pub recovery_grace_seconds: u64,
     pub recovery_batch_size: u32,
+    pub prefetch: Option<super::prefetch_settings::PrefetchSettings>,
 }
 
 impl HotSettings {
@@ -149,6 +150,7 @@ impl HotSettings {
                 &mut lookup,
                 "OW_DISTRIBUTOR_HOT_RECOVERY_BATCH_SIZE",
             )?)?,
+            prefetch: super::prefetch_settings::PrefetchSettings::from_lookup(&mut lookup)?,
         }))
     }
 }

@@ -65,6 +65,37 @@ async fn demand_survives_restart_and_stays_within_its_database_limit() -> anyhow
     .fetch_one(&pool)
     .await?;
     assert_eq!(count, 2);
+    let contained = SourceRange {
+        object_key: "pack/shared".into(),
+        offset: 0,
+        length: 10,
+    };
+    let entries: Vec<_> = (0..3)
+        .map(|offset| SourceRange {
+            object_key: contained.object_key.clone(),
+            offset,
+            length: 1,
+        })
+        .collect();
+    let pages = Popularity::new(
+        pool.clone(),
+        uuid::Uuid::new_v4(),
+        10,
+        1,
+        Duration::from_secs(60),
+    )
+    .await?;
+    pages.observe_many(&entries).await?;
+    let first_page = pages.eligible_inside(&contained, None, 2).await?;
+    assert_eq!(first_page, entries[..2]);
+    let second_page = pages
+        .eligible_inside(
+            &contained,
+            Some((first_page[1].offset, first_page[1].length)),
+            2,
+        )
+        .await?;
+    assert_eq!(second_page, entries[2..]);
     sqlx::query("DELETE FROM ow_hot_cache_popularity WHERE cache_id=?")
         .bind(id.as_bytes().as_slice())
         .execute(&pool)
@@ -96,7 +127,7 @@ async fn worker_promotes_batched_demand_using_the_database() -> anyhow::Result<(
         database_name,
         database_connections: 4,
         endpoint: "http://127.0.0.1:3904".into(),
-        bucket: "test-hot".into(),
+        bucket: format!("test-hot-{id}"),
         prefix: Path::from(format!("test/{id}")),
         region: "test".into(),
         access_key: "test".into(),
@@ -115,8 +146,25 @@ async fn worker_promotes_batched_demand_using_the_database() -> anyhow::Result<(
         flush_interval_seconds: 1,
         recovery_grace_seconds: 10,
         recovery_batch_size: 8,
+        prefetch: None,
     };
-    let cache = HotCache::start(settings, pool.clone(), cold, hot).await?;
+    let lookahead = open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+        8,
+        64,
+        2,
+        64,
+        64,
+        1024,
+        Duration::from_secs(60),
+    )?;
+    let cache = HotCache::start(
+        settings,
+        pool.clone(),
+        cold.clone(),
+        hot,
+        lookahead.shared_ranges(),
+    )
+    .await?;
     let source = SourceRange {
         object_key: "pack/a".into(),
         offset: 0,
@@ -124,6 +172,30 @@ async fn worker_promotes_batched_demand_using_the_database() -> anyhow::Result<(
     };
     cache.observe(source.clone());
     cache.observe(source.clone());
+    use http_body_util::BodyExt;
+    let plan = open_workshop_storage::distributor::dedup::plan::ArchivePlan {
+        segments: vec![
+            open_workshop_storage::distributor::dedup::plan::Segment::Range {
+                key: source.object_key.clone(),
+                start: source.offset,
+                length: source.length,
+            },
+        ],
+        compressed_bytes: source.length,
+        unpacked_bytes: 0,
+    };
+    let result = open_workshop_storage::distributor::dedup::lookahead::body(
+        plan,
+        cold,
+        Some(cache.read_context().await),
+        None,
+        Arc::new(open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 1)?),
+        lookahead,
+    )
+    .collect()
+    .await?
+    .to_bytes();
+    assert_eq!(&result[..], b"abcdef");
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if cache.read_context().await.index.get(&source).is_some() {
@@ -138,6 +210,31 @@ async fn worker_promotes_batched_demand_using_the_database() -> anyhow::Result<(
         .fetch_one(&pool)
         .await?;
     assert_eq!(hits, 2);
+    let context = cache.read_context().await;
+    let pack_id = context.index.get(&source).unwrap().pack_id;
+    let events = context.events.as_ref().unwrap();
+    for _ in 0..4 {
+        events
+            .send(open_workshop_storage::distributor::dedup::hot_events::Event::Hit(pack_id))
+            .await?;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count: u64 = sqlx::query_scalar(
+                "SELECT hit_count FROM ow_hot_cache_packs WHERE cache_id=? AND pack_id=?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(pack_id.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await?;
+            if count == 4 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    drop(context);
     drop(cache);
     Ok(())
 }

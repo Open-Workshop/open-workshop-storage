@@ -47,7 +47,15 @@ impl HttpService for IdleService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let response = tokio::time::timeout(self.timeout, self.client.execute(request))
             .await
-            .map_err(|_| timeout_error())??;
+            .map_err(|_| {
+                super::observability::s3_idle_timeout("headers");
+                tracing::warn!(
+                    stage = "headers",
+                    timeout_ms = self.timeout.as_millis() as u64,
+                    "primary S3 response stalled"
+                );
+                timeout_error()
+            })??;
         let (parts, body) = response.into_parts();
         Ok(HttpResponse::from_parts(
             parts,
@@ -91,6 +99,12 @@ impl Body for IdleBody {
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
                 if timer.as_mut().poll(cx).is_ready() {
                     self.failed = true;
+                    super::observability::s3_idle_timeout("body");
+                    tracing::warn!(
+                        stage = "body",
+                        timeout_ms = timeout.as_millis() as u64,
+                        "primary S3 response stalled"
+                    );
                     Poll::Ready(Some(Err(timeout_error())))
                 } else {
                     Poll::Pending

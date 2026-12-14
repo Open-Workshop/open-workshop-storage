@@ -95,6 +95,19 @@ fn piece(start: u64, length: u64) -> Segment {
     }
 }
 
+#[test]
+fn prefetch_uses_foreground_ranges_in_output_order_with_a_byte_limit() {
+    let plan = ArchivePlan {
+        segments: vec![piece(6, 2), piece(0, 2), piece(2, 2), piece(9, 1)],
+        compressed_bytes: 7,
+        unpacked_bytes: 0,
+    };
+    let selected = prefetch_ranges(&plan, &settings(16), 6).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!((selected[0].start, selected[0].length), (6, 2));
+    assert_eq!((selected[1].start, selected[1].length), (0, 4));
+}
+
 #[tokio::test]
 async fn concurrent_downloads_share_identical_ranges() {
     let store = Arc::new(CountStore::default());
@@ -451,6 +464,7 @@ async fn merged_read_uses_hot_cache_and_cold_ranges_together() {
         index: Arc::new(index),
         events: None,
         timeout: std::time::Duration::from_secs(1),
+        prefetch: None,
     };
     let plan = ArchivePlan {
         segments: vec![piece(4, 4), piece(0, 4)],

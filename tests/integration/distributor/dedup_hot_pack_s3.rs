@@ -10,6 +10,43 @@ use open_workshop_storage::distributor::dedup::hot_pack::{
 };
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 
+async fn serve_for_promotion(
+    cache: &std::sync::Arc<open_workshop_storage::distributor::dedup::hot_cache::HotCache>,
+    cold: std::sync::Arc<dyn object_store::ObjectStore>,
+    shared: std::sync::Arc<open_workshop_storage::distributor::dedup::shared_ranges::SharedRanges>,
+    source: &SourceRange,
+) -> anyhow::Result<()> {
+    use http_body_util::BodyExt;
+    use open_workshop_storage::distributor::dedup::{
+        integrity::IntegrityPolicy,
+        lookahead,
+        plan::{ArchivePlan, Segment},
+    };
+    let settings =
+        lookahead::Settings::new(8, 64, 2, 64, 64, 1024, std::time::Duration::from_secs(60))?
+            .with_shared_ranges(shared);
+    let plan = ArchivePlan {
+        segments: vec![Segment::Range {
+            key: source.object_key.clone(),
+            start: source.offset,
+            length: source.length,
+        }],
+        compressed_bytes: source.length,
+        unpacked_bytes: 0,
+    };
+    lookahead::body(
+        plan,
+        cold,
+        Some(cache.read_context().await),
+        None,
+        std::sync::Arc::new(IntegrityPolicy::new(0, 1)?),
+        settings,
+    )
+    .collect()
+    .await?;
+    Ok(())
+}
+
 fn validate_test_database(url: &str, name: &str) -> anyhow::Result<()> {
     let options: MySqlConnectOptions = url.parse()?;
     anyhow::ensure!(name.starts_with("ow_dedup_") && name.ends_with("_test"));
@@ -237,6 +274,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
         flush_interval_seconds: 1,
         recovery_grace_seconds: 30,
         recovery_batch_size: 10,
+        prefetch: None,
     };
     let mut index_limited = settings.clone();
     index_limited.max_bytes = 12;
@@ -274,7 +312,18 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     let orphan_key = upload_new(hot.as_ref(), pending, &orphan).await?;
     sqlx::query("UPDATE ow_hot_cache_packs SET created_at='2020-01-01 00:00:00' WHERE cache_id=? AND pack_id=?")
         .bind(settings.cache_id.as_bytes().as_slice()).bind(pending_id.as_bytes().as_slice()).execute(&pool).await?;
-    let cache = HotCache::start(settings, pool.clone(), cold.clone(), hot.clone()).await?;
+    let shared = open_workshop_storage::distributor::dedup::shared_ranges::SharedRanges::new(
+        1024 * 1024,
+        std::time::Duration::from_secs(60),
+    )?;
+    let cache = HotCache::start(
+        settings,
+        pool.clone(),
+        cold.clone(),
+        hot.clone(),
+        shared.clone(),
+    )
+    .await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if ledger.recovery_one(pending_id).await.unwrap().is_none() {
@@ -297,6 +346,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     };
     cache.observe(a.clone());
     cache.observe(a.clone());
+    serve_for_promotion(&cache, cold.clone(), shared.clone(), &a).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if cache.read_context().await.index.get(&a).is_some() {
@@ -308,6 +358,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     .await?;
     cache.observe(b.clone());
     cache.observe(b.clone());
+    serve_for_promotion(&cache, cold.clone(), shared.clone(), &b).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if cache.read_context().await.index.get(&b).is_some() {
@@ -328,6 +379,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
                 pool.clone(),
                 cold.clone(),
                 hot.clone(),
+                shared.clone(),
             )
             .await
             {
@@ -339,6 +391,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     .await?;
     cache.observe(a.clone());
     cache.observe(a.clone());
+    serve_for_promotion(&cache, cold.clone(), shared.clone(), &a).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if cache.read_context().await.index.get(&a).is_some() {
@@ -350,6 +403,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     .await?;
     cache.observe(b.clone());
     cache.observe(b.clone());
+    serve_for_promotion(&cache, cold.clone(), shared.clone(), &b).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if cache.read_context().await.index.get(&b).is_some() {

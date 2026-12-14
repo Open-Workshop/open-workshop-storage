@@ -220,7 +220,19 @@ impl Reader {
             Arc::new(PrefixStore::new(store, prefix))
         };
         let store = crate::shared::s3_telemetry::instrument(store, &endpoint, &bucket, "primary")?;
-        let hot = hot_settings.map(|settings| HotHandle::start(settings, store.clone()));
+        if let Some(prefetch) = hot_settings
+            .as_ref()
+            .and_then(|settings| settings.prefetch.as_ref())
+        {
+            if prefetch.inflight_bytes < max_range_bytes as usize
+                || prefetch.max_ahead_bytes < max_range_bytes
+                || prefetch.min_rate.saturating_mul(prefetch.horizon_seconds) < max_range_bytes
+            {
+                anyhow::bail!("prefetch memory, horizon and ahead limit must accommodate one maximum S3 range");
+            }
+        }
+        let hot = hot_settings
+            .map(|settings| HotHandle::start(settings, store.clone(), lookahead.shared_ranges()));
         Ok(Some(Arc::new(Self {
             catalog,
             store,

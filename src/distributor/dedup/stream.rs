@@ -24,6 +24,7 @@ pub struct HotRead {
     pub index: Arc<Index>,
     pub events: Option<tokio::sync::mpsc::Sender<Event>>,
     pub timeout: std::time::Duration,
+    pub prefetch: Option<Arc<super::prefetch_cache::PrefetchCache>>,
 }
 
 type HotRange<'a> = (
@@ -256,6 +257,7 @@ pub fn body_with_hot_cache(
         index,
         events: None,
         timeout,
+        prefetch: None,
     });
     body_with_hot_context(plan, store, hot, permit)
 }

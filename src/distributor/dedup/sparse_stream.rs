@@ -5,6 +5,7 @@ use std::{
     io,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use anyhow::{anyhow, ensure, Result};
@@ -13,6 +14,7 @@ use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use opentelemetry::{trace::FutureExt as _, Context, KeyValue};
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::{
@@ -52,6 +54,15 @@ struct State {
     current: Option<BodyStream>,
     pending: Option<AbortOnDrop>,
     failed: bool,
+    started: Instant,
+    emitted: u64,
+    cancelled: CancellationToken,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
 }
 
 impl State {
@@ -65,6 +76,17 @@ impl State {
         let lease = self.lease.clone();
         let observe = self.observe.clone();
         let seen = self.seen.clone();
+        let prefetch = self
+            .hot
+            .as_ref()
+            .and_then(|hot| hot.prefetch.clone())
+            .filter(|cache| self.total >= cache.settings().min_archive_bytes);
+        let ahead = prefetch.as_ref().map(|cache| {
+            cache
+                .settings()
+                .ahead_bytes(self.emitted, self.started.elapsed())
+        });
+        let cancelled = self.cancelled.clone();
         let (cursor, at, start, end, total) =
             (self.cursor, self.at, self.start, self.end, self.total);
         self.pending = Some(AbortOnDrop(tokio::spawn(
@@ -108,6 +130,13 @@ impl State {
                 ensure!(planned.1 <= total, "archive output exceeds stored length");
                 if planned.2 == Cursor::Done {
                     ensure!(planned.1 == total, "archive output length changed");
+                }
+                if let (Some(cache), Some(ahead)) = (prefetch, ahead) {
+                    for key in
+                        super::lookahead::prefetch_ranges(&planned.0, &reader.lookahead, ahead)?
+                    {
+                        cache.enqueue(key, cancelled.clone()).await;
+                    }
                 }
                 Ok(planned)
             }
@@ -164,6 +193,9 @@ pub fn body(request: StreamRequest) -> Body {
         current: None,
         pending: None,
         failed: false,
+        started: Instant::now(),
+        emitted: 0,
+        cancelled: CancellationToken::new(),
     };
     state.schedule();
     let source = stream::unfold(state, |mut state| async move {
@@ -175,6 +207,7 @@ pub fn body(request: StreamRequest) -> Body {
                 match state.lease.while_valid(current.next()).await {
                     Ok(Some(Ok(bytes))) => {
                         state.lease.progress();
+                        state.emitted = state.emitted.saturating_add(bytes.len() as u64);
                         return Some((Ok(bytes), state));
                     }
                     Ok(Some(Err(error))) => {

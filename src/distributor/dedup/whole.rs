@@ -164,7 +164,7 @@ pub(super) async fn download(
                     offset: 0,
                     length: object.size,
                 };
-                cache.observe(source.clone());
+                cache.observe_direct(source.clone());
                 let context = cache.read_context().await;
                 if let Some(hit) = context.index.get(&source) {
                     if hit.entry.sha256 != object.sha256 {

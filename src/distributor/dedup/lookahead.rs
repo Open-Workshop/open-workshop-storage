@@ -1,7 +1,10 @@
 //! Bounded lookahead across archive segments without reading gaps in S3.
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use axum::body::Body;
@@ -32,6 +35,16 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn shared_ranges(&self) -> Arc<super::shared_ranges::SharedRanges> {
+        self.shared.clone()
+    }
+
+    /// Use the same bounded range cache for serving and background promotion.
+    pub fn with_shared_ranges(mut self, shared: Arc<super::shared_ranges::SharedRanges>) -> Self {
+        self.shared = shared;
+        self
+    }
+
     pub fn new(
         chunks: usize,
         window_bytes: usize,
@@ -45,6 +58,7 @@ impl Settings {
             || !(1..=16).contains(&concurrency)
             || max_range_bytes == 0
             || max_range_bytes > 16 * 1024 * 1024
+            || shared_bytes < max_range_bytes
             || window_bytes > 64 * 1024 * 1024
             || (window_bytes as u64) < max_range_bytes
             || total_bytes < window_bytes
@@ -80,7 +94,11 @@ type Output =
 
 struct BufferedRange {
     bytes: Bytes,
+    key: super::shared_ranges::Key,
+    shared: Arc<super::shared_ranges::SharedRanges>,
     emitted: Mutex<Vec<(usize, usize)>>,
+    failed: AtomicBool,
+    events: Option<tokio::sync::mpsc::Sender<super::hot_events::Event>>,
     _lease: Arc<OwnedSemaphorePermit>,
 }
 
@@ -102,6 +120,21 @@ impl Drop for BufferedRange {
             if stop > end {
                 covered += stop - start.max(end);
                 end = stop;
+            }
+        }
+        if covered == self.bytes.len() && !self.failed.load(Ordering::Relaxed) {
+            if let Some(events) = &self.events {
+                let source = super::hot_pack::SourceRange {
+                    object_key: self.key.object.clone(),
+                    offset: self.key.start,
+                    length: self.key.length,
+                };
+                if events
+                    .try_send(super::hot_events::Event::Available(source))
+                    .is_err()
+                {
+                    super::observability::dropped("available");
+                }
             }
         }
         super::observability::lookahead_released(
@@ -169,14 +202,13 @@ fn range(segment: &Segment) -> Option<(&str, u64, u64)> {
     }
 }
 
-fn make_window(
-    segments: Vec<Segment>,
-    settings: &Settings,
-    store: Arc<dyn ObjectStore>,
-    hot: Option<HotRead>,
-    policy: Arc<IntegrityPolicy>,
-    reads: Arc<Semaphore>,
-) -> Result<Vec<Output>, io::Error> {
+struct Grouping {
+    groups: Vec<Group>,
+    assignments: Vec<Option<(usize, u64)>>,
+    budget: usize,
+}
+
+fn group_segments(segments: &[Segment], max_range_bytes: u64) -> Result<Grouping, io::Error> {
     let mut order: Vec<_> = segments
         .iter()
         .enumerate()
@@ -190,14 +222,14 @@ fn make_window(
         let end = start
             .checked_add(len)
             .ok_or_else(|| io::Error::other("archive read range overflow"))?;
-        if len == 0 || len > settings.max_range_bytes {
+        if len == 0 || len > max_range_bytes {
             return Err(io::Error::other("invalid archive read range"));
         }
         budget = budget
             .checked_add(usize::try_from(len).map_err(io::Error::other)?)
             .ok_or_else(|| io::Error::other("lookahead budget overflow"))?;
         let merge = groups.last().is_some_and(|g| {
-            g.key == key && start <= g.end && end.max(g.end) - g.start <= settings.max_range_bytes
+            g.key == key && start <= g.end && end.max(g.end) - g.start <= max_range_bytes
         });
         if !merge {
             groups.push(Group { key, start, end });
@@ -209,6 +241,70 @@ fn make_window(
         group.end = group.end.max(end);
         assignments[index] = Some((group_index, start - group.start));
     }
+    Ok(Grouping {
+        groups,
+        assignments,
+        budget,
+    })
+}
+
+/// Select the same exact S3 ranges used by the foreground reader, in the
+/// order in which the archive will need them. No intervening bytes are read.
+pub(super) fn prefetch_ranges(
+    plan: &ArchivePlan,
+    settings: &Settings,
+    max_bytes: u64,
+) -> Result<Vec<super::shared_ranges::Key>, io::Error> {
+    let windows = Windows {
+        segments: plan.segments.clone().into_iter().peekable(),
+        chunks: settings.chunks,
+        bytes: settings.window_bytes,
+    };
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for window in windows {
+        let Grouping {
+            groups,
+            assignments,
+            ..
+        } = group_segments(&window, settings.max_range_bytes)?;
+        for (index, _) in assignments.into_iter().flatten() {
+            let group = &groups[index];
+            let key = super::shared_ranges::Key {
+                object: group.key.clone(),
+                start: group.start,
+                length: group.end - group.start,
+            };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(next) = total.checked_add(key.length) else {
+                return Err(io::Error::other("prefetch size overflow"));
+            };
+            if next > max_bytes {
+                return Ok(result);
+            }
+            total = next;
+            result.push(key);
+        }
+    }
+    Ok(result)
+}
+
+fn make_window(
+    segments: Vec<Segment>,
+    settings: &Settings,
+    store: Arc<dyn ObjectStore>,
+    hot: Option<HotRead>,
+    policy: Arc<IntegrityPolicy>,
+    reads: Arc<Semaphore>,
+) -> Result<Vec<Output>, io::Error> {
+    let Grouping {
+        groups,
+        assignments,
+        budget,
+    } = group_segments(&segments, settings.max_range_bytes)?;
     let amount = u32::try_from(budget).map_err(io::Error::other)?;
     let semaphore = settings.budget.clone();
     let lease: Lease = async move {
@@ -248,6 +344,33 @@ fn make_window(
                 .map_err(|e| Arc::new(io::Error::other(e)))?;
             let slot_wait_ms = slot_started.elapsed().as_secs_f64() * 1000.0;
             let length = group.end - group.start;
+            let key = super::shared_ranges::Key {
+                object: group.key.clone(),
+                start: group.start,
+                length,
+            };
+            let read = async {
+                if let Some(prefetch) = hot.as_ref().and_then(|context| context.prefetch.as_ref()) {
+                    if let Some(bytes) = prefetch.read(&key).await {
+                        return Ok(bytes);
+                    }
+                }
+                archive_stream::read_range(
+                    store.as_ref(),
+                    hot.as_ref().map(|h| {
+                        (
+                            h.store.as_ref(),
+                            h.index.as_ref(),
+                            h.events.as_ref(),
+                            h.timeout,
+                        )
+                    }),
+                    &group.key,
+                    group.start,
+                    length,
+                )
+                .await
+            };
             let (result, loaded) = crate::shared::telemetry::operation(
                 "Storage: read ahead archive range",
                 vec![
@@ -258,33 +381,17 @@ fn make_window(
                     KeyValue::new("ow.storage.read.budget_wait_ms", budget_wait_ms),
                     KeyValue::new("ow.storage.read.slot_wait_ms", slot_wait_ms),
                 ],
-                shared.get_or_read(
-                    super::shared_ranges::Key {
-                        object: group.key.clone(),
-                        start: group.start,
-                        length,
-                    },
-                    archive_stream::read_range(
-                        store.as_ref(),
-                        hot.as_ref().map(|h| {
-                            (
-                                h.store.as_ref(),
-                                h.index.as_ref(),
-                                h.events.as_ref(),
-                                h.timeout,
-                            )
-                        }),
-                        &group.key,
-                        group.start,
-                        length,
-                    ),
-                ),
+                shared.get_or_read(key.clone(), read),
             )
             .await?;
             super::observability::lookahead_fetched(result.len() as u64, loaded);
             Ok(Arc::new(BufferedRange {
                 bytes: result,
+                key,
+                shared,
                 emitted: Mutex::new(Vec::new()),
+                failed: AtomicBool::new(false),
+                events: hot.as_ref().and_then(|context| context.events.clone()),
                 _lease: guard,
             }))
         };
@@ -347,7 +454,7 @@ fn make_window(
                         return Err(io::Error::other("invalid read assignment"));
                     }
                     let bytes = group.bytes.slice(start..end);
-                    let bytes = crate::shared::telemetry::operation(
+                    let verified = crate::shared::telemetry::operation(
                         "Storage: verify archive chunks",
                         vec![KeyValue::new(
                             "ow.storage.read.range_bytes",
@@ -360,12 +467,17 @@ fn make_window(
                             Some(group.clone()),
                         ),
                     )
-                    .await
-                    .map_err(|error| {
-                        super::observability::chunk_integrity_failure();
-                        tracing::error!(%error, "archive chunk integrity verification failed");
-                        error
-                    })?;
+                    .await;
+                    let bytes = match verified {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            group.failed.store(true, Ordering::Relaxed);
+                            group.shared.invalidate(&group.key).await;
+                            super::observability::chunk_integrity_failure();
+                            tracing::error!(%error, "archive chunk integrity verification failed");
+                            return Err(error);
+                        }
+                    };
                     let first = usize::try_from(output_start).map_err(io::Error::other)?;
                     let last = usize::try_from(output_end).map_err(io::Error::other)?;
                     if first >= last || last > bytes.len() {

@@ -1,7 +1,7 @@
 //! Bounded background promotion and eviction for the hot S3 cache.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use object_store::{aws::AmazonS3Builder, path::Path, ClientOptions, ObjectStore, ObjectStoreExt};
+use object_store::{aws::AmazonS3Builder, ClientOptions, ObjectStore, ObjectStoreExt};
 use sqlx::{mysql::MySqlPoolOptions, MySqlPool, Row};
 use tokio::sync::{mpsc, RwLock};
 
@@ -19,6 +19,7 @@ pub struct HotCache {
     index: Arc<RwLock<Arc<Index>>>,
     events: mpsc::Sender<Event>,
     timeout: Duration,
+    prefetch: Arc<RwLock<Option<Arc<super::prefetch_cache::PrefetchCache>>>>,
 }
 
 /// Keeps cold delivery available while the optional cache is unavailable and
@@ -36,7 +37,11 @@ impl HotHandle {
         })
     }
 
-    pub fn start(settings: HotSettings, cold: Arc<dyn ObjectStore>) -> Arc<Self> {
+    pub fn start(
+        settings: HotSettings,
+        cold: Arc<dyn ObjectStore>,
+        shared: Arc<super::shared_ranges::SharedRanges>,
+    ) -> Arc<Self> {
         let handle = Arc::new(Self {
             current: RwLock::new(None),
         });
@@ -52,7 +57,7 @@ impl HotHandle {
                     .is_some_and(|cache| !cache.events.is_closed());
                 if !active {
                     *handle.current.write().await = None;
-                    let result = Self::connect(&settings, cold.clone()).await;
+                    let result = Self::connect(&settings, cold.clone(), shared.clone()).await;
                     match result {
                         Ok(cache) => {
                             *handle.current.write().await = Some(cache);
@@ -73,6 +78,7 @@ impl HotHandle {
     async fn connect(
         settings: &HotSettings,
         cold: Arc<dyn ObjectStore>,
+        shared: Arc<super::shared_ranges::SharedRanges>,
     ) -> anyhow::Result<Arc<HotCache>> {
         let timeout = Duration::from_secs(settings.request_timeout_seconds);
         let pool = MySqlPoolOptions::new()
@@ -96,7 +102,7 @@ impl HotHandle {
             &settings.bucket,
             "hot",
         )?;
-        HotCache::start(settings.clone(), pool, cold, store).await
+        HotCache::start(settings.clone(), pool, cold, store, shared).await
     }
 
     pub async fn current(&self) -> Option<Arc<HotCache>> {
@@ -112,6 +118,7 @@ impl HotCache {
         pool: MySqlPool,
         cold: Arc<dyn ObjectStore>,
         hot: Arc<dyn ObjectStore>,
+        shared: Arc<super::shared_ranges::SharedRanges>,
     ) -> anyhow::Result<Arc<Self>> {
         let row = sqlx::query("SELECT DATABASE() AS name")
             .fetch_one(&pool)
@@ -142,17 +149,64 @@ impl HotCache {
                 .load_index(settings.max_hits_per_range, settings.max_index_entries)
                 .await?,
         )));
+        let promotion_shared = shared.clone();
+        let prefetch = Arc::new(RwLock::new(None));
+        if let Some(config) = settings.prefetch.clone() {
+            let weak = Arc::downgrade(&prefetch);
+            let prefetch_pool = pool.clone();
+            let prefetch_cold = cold.clone();
+            let prefetch_hot = hot.clone();
+            let prefix = settings.prefix.clone();
+            let id = settings.cache_id;
+            let timeout = Duration::from_secs(settings.request_timeout_seconds);
+            let interval = Duration::from_secs(config.maintenance_seconds);
+            tokio::spawn(async move {
+                loop {
+                    let Some(holder) = weak.upgrade() else { break };
+                    let active = holder.read().await.as_ref().is_some_and(
+                        |cache: &Arc<super::prefetch_cache::PrefetchCache>| cache.is_active(),
+                    );
+                    if !active {
+                        *holder.write().await = None;
+                        match super::prefetch_cache::PrefetchCache::start(
+                            config.clone(),
+                            super::prefetch_cache::PrefetchInputs {
+                                id,
+                                pool: prefetch_pool.clone(),
+                                cold: prefetch_cold.clone(),
+                                hot: prefetch_hot.clone(),
+                                prefix: prefix.clone(),
+                                hot_timeout: timeout,
+                                shared: shared.clone(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(cache) => {
+                                *holder.write().await = Some(cache);
+                                tracing::info!("archive prefetch connected");
+                            }
+                            Err(error) => tracing::warn!(%error, "archive prefetch unavailable"),
+                        }
+                    }
+                    drop(holder);
+                    tokio::time::sleep(interval).await;
+                }
+            });
+        }
         let (events, receiver) = mpsc::channel(settings.queue_capacity);
         let cache = Arc::new(Self {
             store: hot.clone(),
             index: index.clone(),
             events,
             timeout: Duration::from_secs(settings.request_timeout_seconds),
+            prefetch,
         });
         let worker = Worker {
             settings,
             pool,
             cold,
+            shared: promotion_shared,
             hot,
             ledger,
             lease: Some(lease),
@@ -161,7 +215,6 @@ impl HotCache {
             popularity: None,
             builder: None,
             pending: 0,
-            hits: HashMap::new(),
         };
         tokio::spawn(async move {
             if let Err(error) = worker.run().await {
@@ -177,11 +230,18 @@ impl HotCache {
             index: self.index.read().await.clone(),
             events: Some(self.events.clone()),
             timeout: self.timeout,
+            prefetch: self.prefetch.read().await.clone(),
         }
     }
 
     pub fn observe(&self, source: SourceRange) {
         if self.events.try_send(Event::Observe(source)).is_err() {
+            super::observability::dropped("observe");
+        }
+    }
+
+    pub fn observe_direct(&self, source: SourceRange) {
+        if self.events.try_send(Event::ObserveDirect(source)).is_err() {
             super::observability::dropped("observe");
         }
     }
@@ -191,6 +251,7 @@ struct Worker {
     settings: HotSettings,
     pool: MySqlPool,
     cold: Arc<dyn ObjectStore>,
+    shared: Arc<super::shared_ranges::SharedRanges>,
     hot: Arc<dyn ObjectStore>,
     ledger: Ledger,
     lease: Option<WriterLease>,
@@ -199,7 +260,6 @@ struct Worker {
     popularity: Option<Popularity>,
     builder: Option<Builder>,
     pending: usize,
-    hits: HashMap<uuid::Uuid, u64>,
 }
 
 impl Worker {
@@ -248,7 +308,6 @@ impl Worker {
 
     async fn evict_one(&mut self) -> anyhow::Result<bool> {
         self.ensure_lease().await?;
-        self.flush_hits().await?;
         let Some(pack) = self.ledger.claim_lru().await? else {
             return Ok(false);
         };
@@ -324,7 +383,7 @@ impl Worker {
         Ok(true)
     }
 
-    async fn promote(&mut self, source: SourceRange) -> anyhow::Result<()> {
+    async fn promote(&mut self, source: SourceRange, bytes: &[u8]) -> anyhow::Result<()> {
         if source.length == 0
             || source.length > self.settings.max_pack_bytes as u64
             || source.offset.checked_add(source.length).is_none()
@@ -341,39 +400,14 @@ impl Worker {
         {
             return Ok(());
         }
-        let path = match Path::parse(&source.object_key) {
-            Ok(path) => path,
-            Err(_) => {
-                self.popularity
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
-                    .forget(&source)
-                    .await?;
-                return Ok(());
-            }
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(self.settings.request_timeout_seconds),
-            self.cold
-                .get_range(&path, source.offset..source.offset + source.length),
-        )
-        .await;
-        let bytes = match result {
-            Ok(Ok(bytes)) if bytes.len() as u64 == source.length => bytes,
-            _ => {
-                self.popularity
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
-                    .forget(&source)
-                    .await?;
-                return Ok(());
-            }
-        };
+        if bytes.len() as u64 != source.length {
+            anyhow::bail!("shared promotion range has an unexpected length");
+        }
         let result = self
             .builder
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("hot pack builder missing"))?
-            .add(source.clone(), &bytes);
+            .add(source.clone(), bytes);
         match result {
             Ok(_) => self.pending += 1,
             Err(PackError::Capacity) if self.pending > 0 => {
@@ -381,7 +415,7 @@ impl Worker {
                 self.builder
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("hot pack builder missing"))?
-                    .add(source, &bytes)?;
+                    .add(source, bytes)?;
                 self.pending += 1;
             }
             Err(error) => return Err(error.into()),
@@ -389,42 +423,111 @@ impl Worker {
         Ok(())
     }
 
-    async fn observe_batch(&mut self, first: SourceRange) -> anyhow::Result<()> {
-        let mut batch = vec![first];
-        while batch.len() < self.settings.demand_batch_size {
+    async fn handle_batch(&mut self, first: Event) -> anyhow::Result<()> {
+        let mut events = vec![first];
+        while events.len() < self.settings.demand_batch_size {
             match self.receiver.try_recv() {
-                Ok(Event::Observe(source)) => batch.push(source),
-                Ok(Event::Hit(id)) => {
-                    let count = self.hits.entry(id).or_default();
-                    *count = count.saturating_add(1);
-                }
-                Ok(Event::Invalid(id)) => self.discard_invalid(id).await?,
+                Ok(event) => events.push(event),
                 Err(_) => break,
             }
         }
-        batch.retain(|source| {
-            source.length > 0
-                && source.length <= self.settings.max_pack_bytes as u64
-                && source.offset.checked_add(source.length).is_some()
-        });
+        let mut demand = Vec::new();
+        let mut direct = Vec::new();
+        let mut hits = Vec::new();
+        let mut invalid = Vec::new();
+        let mut available = Vec::new();
+        for event in events {
+            match event {
+                Event::Observe(source)
+                    if source.length > 0
+                        && source.length <= self.settings.max_pack_bytes as u64
+                        && source.offset.checked_add(source.length).is_some() =>
+                {
+                    demand.push(source)
+                }
+                Event::Observe(_) => {}
+                Event::ObserveDirect(source)
+                    if source.length > 0
+                        && source.length <= self.settings.max_pack_bytes as u64
+                        && source.offset.checked_add(source.length).is_some() =>
+                {
+                    direct.push(source.clone());
+                    demand.push(source);
+                }
+                Event::ObserveDirect(_) => {}
+                Event::Hit(id) => hits.push(id),
+                Event::Available(range) => available.push(range),
+                Event::Invalid(id) => invalid.push(id),
+            }
+        }
+        self.ledger.record_hit_events(&hits).await?;
+        for id in invalid {
+            self.discard_invalid(id).await?;
+        }
         let ready = self
             .popularity
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
-            .observe_many(&batch)
+            .observe_many(&demand)
             .await?;
-        for source in ready {
-            self.promote(source).await?;
+        for source in ready.into_iter().filter(|s| direct.contains(s)) {
+            if self.index.read().await.get(&source).is_some() {
+                continue;
+            }
+            let Ok(path) = object_store::path::Path::parse(&source.object_key) else {
+                continue;
+            };
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(self.settings.request_timeout_seconds),
+                self.cold
+                    .get_range(&path, source.offset..source.offset + source.length),
+            )
+            .await;
+            if let Ok(Ok(bytes)) = fetched {
+                if bytes.len() as u64 == source.length {
+                    self.promote(source, &bytes).await?;
+                }
+            }
+        }
+        for range in available {
+            self.promote_available(range).await?;
         }
         Ok(())
     }
 
-    async fn flush_hits(&mut self) -> anyhow::Result<()> {
-        if self.hits.is_empty() {
+    async fn promote_available(&mut self, range: SourceRange) -> anyhow::Result<()> {
+        let key = super::shared_ranges::Key {
+            object: range.object_key.clone(),
+            start: range.offset,
+            length: range.length,
+        };
+        let Some(bytes) = self.shared.get_cached(&key).await else {
             return Ok(());
+        };
+        let mut after = None;
+        loop {
+            let ready = self
+                .popularity
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("popularity state missing"))?
+                .eligible_inside(&range, after, self.settings.demand_batch_size as u64)
+                .await?;
+            if ready.is_empty() {
+                break;
+            }
+            after = ready.last().map(|source| (source.offset, source.length));
+            for source in ready {
+                let start = usize::try_from(source.offset - range.offset)?;
+                let length = usize::try_from(source.length)?;
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| anyhow::anyhow!("promotion range overflow"))?;
+                let Some(slice) = bytes.get(start..end) else {
+                    continue;
+                };
+                self.promote(source, slice).await?;
+            }
         }
-        let hits: Vec<_> = self.hits.drain().collect();
-        self.ledger.record_hits(&hits).await?;
         Ok(())
     }
 
@@ -484,15 +587,12 @@ impl Worker {
         loop {
             let outcome: anyhow::Result<bool> = tokio::select! {
                 event = self.receiver.recv() => match event {
-                    Some(Event::Observe(source)) => self.observe_batch(source).await.map(|()| false),
-                    Some(Event::Hit(id)) => { let count = self.hits.entry(id).or_default(); *count = count.saturating_add(1); Ok(false) },
-                    Some(Event::Invalid(id)) => self.discard_invalid(id).await.map(|()| false),
-                    None => { self.flush_hits().await?; self.flush().await?; Ok(true) }
+                    Some(event) => self.handle_batch(event).await.map(|()| false),
+                    None => { self.flush().await?; Ok(true) }
                 },
                 _ = timer.tick() => async {
                     self.ensure_lease().await?;
-                    self.flush_hits().await?;
-                    self.recover().await?;
+                                self.recover().await?;
                     self.flush().await?;
                     if std::env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some() {
                         match tokio::time::timeout(Duration::from_secs(self.settings.request_timeout_seconds), self.ledger.usage()).await {

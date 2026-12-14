@@ -4,6 +4,7 @@ use std::collections::HashMap;
 fn values() -> HashMap<&'static str, &'static str> {
     HashMap::from([
         ("OW_DISTRIBUTOR_HOT_ENABLED", "1"),
+        ("OW_DISTRIBUTOR_PREFETCH_ENABLED", "0"),
         (
             "OW_DISTRIBUTOR_HOT_CACHE_ID",
             "00000000-0000-4000-8000-000000000001",

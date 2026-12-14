@@ -117,6 +117,34 @@ impl Popularity {
         Ok(ready)
     }
 
+    /// Find eligible chunks fully contained in a range already in memory.
+    pub async fn eligible_inside(
+        &self,
+        range: &SourceRange,
+        after: Option<(u64, u64)>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<SourceRange>> {
+        let end = range
+            .offset
+            .checked_add(range.length)
+            .ok_or_else(|| anyhow::anyhow!("range overflow"))?;
+        let rows = sqlx::query("SELECT source_key,source_offset,source_length FROM ow_hot_cache_popularity WHERE cache_id=? AND source_hash=? AND source_key=? AND source_offset>=? AND source_offset<? AND CAST(source_offset AS DECIMAL(20,0))+CAST(source_length AS DECIMAL(20,0))<=? AND hits>=? AND TIMESTAMPDIFF(MICROSECOND,first_seen,CURRENT_TIMESTAMP(6))<? AND (? IS NULL OR source_offset>? OR (source_offset=? AND source_length>?)) ORDER BY source_offset,source_length LIMIT ?")
+            .bind(self.cache_id.as_bytes().as_slice()).bind(Sha256::digest(range.object_key.as_bytes()).as_slice())
+            .bind(range.object_key.as_bytes()).bind(range.offset).bind(end).bind(end).bind(self.threshold).bind(self.window_us)
+            .bind(after.map(|x| x.0)).bind(after.map(|x| x.0)).bind(after.map(|x| x.0)).bind(after.map(|x| x.1)).bind(limit)
+            .fetch_all(&self.pool).await?;
+        rows.into_iter()
+            .map(|row| {
+                let key: Vec<u8> = row.try_get("source_key")?;
+                Ok(SourceRange {
+                    object_key: String::from_utf8(key)?,
+                    offset: row.try_get("source_offset")?,
+                    length: row.try_get("source_length")?,
+                })
+            })
+            .collect()
+    }
+
     pub async fn forget(&self, source: &SourceRange) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM ow_hot_cache_popularity WHERE cache_id=? AND source_hash=? AND source_offset=? AND source_length=? AND source_key=?")
             .bind(self.cache_id.as_bytes().as_slice()).bind(Sha256::digest(source.object_key.as_bytes()).as_slice())

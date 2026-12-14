@@ -3,7 +3,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, RwLock, Weak,
     },
     time::Duration,
 };
@@ -21,6 +21,7 @@ pub(super) struct Key {
 #[derive(Debug)]
 pub struct SharedRanges {
     cache: Cache<Key, Bytes>,
+    prefetch: RwLock<Weak<super::prefetch_cache::PrefetchCache>>,
 }
 
 impl SharedRanges {
@@ -35,7 +36,36 @@ impl SharedRanges {
                 .weigher(|_: &Key, value: &Bytes| u32::try_from(value.len()).unwrap_or(u32::MAX))
                 .time_to_idle(idle)
                 .build(),
+            prefetch: RwLock::new(Weak::new()),
         }))
+    }
+
+    pub async fn clear(&self) {
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks().await;
+    }
+
+    pub(super) fn attach_prefetch(&self, prefetch: Weak<super::prefetch_cache::PrefetchCache>) {
+        *self
+            .prefetch
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = prefetch;
+    }
+
+    pub(super) async fn invalidate(&self, key: &Key) {
+        self.cache.invalidate(key).await;
+        let prefetch = self
+            .prefetch
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade();
+        if let Some(prefetch) = prefetch {
+            prefetch.invalidate(key).await;
+        }
+    }
+
+    pub(super) async fn get_cached(&self, key: &Key) -> Option<Bytes> {
+        self.cache.get(key).await
     }
 
     pub(super) async fn get_or_read<F>(

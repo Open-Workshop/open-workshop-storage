@@ -54,6 +54,7 @@ async fn slow_hot_store_falls_back_to_cold_without_marking_corrupt() {
         index: Arc::new(index),
         events: Some(events),
         timeout: Duration::from_millis(20),
+        prefetch: None,
     };
     let plan = ArchivePlan {
         segments: vec![Segment::Range {
@@ -360,6 +361,7 @@ async fn verified_hits_and_corruption_are_reported_without_blocking_response() {
         index: Arc::new(index),
         events: Some(events),
         timeout: std::time::Duration::from_secs(1),
+        prefetch: None,
     };
     let plan = ArchivePlan {
         segments: vec![Segment::Range {

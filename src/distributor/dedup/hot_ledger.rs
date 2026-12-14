@@ -3,7 +3,7 @@
 //! Pending, published and deleting objects all consume capacity until deletion
 //! is confirmed. This ledger never mutates the authoritative storage catalog.
 use sha2::{Digest, Sha256};
-use sqlx::{pool::PoolConnection, MySql, MySqlPool, Row};
+use sqlx::{pool::PoolConnection, MySql, MySqlPool, QueryBuilder, Row};
 use std::collections::HashSet;
 
 use crate::distributor::dedup::hot_pack::{
@@ -409,6 +409,29 @@ impl Ledger {
                 .bind(count).bind(count).bind(self.cache_id.as_bytes().as_slice()).bind(id.as_bytes().as_slice()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Persist unaggregated hit events in one database statement; the counts
+    /// themselves never reside in the worker's memory.
+    pub async fn record_hit_events(&self, hits: &[uuid::Uuid]) -> Result<(), LedgerError> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let mut query = QueryBuilder::<MySql>::new(
+            "UPDATE ow_hot_cache_packs p JOIN (SELECT pack_id, COUNT(*) AS hits FROM (",
+        );
+        {
+            let mut rows = query.separated(" UNION ALL ");
+            for id in hits {
+                rows.push("SELECT CAST(")
+                    .push_bind_unseparated(id.as_bytes().to_vec())
+                    .push_unseparated(" AS BINARY(16)) AS pack_id");
+            }
+        }
+        query.push(") events GROUP BY pack_id) demand ON demand.pack_id=p.pack_id SET p.accessed_at=CURRENT_TIMESTAMP(6),p.hit_count=IF(p.hit_count > 18446744073709551615-demand.hits,18446744073709551615,p.hit_count+demand.hits) WHERE p.state='live' AND p.cache_id=");
+        query.push_bind(self.cache_id.as_bytes().to_vec());
+        query.build().execute(&self.pool).await?;
         Ok(())
     }
 

@@ -528,6 +528,8 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let location = &resolved_location;
     let pack_path = ObjectPath::from(location.pack_key.clone());
     let original_pack = store.get(&pack_path).await?.bytes().await?;
+    // Force the verification path to read the intentionally damaged source.
+    reader.lookahead.shared_ranges().clear().await;
     let mut damaged_pack = original_pack.to_vec();
     damaged_pack[location.offset as usize] ^= 0xff;
     store
@@ -603,9 +605,53 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         flush_interval_seconds: 1,
         recovery_grace_seconds: 15,
         recovery_batch_size: 100,
+        prefetch: Some(
+            open_workshop_storage::distributor::dedup::prefetch_settings::PrefetchSettings {
+                min_archive_bytes: 1,
+                horizon_seconds: 10,
+                initial_rate: 1024 * 1024,
+                min_rate: 1024 * 1024,
+                max_rate: 2 * 1024 * 1024,
+                max_ahead_bytes: 1024 * 1024,
+                max_bytes: 2 * 1024 * 1024,
+                max_entries: 64,
+                ttl_seconds: 60,
+                queue_capacity: 32,
+                concurrency: 2,
+                inflight_bytes: 2 * 1024 * 1024,
+                maintenance_seconds: 1,
+                recovery_grace_seconds: 15,
+            },
+        ),
     };
+    let prediction_id = hot_settings.cache_id;
     let hot_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let hot_cache = HotCache::start(hot_settings, db.clone(), store.clone(), hot_store).await?;
+    let hot_lookahead = open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+        64,
+        1024 * 1024,
+        2,
+        1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        std::time::Duration::from_secs(60),
+    )?;
+    let hot_cache = HotCache::start(
+        hot_settings,
+        db.clone(),
+        store.clone(),
+        hot_store.clone(),
+        hot_lookahead.shared_ranges(),
+    )
+    .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if hot_cache.read_context().await.prefetch.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
     let hot_catalog = Catalog::connect(
         &url,
         &database,
@@ -637,15 +683,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         ),
         requests: Arc::new(Semaphore::new(2)),
         max_range_bytes: 1024 * 1024,
-        lookahead: open_workshop_storage::distributor::dedup::lookahead::Settings::new(
-            64,
-            1024 * 1024,
-            2,
-            1024 * 1024,
-            2 * 1024 * 1024,
-            1024 * 1024,
-            std::time::Duration::from_secs(60),
-        )?,
+        lookahead: hot_lookahead,
         plan_budget_bytes: 1024 * 1024,
         layout_max_bytes: 1048576,
         layout_max_checkpoints: 4096,
@@ -660,7 +698,38 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
         ),
     });
-    let hot_app = build_dedup_distributor_router(app_state.clone(), hot_reader);
+    let hot_app = build_dedup_distributor_router(app_state.clone(), hot_reader.clone());
+    // Hold the response open while its future range is promoted to the
+    // separate predictive S3 policy; the serving path and warmer share memory.
+    let predicted = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(predicted.status(), StatusCode::OK);
+    let mut predicted_body = predicted.into_body();
+    let first = predicted_body.frame().await.unwrap()?.into_data().unwrap();
+    let predictive_key: Vec<u8> = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let key: Option<Vec<u8>> = sqlx::query_scalar("SELECT hot_key FROM ow_hot_prefetch_ranges WHERE cache_id=? AND state='live' LIMIT 1")
+                .bind(prediction_id.as_bytes().as_slice()).fetch_optional(&db).await?;
+            if let Some(key) = key { break Ok::<_, sqlx::Error>(key); }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await??;
+    let mut bytes = first.to_vec();
+    bytes.extend_from_slice(&predicted_body.collect().await?.to_bytes());
+    assert_eq!(bytes, full);
+    // The local predictive copy must actually serve the download when the
+    // original S3 object and shared RAM copy are temporarily unavailable.
+    let source_path = ObjectPath::from(resolved_location.pack_key.clone());
+    let source_bytes = store.get(&source_path).await?.bytes().await?;
+    store.delete(&source_path).await?;
+    hot_reader.lookahead.shared_ranges().clear().await;
+    let from_prediction = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(from_prediction.status(), StatusCode::OK);
+    assert_eq!(common::response_bytes(from_prediction).await, full);
+    store.put(&source_path, source_bytes.into()).await?;
+    // Keep the later popular-cache check independent of the predictive copy.
+    hot_store
+        .delete(&ObjectPath::parse(String::from_utf8(predictive_key)?)?)
+        .await?;
     for _ in 0..2 {
         let response = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -693,6 +762,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let cold_key = ObjectPath::from(hot_source.object_key.clone());
     let cold_bytes = store.get(&cold_key).await?.bytes().await?;
     store.delete(&cold_key).await?;
+    hot_reader.lookahead.shared_ranges().clear().await;
     let response = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["etag"].to_str()?, tag);
