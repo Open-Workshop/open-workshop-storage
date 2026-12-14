@@ -173,6 +173,8 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
             32 * 1024 * 1024,
         )?,
         plan_budget_bytes: 128 * 1024 * 1024,
+        index_builds: Arc::new(Semaphore::new(1)),
+        index_max_total_bytes: 64 * 1024 * 1024,
         max_blurhash_bytes: 1024 * 1024,
         hot: None,
         integrity: Arc::new(

@@ -12,6 +12,8 @@ use std::{
 };
 
 use object_store::path::Path;
+use opentelemetry::KeyValue;
+use sha2::{Digest, Sha256};
 use sqlx::{mysql::MySqlPoolOptions, Acquire, MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::distributor::dedup::plan::StoredChunk;
@@ -25,7 +27,7 @@ pub const MAX_CHUNK_LOOKUP_BATCH: usize = 10_000;
 const MAX_CHUNK_OCCURRENCES: usize = 1_000_000;
 
 pub struct Catalog {
-    pool: MySqlPool,
+    pub(super) pool: MySqlPool,
     chunk_lookup_batch: usize,
     owner: Arc<PinOwner>,
 }
@@ -84,6 +86,7 @@ pub struct WholeObject {
 
 pub struct ResolvedArchive {
     pub manifest: ArchiveManifest,
+    pub manifest_sha256: [u8; 32],
     pub chunks: HashMap<ChunkId, StoredChunk>,
     /// Persistent pins survive a dropped database session; unconfirmed pins
     /// must never be treated as permission to delete their packs.
@@ -293,6 +296,7 @@ impl Catalog {
         let blob: Option<Vec<u8>> = row.try_get("manifest")?;
         let blob = blob.ok_or_else(|| anyhow::anyhow!("stored manifest is too large"))?;
         let expected_logical: u64 = row.try_get("logical_bytes")?;
+        let manifest_sha256: [u8; 32] = Sha256::digest(&blob).into();
         let manifest =
             tokio::task::spawn_blocking(move || decode_archive_manifest(&blob, MAX_MANIFEST_BYTES))
                 .await??;
@@ -322,7 +326,21 @@ impl Catalog {
         if logical_bytes != expected_logical {
             anyhow::bail!("archive size disagrees with catalog");
         }
-        let ids: Vec<_> = ids.into_iter().collect();
+        // MySQL's primary key is the digest. Keep consecutive batches in key
+        // order so a cold catalog does not repeatedly sweep the entire index
+        // and evict pages between otherwise adjacent lookups.
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable_by_key(|a| a.0);
+        let (chunks, pack_ids) = crate::shared::telemetry::operation(
+            "Storage: resolve chunk locations",
+            vec![
+                KeyValue::new("ow.storage.archive.distinct_chunks", ids.len() as i64),
+                KeyValue::new(
+                    "ow.storage.archive.lookup_batch_size",
+                    self.chunk_lookup_batch as i64,
+                ),
+            ],
+            async {
         let mut chunks = HashMap::with_capacity(ids.len());
         let mut pack_ids = HashSet::<Vec<u8>>::new();
         for batch in ids.chunks(self.chunk_lookup_batch) {
@@ -375,37 +393,51 @@ impl Catalog {
         if chunks.len() != ids.len() {
             anyhow::bail!("archive references missing or unpublished chunks");
         }
+        Ok::<_, anyhow::Error>((chunks, pack_ids))
+            },
+        )
+        .await?;
         tx.commit().await?;
         drop(connection);
         if !pin_packs {
             return Ok(Some(ResolvedArchive {
                 manifest,
+                manifest_sha256,
                 chunks,
                 pack_guard: None,
             }));
         }
+        let pack_guard = self.pin_packs(pack_ids.into_iter().collect()).await?;
+        Ok(Some(ResolvedArchive {
+            manifest,
+            manifest_sha256,
+            chunks,
+            pack_guard: Some(pack_guard),
+        }))
+    }
+
+    /// Validate and pin immutable packs while holding the same row locks used
+    /// by garbage collection. An indexed plan uses this exact protocol too.
+    pub(super) async fn pin_packs(
+        &self,
+        mut pack_ids: Vec<Vec<u8>>,
+    ) -> anyhow::Result<PackReadPin> {
         // Lock in a fresh READ COMMITTED transaction: a pack retired between
         // snapshot resolution and lock acquisition must never be served.
         let mut pack_guard = self.pool.begin().await?;
-        let mut pack_ids: Vec<_> = pack_ids.into_iter().collect();
         pack_ids.sort_unstable();
+        pack_ids.dedup();
         for batch in pack_ids.chunks(self.chunk_lookup_batch) {
-            let mut query: QueryBuilder<MySql> =
-                QueryBuilder::new("SELECT id,state FROM ow_dedup_packs WHERE id IN (");
+            let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+                "SELECT id FROM ow_dedup_packs WHERE state='committed' AND id IN (",
+            );
             let mut separated = query.separated(",");
             for id in batch {
                 separated.push_bind(id);
             }
             separated.push_unseparated(") ORDER BY id FOR SHARE");
             let rows = query.build().fetch_all(&mut *pack_guard).await?;
-            if rows.len() != batch.len()
-                || rows.iter().any(|row| {
-                    !matches!(
-                        row.try_get::<String, _>("state").as_deref(),
-                        Ok("committed")
-                    )
-                })
-            {
+            if rows.len() != batch.len() {
                 anyhow::bail!("archive pack changed during planning; retry");
             }
             // GC holds an exclusive lock on these same pack rows when it
@@ -438,14 +470,10 @@ impl Catalog {
             query.build().execute(&mut *pack_guard).await?;
         }
         pack_guard.commit().await?;
-        Ok(Some(ResolvedArchive {
-            manifest,
-            chunks,
-            pack_guard: Some(PackReadPin {
-                pool: self.pool.clone(),
-                reader_id,
-                _owner: self.owner.clone(),
-            }),
-        }))
+        Ok(PackReadPin {
+            pool: self.pool.clone(),
+            reader_id,
+            _owner: self.owner.clone(),
+        })
     }
 }

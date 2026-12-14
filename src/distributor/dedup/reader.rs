@@ -24,6 +24,8 @@ pub struct Reader {
     pub requests: Arc<Semaphore>,
     pub max_range_bytes: u64,
     pub plan_budget_bytes: usize,
+    pub index_builds: Arc<Semaphore>,
+    pub index_max_total_bytes: u64,
     pub max_blurhash_bytes: u64,
     pub hot: Option<Arc<HotHandle>>,
     pub integrity: Arc<IntegrityPolicy>,
@@ -101,6 +103,11 @@ impl Reader {
         super::observability::lookahead_capacity(lookahead_budget as u64);
         let plan_budget_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
+        let index_builds = required_bounded_setting("OW_DISTRIBUTOR_INDEX_MAX_PARALLEL", 16)?;
+        let index_max_total_bytes = required_bounded_setting(
+            "OW_DISTRIBUTOR_INDEX_MAX_TOTAL_BYTES",
+            16 * 1024 * 1024 * 1024,
+        )? as u64;
         let max_blurhash_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", 32 * 1024 * 1024)? as u64;
         let signed_url_seconds =
@@ -189,6 +196,8 @@ impl Reader {
             requests: Arc::new(Semaphore::new(concurrency)),
             max_range_bytes,
             plan_budget_bytes,
+            index_builds: Arc::new(Semaphore::new(index_builds)),
+            index_max_total_bytes,
             max_blurhash_bytes,
             hot,
             integrity,

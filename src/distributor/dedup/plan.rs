@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 use crate::distributor::dedup::tar_frames;
 use crate::shared::dedup_format::{ArchiveManifest, ChunkId, ChunkLocation, RangeError};
@@ -19,7 +20,7 @@ pub struct StoredChunk {
     pub location: ChunkLocation,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedFrame {
     pub id: ChunkId,
     pub plain_size: u32,
@@ -27,7 +28,7 @@ pub struct VerifiedFrame {
     pub length: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Segment {
     Inline(Bytes),
     Range {
@@ -45,7 +46,7 @@ pub enum Segment {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchivePlan {
     pub segments: Vec<Segment>,
     pub compressed_bytes: u64,
