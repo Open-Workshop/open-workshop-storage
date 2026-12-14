@@ -35,7 +35,10 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
     global::set_tracer_provider(provider.clone());
     let store = Arc::new(InMemory::new());
     store
-        .put(&Path::from("pack"), Bytes::from_static(b"abcdefgh").into())
+        .put(
+            &Path::from("pack"),
+            Bytes::from_static(b"abcdXXXXefgh").into(),
+        )
         .await
         .unwrap();
     let frame = zstd::bulk::compress(b"data", 1).unwrap();
@@ -54,7 +57,7 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
                         segments: vec![
                             Segment::Range {
                                 key: "pack".into(),
-                                start: 4,
+                                start: 8,
                                 length: 4,
                             },
                             Segment::Range {
@@ -153,12 +156,11 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
                 && span.parent_span_id == server.span_context.span_id()
         })
         .collect();
-    assert_eq!(reads.len(), 1);
-    assert_eq!(reads[0].parent_span_id, server.span_context.span_id());
-    assert_eq!(
-        reads[0].span_context.trace_id(),
-        server.span_context.trace_id()
-    );
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert_eq!(read.parent_span_id, server.span_context.span_id());
+        assert_eq!(read.span_context.trace_id(), server.span_context.trace_id());
+    }
     let verified = spans
         .iter()
         .find(|span| span.name == "GET /verified")

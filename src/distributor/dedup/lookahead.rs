@@ -11,8 +11,9 @@ use futures_util::{
     stream, StreamExt,
 };
 use object_store::ObjectStore;
-use opentelemetry::KeyValue;
+use opentelemetry::{trace::FutureExt as _, Context, KeyValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::Instrument;
 
 use super::{
     integrity::{self, IntegrityPolicy},
@@ -61,6 +62,15 @@ impl Settings {
 type SharedError = Arc<io::Error>;
 type Lease = Shared<BoxFuture<'static, Result<Arc<OwnedSemaphorePermit>, SharedError>>>;
 type GroupFuture = Shared<BoxFuture<'static, Result<Arc<BufferedRange>, SharedError>>>;
+// Cancelling the response must also cancel speculative reads.
+struct AbortRead(tokio::task::JoinHandle<Result<Arc<BufferedRange>, SharedError>>);
+
+impl Drop for AbortRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 type Output =
     BoxFuture<'static, Result<(Bytes, Option<(Arc<BufferedRange>, usize, usize)>), io::Error>>;
 
@@ -161,6 +171,7 @@ fn make_window(
     store: Arc<dyn ObjectStore>,
     hot: Option<HotRead>,
     policy: Arc<IntegrityPolicy>,
+    reads: Arc<Semaphore>,
 ) -> Result<Vec<Output>, io::Error> {
     let mut order: Vec<_> = segments
         .iter()
@@ -205,51 +216,73 @@ fn make_window(
     }
     .boxed()
     .shared();
-    let groups: Vec<GroupFuture> = groups
-        .into_iter()
-        .map(|group| {
-            let (store, hot, lease) = (store.clone(), hot.clone(), lease.clone());
-            async move {
-                let guard = lease.await?;
-                let length = group.end - group.start;
-                let result = crate::shared::telemetry::operation(
-                    "Storage: read ahead archive range",
-                    vec![KeyValue::new(
-                        "ow.storage.read.range_bytes",
-                        i64::try_from(length).unwrap_or(i64::MAX),
-                    )],
-                    archive_stream::read_range(
-                        store.as_ref(),
-                        hot.as_ref().map(|h| {
-                            (
-                                h.store.as_ref(),
-                                h.index.as_ref(),
-                                h.events.as_ref(),
-                                h.timeout,
-                            )
-                        }),
-                        &group.key,
-                        group.start,
-                        length,
-                    ),
-                )
+    // Schedule in archive order rather than physical pack order. The semaphore
+    // limits S3 reads, not logical chunks waiting for the same read.
+    let mut pending: Vec<_> = groups.into_iter().map(Some).collect();
+    let mut groups: Vec<Option<GroupFuture>> = vec![None; pending.len()];
+    for (index, _) in assignments.iter().flatten() {
+        let Some(group) = pending[*index].take() else {
+            continue;
+        };
+        let (store, hot, lease, reads) = (store.clone(), hot.clone(), lease.clone(), reads.clone());
+        let task = async move {
+            // Never reserve a read slot while waiting for the memory budget:
+            // the preceding window may still need that slot to release it.
+            let guard = lease.await?;
+            let _slot = reads
+                .acquire_owned()
                 .await
-                .map_err(Arc::new)?;
-                super::observability::lookahead_fetched(result.len() as u64);
-                Ok(Arc::new(BufferedRange {
-                    bytes: result,
-                    emitted: Mutex::new(Vec::new()),
-                    _lease: guard,
-                }))
+                .map_err(|e| Arc::new(io::Error::other(e)))?;
+            let length = group.end - group.start;
+            let result = crate::shared::telemetry::operation(
+                "Storage: read ahead archive range",
+                vec![KeyValue::new(
+                    "ow.storage.read.range_bytes",
+                    i64::try_from(length).unwrap_or(i64::MAX),
+                )],
+                archive_stream::read_range(
+                    store.as_ref(),
+                    hot.as_ref().map(|h| {
+                        (
+                            h.store.as_ref(),
+                            h.index.as_ref(),
+                            h.events.as_ref(),
+                            h.timeout,
+                        )
+                    }),
+                    &group.key,
+                    group.start,
+                    length,
+                ),
+            )
+            .await
+            .map_err(Arc::new)?;
+            super::observability::lookahead_fetched(result.len() as u64);
+            Ok(Arc::new(BufferedRange {
+                bytes: result,
+                emitted: Mutex::new(Vec::new()),
+                _lease: guard,
+            }))
+        };
+        let task = AbortRead(tokio::spawn(
+            task.with_context(Context::current())
+                .instrument(tracing::Span::current()),
+        ));
+        groups[*index] = Some(
+            async move {
+                let mut task = task;
+                (&mut task.0)
+                    .await
+                    .map_err(|e| Arc::new(io::Error::other(e)))?
             }
             .boxed()
-            .shared()
-        })
-        .collect();
+            .shared(),
+        );
+    }
     let mut outputs = Vec::with_capacity(segments.len());
     for (segment, assignment) in segments.into_iter().zip(assignments) {
         let (lease, policy) = (lease.clone(), policy.clone());
-        let group = assignment.map(|(i, offset)| (groups[i].clone(), offset));
+        let group = assignment.and_then(|(i, offset)| groups[i].clone().map(|g| (g, offset)));
         let output: Output = async move {
             // Retain the shared lease until this window's final output is dropped.
             let _lease = lease;
@@ -341,6 +374,7 @@ pub fn body(
         bytes: settings.window_bytes,
     };
     let concurrency = settings.concurrency;
+    let reads = Arc::new(Semaphore::new(concurrency));
     let futures = windows.flat_map(move |window| {
         match make_window(
             window,
@@ -348,6 +382,7 @@ pub fn body(
             store.clone(),
             hot.clone(),
             policy.clone(),
+            reads.clone(),
         ) {
             Ok(outputs) => outputs,
             Err(error) => vec![async move { Err(error) }.boxed()],

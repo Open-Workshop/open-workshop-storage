@@ -3,12 +3,14 @@ use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use http_body_util::BodyExt;
 use object_store::{memory::InMemory, path::Path, *};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Debug, Default)]
 struct CountStore {
     inner: InMemory,
     reads: AtomicUsize,
+    inflight: AtomicUsize,
+    blocked: AtomicBool,
     ranges: Mutex<Vec<String>>,
 }
 impl std::fmt::Display for CountStore {
@@ -34,7 +36,18 @@ impl ObjectStore for CountStore {
         self.inner.put_multipart_opts(p, o).await
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let _inflight = InFlight(&self.inflight);
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.blocked.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.ranges.lock().unwrap().push(format!("{:?}", o.range));
         self.inner.get_opts(p, o).await
     }
@@ -70,6 +83,85 @@ fn piece(start: u64, length: u64) -> Segment {
         start,
         length,
     }
+}
+
+#[tokio::test]
+async fn prefetches_next_distinct_s3_range_while_serving_first_range() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(
+            &Path::from("pack"),
+            Bytes::from_static(b"abcdefghijklmnop").into(),
+        )
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 2), piece(2, 2), piece(4, 2), piece(10, 2)],
+        compressed_bytes: 8,
+        unpacked_bytes: 0,
+    };
+    let mut response = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        settings(16),
+    );
+    let first = response
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&first[..], b"ab");
+    tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        while store.reads.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the next S3 read should start while bytes from the first range are served");
+    assert_eq!(&response.collect().await.unwrap().to_bytes()[..], b"cdefkl");
+}
+
+#[tokio::test]
+async fn limits_and_cancels_stalled_prefetch_reads() {
+    let store = Arc::new(CountStore::default());
+    store.blocked.store(true, Ordering::SeqCst);
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 2), piece(4, 2), piece(8, 2)],
+        compressed_bytes: 6,
+        unpacked_bytes: 0,
+    };
+    let response = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        settings(16),
+    );
+    let consumer = tokio::spawn(response.collect());
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while store.reads.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+    consumer.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while store.inflight.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelling the response must stop speculative reads");
 }
 
 #[tokio::test]
