@@ -101,6 +101,12 @@ impl Reader {
             lookahead_concurrency,
             max_range_bytes,
             lookahead_budget,
+            required_bounded_setting("OW_DISTRIBUTOR_SHARED_RANGE_BYTES", 1024 * 1024 * 1024)?
+                as u64,
+            Duration::from_secs(required_bounded_setting(
+                "OW_DISTRIBUTOR_SHARED_RANGE_IDLE_SECONDS",
+                86400,
+            )? as u64),
         )?;
         super::observability::lookahead_capacity(lookahead_budget as u64);
         let plan_budget_bytes =
@@ -137,6 +143,11 @@ impl Reader {
             required_bounded_setting("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", 300)? as u32;
         let s3_timeout_seconds =
             required_bounded_setting("OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS", 3600)? as u64;
+        let s3_idle_timeout_seconds =
+            required_bounded_setting("OW_DISTRIBUTOR_S3_IDLE_TIMEOUT_SECONDS", 3600)? as u64;
+        if s3_idle_timeout_seconds > s3_timeout_seconds {
+            anyhow::bail!("S3 idle timeout must not exceed the request timeout");
+        }
         let database_url = required("OW_DISTRIBUTOR_DATABASE_URL")?;
         let database_name = required("OW_DISTRIBUTOR_DATABASE_NAME")?;
         let endpoint = required("OW_DISTRIBUTOR_S3_ENDPOINT")?;
@@ -198,6 +209,9 @@ impl Reader {
                 ClientOptions::new().with_timeout(Duration::from_secs(s3_timeout_seconds)),
             )
             .with_allow_http(allow_http)
+            .with_http_connector(super::s3_idle::IdleConnector(Duration::from_secs(
+                s3_idle_timeout_seconds,
+            )))
             .with_virtual_hosted_style_request(false)
             .build()?;
         let store: Arc<dyn ObjectStore> = if prefix.is_empty() {

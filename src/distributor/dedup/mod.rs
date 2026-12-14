@@ -18,6 +18,8 @@ pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_ca
 pub mod plan;
 pub mod reader;
 pub use crate::shared::dedup_response_layout as response_layout;
+mod s3_idle;
+pub mod shared_ranges;
 pub mod signed;
 mod sparse_http;
 pub mod sparse_stream;

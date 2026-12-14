@@ -118,6 +118,8 @@ fn distributor_requires_reader_limits_before_connecting() {
         ("OW_DISTRIBUTOR_READ_AHEAD_WINDOW_BYTES", "8388608"),
         ("OW_DISTRIBUTOR_READ_AHEAD_CONCURRENCY", "2"),
         ("OW_DISTRIBUTOR_READ_AHEAD_TOTAL_BYTES", "67108864"),
+        ("OW_DISTRIBUTOR_SHARED_RANGE_BYTES", "33554432"),
+        ("OW_DISTRIBUTOR_SHARED_RANGE_IDLE_SECONDS", "120"),
         ("OW_DISTRIBUTOR_PLAN_BYTES", "16777216"),
         ("OW_DISTRIBUTOR_LAYOUT_MAX_BYTES", "8388608"),
         ("OW_DISTRIBUTOR_LAYOUT_MAX_CHECKPOINTS", "262144"),
@@ -128,6 +130,7 @@ fn distributor_requires_reader_limits_before_connecting() {
         ("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", "8388608"),
         ("OW_DISTRIBUTOR_SIGNED_URL_SECONDS", "60"),
         ("OW_DISTRIBUTOR_S3_TIMEOUT_SECONDS", "60"),
+        ("OW_DISTRIBUTOR_S3_IDLE_TIMEOUT_SECONDS", "5"),
     ];
     for (missing, _) in limits {
         let mut command = Command::new(env!("CARGO_BIN_EXE_distributor"));

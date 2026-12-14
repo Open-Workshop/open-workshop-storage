@@ -188,6 +188,8 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
             2,
             16 * 1024 * 1024,
             32 * 1024 * 1024,
+            1024 * 1024,
+            std::time::Duration::from_secs(60),
         )?,
         plan_budget_bytes: 128 * 1024 * 1024,
         layout_max_bytes: 1048576,

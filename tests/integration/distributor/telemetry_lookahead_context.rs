@@ -75,7 +75,16 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
                         None,
                         None,
                         Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
-                        Settings::new(8, 8, 2, 8, 8).unwrap(),
+                        Settings::new(
+                            8,
+                            8,
+                            2,
+                            8,
+                            8,
+                            1024 * 1024,
+                            std::time::Duration::from_secs(60),
+                        )
+                        .unwrap(),
                     )
                 }
             }),
@@ -112,7 +121,16 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
                         None,
                         None,
                         Arc::new(IntegrityPolicy::new(100, 1).unwrap()),
-                        Settings::new(8, 1024, 2, 1024, 1024).unwrap(),
+                        Settings::new(
+                            8,
+                            1024,
+                            2,
+                            1024,
+                            1024,
+                            1024 * 1024,
+                            std::time::Duration::from_secs(60),
+                        )
+                        .unwrap(),
                     )
                 }
             }),

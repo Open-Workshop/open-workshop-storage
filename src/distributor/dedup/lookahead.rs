@@ -28,6 +28,7 @@ pub struct Settings {
     concurrency: usize,
     max_range_bytes: u64,
     budget: Arc<Semaphore>,
+    shared: Arc<super::shared_ranges::SharedRanges>,
 }
 
 impl Settings {
@@ -37,6 +38,8 @@ impl Settings {
         concurrency: usize,
         max_range_bytes: u64,
         total_bytes: usize,
+        shared_bytes: u64,
+        shared_idle: std::time::Duration,
     ) -> anyhow::Result<Self> {
         if !(1..=4096).contains(&chunks)
             || !(1..=16).contains(&concurrency)
@@ -55,6 +58,7 @@ impl Settings {
             concurrency,
             max_range_bytes,
             budget: Arc::new(Semaphore::new(total_bytes)),
+            shared: super::shared_ranges::SharedRanges::new(shared_bytes, shared_idle)?,
         })
     }
 }
@@ -224,7 +228,13 @@ fn make_window(
         let Some(group) = pending[*index].take() else {
             continue;
         };
-        let (store, hot, lease, reads) = (store.clone(), hot.clone(), lease.clone(), reads.clone());
+        let (store, hot, lease, reads, shared) = (
+            store.clone(),
+            hot.clone(),
+            lease.clone(),
+            reads.clone(),
+            settings.shared.clone(),
+        );
         let task = async move {
             // Never reserve a read slot while waiting for the memory budget:
             // the preceding window may still need that slot to release it.
@@ -238,7 +248,7 @@ fn make_window(
                 .map_err(|e| Arc::new(io::Error::other(e)))?;
             let slot_wait_ms = slot_started.elapsed().as_secs_f64() * 1000.0;
             let length = group.end - group.start;
-            let result = crate::shared::telemetry::operation(
+            let (result, loaded) = crate::shared::telemetry::operation(
                 "Storage: read ahead archive range",
                 vec![
                     KeyValue::new(
@@ -248,24 +258,30 @@ fn make_window(
                     KeyValue::new("ow.storage.read.budget_wait_ms", budget_wait_ms),
                     KeyValue::new("ow.storage.read.slot_wait_ms", slot_wait_ms),
                 ],
-                archive_stream::read_range(
-                    store.as_ref(),
-                    hot.as_ref().map(|h| {
-                        (
-                            h.store.as_ref(),
-                            h.index.as_ref(),
-                            h.events.as_ref(),
-                            h.timeout,
-                        )
-                    }),
-                    &group.key,
-                    group.start,
-                    length,
+                shared.get_or_read(
+                    super::shared_ranges::Key {
+                        object: group.key.clone(),
+                        start: group.start,
+                        length,
+                    },
+                    archive_stream::read_range(
+                        store.as_ref(),
+                        hot.as_ref().map(|h| {
+                            (
+                                h.store.as_ref(),
+                                h.index.as_ref(),
+                                h.events.as_ref(),
+                                h.timeout,
+                            )
+                        }),
+                        &group.key,
+                        group.start,
+                        length,
+                    ),
                 ),
             )
-            .await
-            .map_err(Arc::new)?;
-            super::observability::lookahead_fetched(result.len() as u64);
+            .await?;
+            super::observability::lookahead_fetched(result.len() as u64, loaded);
             Ok(Arc::new(BufferedRange {
                 bytes: result,
                 emitted: Mutex::new(Vec::new()),

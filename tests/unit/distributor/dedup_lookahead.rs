@@ -11,6 +11,7 @@ struct CountStore {
     reads: AtomicUsize,
     inflight: AtomicUsize,
     blocked: AtomicBool,
+    delay_ms: AtomicUsize,
     ranges: Mutex<Vec<String>>,
 }
 impl std::fmt::Display for CountStore {
@@ -48,6 +49,10 @@ impl ObjectStore for CountStore {
         if self.blocked.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+        }
         self.ranges.lock().unwrap().push(format!("{:?}", o.range));
         self.inner.get_opts(p, o).await
     }
@@ -75,6 +80,11 @@ fn settings(bytes: usize) -> Settings {
         concurrency: 2,
         max_range_bytes: bytes as u64,
         budget: Arc::new(Semaphore::new(bytes)),
+        shared: super::super::shared_ranges::SharedRanges::new(
+            bytes as u64,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap(),
     }
 }
 fn piece(start: u64, length: u64) -> Segment {
@@ -83,6 +93,53 @@ fn piece(start: u64, length: u64) -> Segment {
         start,
         length,
     }
+}
+
+#[tokio::test]
+async fn concurrent_downloads_share_identical_ranges() {
+    let store = Arc::new(CountStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcdefgh").into())
+        .await
+        .unwrap();
+    store.delay_ms.store(50, Ordering::SeqCst);
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 4)],
+        compressed_bytes: 4,
+        unpacked_bytes: 0,
+    };
+    let config = settings(16);
+    let policy = Arc::new(IntegrityPolicy::new(0, 1).unwrap());
+    let first = body(
+        plan.clone(),
+        store.clone(),
+        None,
+        None,
+        policy.clone(),
+        config.clone(),
+    )
+    .collect();
+    let second = body(
+        plan.clone(),
+        store.clone(),
+        None,
+        None,
+        policy.clone(),
+        config.clone(),
+    )
+    .collect();
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(&a.unwrap().to_bytes()[..], b"abcd");
+    assert_eq!(&b.unwrap().to_bytes()[..], b"abcd");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    let next = body(plan, store.clone(), None, None, policy, config)
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(&next[..], b"abcd");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

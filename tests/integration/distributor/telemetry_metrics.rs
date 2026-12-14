@@ -146,9 +146,16 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
         compressed_bytes: 12,
         unpacked_bytes: 12,
     };
-    let limits =
-        open_workshop_storage::distributor::dedup::lookahead::Settings::new(8, 16, 2, 16, 16)
-            .unwrap();
+    let limits = open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+        8,
+        16,
+        2,
+        16,
+        16,
+        1024 * 1024,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
     let policy = Arc::new(
         open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 1).unwrap(),
     );
@@ -206,8 +213,16 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
         compressed_bytes: 8,
         unpacked_bytes: 8,
     };
-    let limits =
-        open_workshop_storage::distributor::dedup::lookahead::Settings::new(8, 8, 2, 8, 8).unwrap();
+    let limits = open_workshop_storage::distributor::dedup::lookahead::Settings::new(
+        8,
+        8,
+        2,
+        8,
+        8,
+        1024 * 1024,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
     let policy = Arc::new(
         open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(0, 1).unwrap(),
     );

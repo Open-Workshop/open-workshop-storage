@@ -121,7 +121,7 @@ fn instruments() -> &'static Instruments {
     static INSTRUMENTS: OnceLock<Instruments> = OnceLock::new();
     INSTRUMENTS.get_or_init(|| {
         let meter = global::meter("open-workshop-storage.distributor");
-        meter.u64_observable_gauge("ow.storage.read_ahead.resident").with_description("Bytes held in active read-ahead buffers, excluding HTTP and transient S3 copies").with_unit("By").with_callback(|observer| {
+        meter.u64_observable_gauge("ow.storage.read_ahead.resident").with_description("Range bytes held by active responses; shared payloads may be counted multiple times, excludes the shared cache").with_unit("By").with_callback(|observer| {
             if LOOKAHEAD_CAPACITY.load(Ordering::Relaxed) != 0 { observer.observe(LOOKAHEAD_RESIDENT.load(Ordering::Relaxed), &[]); }
         }).build();
         meter.u64_observable_gauge("ow.storage.read_ahead.capacity").with_description("Process-wide read-ahead reservation budget").with_unit("By").with_callback(|observer| {
@@ -148,13 +148,12 @@ fn instruments() -> &'static Instruments {
     })
 }
 
-pub(super) fn lookahead_fetched(bytes: u64) {
+pub(super) fn lookahead_fetched(bytes: u64, loaded: bool) {
     let m = instruments();
     LOOKAHEAD_RESIDENT.fetch_add(bytes, Ordering::Relaxed);
-    m.lookahead_ranges
-        .add(1, &[KeyValue::new("kind", "fetched")]);
-    m.lookahead_bytes
-        .add(bytes, &[KeyValue::new("kind", "fetched")]);
+    let kind = if loaded { "fetched" } else { "shared" };
+    m.lookahead_ranges.add(1, &[KeyValue::new("kind", kind)]);
+    m.lookahead_bytes.add(bytes, &[KeyValue::new("kind", kind)]);
 }
 
 pub(super) fn lookahead_served(bytes: u64, reused: bool) {
