@@ -126,7 +126,7 @@ async fn commit_reserved_batch(
     let mut chunks: HashMap<ChunkId, BatchChunk> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         let mut stats = BatchArchiveStats {
-            blob: encode_manifest_bounded(item.manifest, MAX_MANIFEST_BYTES)?,
+            blob: std::sync::Arc::new(encode_manifest_bounded(item.manifest, MAX_MANIFEST_BYTES)?),
             ..BatchArchiveStats::default()
         };
         let mut seen = HashSet::new();
@@ -176,8 +176,9 @@ async fn commit_reserved_batch(
     }
     let mut existing = HashMap::new();
     for batch in ordered.chunks(LOOKUP_BATCH) {
-        let mut query: QueryBuilder<MySql> =
-            QueryBuilder::new("SELECT digest,plain_bytes FROM ow_dedup_chunks WHERE digest IN (");
+        let mut query: QueryBuilder<MySql> = QueryBuilder::new(
+            "SELECT digest,plain_bytes,stored_bytes FROM ow_dedup_chunks WHERE digest IN (",
+        );
         let mut list = query.separated(",");
         for id in batch {
             list.push_bind(id.0.to_vec());
@@ -190,12 +191,18 @@ async fn commit_reserved_batch(
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid stored digest"))?,
             );
-            existing.insert(id, row.try_get::<u32, _>("plain_bytes")?);
+            existing.insert(
+                id,
+                crate::shared::dedup_response_layout::ChunkSize {
+                    plain: row.try_get("plain_bytes")?,
+                    stored: row.try_get("stored_bytes")?,
+                },
+            );
         }
     }
     for (id, info) in &chunks {
         if let Some(size) = existing.get(id) {
-            if *size != info.plain {
+            if size.plain != info.plain {
                 anyhow::bail!("existing chunk size mismatch");
             }
         } else if items[info.owner]
@@ -336,6 +343,44 @@ async fn commit_reserved_batch(
         crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
             .await?;
     }
+    let mut response_sizes = existing.clone();
+    for pack in &packs {
+        for chunk in &pack.chunks {
+            response_sizes.insert(
+                chunk.id,
+                crate::shared::dedup_response_layout::ChunkSize {
+                    plain: chunk.plain,
+                    stored: chunk.stored,
+                },
+            );
+        }
+    }
+    let response_sizes = std::sync::Arc::new(response_sizes);
+    let mut layouts = Vec::with_capacity(items.len());
+    for (item, stats) in items.iter().zip(&archives) {
+        let manifest = item.manifest.clone();
+        let blob = stats.blob.clone();
+        let sizes = response_sizes.clone();
+        let settings = item.metrics.response_layout;
+        layouts.push(
+            tokio::task::spawn_blocking(move || {
+                let layout = crate::shared::dedup_response_layout::build(
+                    &manifest,
+                    &sizes,
+                    settings.checkpoint_interval,
+                    settings.max_checkpoints,
+                    settings.max_range_bytes,
+                )?;
+                crate::shared::dedup_layout_store::prepare(
+                    &blob,
+                    &layout,
+                    settings.max_bytes,
+                    settings.max_checkpoints,
+                )
+            })
+            .await??,
+        );
+    }
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
     crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
@@ -396,12 +441,13 @@ async fn commit_reserved_batch(
         .bind(archives.iter().map(|s| s.new_chunks).sum::<u64>())
         .bind(archives.iter().map(|s| s.new_stored).sum::<u64>())
         .bind(timings.put_ms).bind(timings.verify_ms).execute(&mut *tx).await?;
-    for (item, stats) in items.iter().zip(&archives) {
+    for ((item, stats), layout) in items.iter().zip(&archives).zip(&layouts) {
         sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(item.job.object_key.as_bytes()).bind(item.source_sha256.to_vec()).bind(&stats.blob).bind(item.job.attributes.to_string())
+            .bind(item.job.object_key.as_bytes()).bind(item.source_sha256.to_vec()).bind(stats.blob.as_slice()).bind(item.job.attributes.to_string())
             .bind(item.source_bytes).bind(stats.logical).bind((item.manifest.files.len()+item.manifest.symlinks.len()) as u64)
             .bind(stats.occurrences).bind(stats.distinct).bind(stats.new_chunks).bind(stats.new_plain).bind(stats.new_stored)
             .execute(&mut *tx).await?;
+        crate::shared::dedup_layout_store::insert(&mut tx, &item.job.object_key, layout).await?;
         sqlx::query("INSERT INTO ow_dedup_ingest_metrics (object_key,job_id,hash_ms,prepare_ms,source_read_bytes,source_read_calls,source_seek_calls,staged_bytes,staged_chunks,manifest_bytes,s3_put_ms,s3_verify_ms) VALUES (?,?,?,?,?,?,?,?,?,?,0,0)")
             .bind(item.job.object_key.as_bytes()).bind(&item.job.id).bind(item.metrics.hash_ms).bind(item.metrics.prepare_ms)
             .bind(item.metrics.source_read_bytes).bind(item.metrics.source_read_calls).bind(item.metrics.source_seek_calls)

@@ -148,6 +148,9 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await;
@@ -383,6 +386,9 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;

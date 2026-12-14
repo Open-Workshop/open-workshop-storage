@@ -107,6 +107,7 @@ pub struct IngestMetrics {
     /// Bounds confirmation reads after an ambiguous S3 PUT.
     pub s3_confirm_timeout: std::time::Duration,
     pub s3_confirm_interval: std::time::Duration,
+    pub response_layout: crate::shared::dedup_response_layout::Settings,
 }
 
 impl IngestMetrics {
@@ -114,6 +115,7 @@ impl IngestMetrics {
     pub fn new(
         s3_confirm_timeout: std::time::Duration,
         s3_confirm_interval: std::time::Duration,
+        response_layout: crate::shared::dedup_response_layout::Settings,
     ) -> anyhow::Result<Self> {
         if s3_confirm_timeout.is_zero()
             || s3_confirm_interval.is_zero()
@@ -132,6 +134,7 @@ impl IngestMetrics {
             s3_put_retries_disabled: false,
             s3_confirm_timeout,
             s3_confirm_interval,
+            response_layout,
         })
     }
 
@@ -159,7 +162,7 @@ pub struct BatchItem<'a> {
 
 #[derive(Default)]
 struct BatchArchiveStats {
-    blob: Vec<u8>,
+    blob: std::sync::Arc<Vec<u8>>,
     logical: u64,
     occurrences: u64,
     distinct: u64,

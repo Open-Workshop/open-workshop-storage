@@ -485,6 +485,10 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        response_layout: crate::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )
+        .unwrap(),
         archive_workers: 1,
         resource_workers: 1,
         db_max_connections: 5,
@@ -599,11 +603,6 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         &format!("{bucket_name}/{prefix}"),
         &region,
         3000,
-        crate::distributor::dedup::catalog::PinOwner::acquire(
-            &staging,
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        )?,
     )
     .await?;
     let archive = catalog

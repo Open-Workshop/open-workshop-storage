@@ -392,6 +392,10 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        response_layout: crate::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )
+        .unwrap(),
         archive_workers: 1,
         resource_workers: 1,
         db_max_connections: 5,
@@ -658,11 +662,6 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         &format!("{main_bucket}/{prefix}"),
         &config.region,
         3000,
-        crate::distributor::dedup::catalog::PinOwner::acquire(
-            &staging,
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        )?,
     )
     .await?;
     let archive = catalog

@@ -24,8 +24,8 @@ impl Settings {
             _ => anyhow::bail!("OW_DEDUP_GC_ENABLED must be 0 or 1"),
         }
         anyhow::ensure!(
-            std::env::var("OW_DEDUP_GC_READERS_PINNED").as_deref() == Ok("1"),
-            "pack reclamation requires every distributor to pin active reads"
+            std::env::var("OW_DEDUP_GC_MANIFEST_READERS_PROTECTED").as_deref() == Ok("1"),
+            "pack reclamation requires every distributor to protect active manifest reads"
         );
         // Deleting an object in a versioned bucket creates a delete marker and
         // does not reclaim old versions. Treat that as a configuration error.

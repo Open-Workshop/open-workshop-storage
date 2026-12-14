@@ -69,6 +69,10 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
         max_source: 1024 * 1024,
         max_unpacked: 1024 * 1024,
         pack_limit: 1024 * 1024,
+        response_layout: crate::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )
+        .unwrap(),
         archive_workers: 1,
         resource_workers: 1,
         db_max_connections: 5,

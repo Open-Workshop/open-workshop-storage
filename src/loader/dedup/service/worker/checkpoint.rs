@@ -150,6 +150,7 @@ pub(super) async fn load(
             s3_put_retries_disabled: true,
             s3_confirm_timeout: Duration::from_secs(settings.pack_confirm_timeout_seconds),
             s3_confirm_interval: Duration::from_secs(settings.pack_confirm_interval_seconds),
+            response_layout: settings.response_layout,
         },
     }))
 }

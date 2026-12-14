@@ -95,6 +95,9 @@ async fn stale_attempt_cannot_publish_after_job_is_reclaimed() -> anyhow::Result
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await;
@@ -212,6 +215,9 @@ async fn reclaimed_attempt_reuses_pack_from_stale_inflight_writer() -> anyhow::R
     let metrics = IngestMetrics::new(
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(1),
+        open_workshop_storage::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )?,
     )?;
     let result = commit_archive(
         &mut worker,
@@ -355,6 +361,9 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;
@@ -494,6 +503,9 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 ..IngestMetrics::new(
                     std::time::Duration::from_secs(2),
                     std::time::Duration::from_secs(1),
+                    open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                        4, 4096, 1048576, 1048576,
+                    )?,
                 )?
             },
         )
@@ -523,6 +535,9 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
                 &IngestMetrics::new(
                     std::time::Duration::from_secs(2),
                     std::time::Duration::from_secs(1),
+                    open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                        4, 4096, 1048576, 1048576,
+                    )?,
                 )?,
             )
             .await?;
@@ -652,6 +667,9 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             ..IngestMetrics::new(
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(1),
+                open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                    4, 4096, 1048576, 1048576,
+                )?,
             )?
         },
     )
@@ -693,7 +711,10 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         2,
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(1)
+            std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576
+            )?
         )?
     )
     .await
@@ -732,6 +753,9 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;
@@ -849,6 +873,9 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             &IngestMetrics::new(
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(1),
+                open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                    4, 4096, 1048576, 1048576,
+                )?,
             )?,
         )
         .await?;

@@ -117,7 +117,7 @@ async fn commit_reserved_archive(
     if other != 0 {
         anyhow::bail!("logical key belongs to a whole file");
     }
-    let blob = encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?;
+    let blob = std::sync::Arc::new(encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?);
     let manifest_bytes = blob.len() as u64;
     let old: Option<ExistingArchive> =
         sqlx::query("SELECT source_sha256,manifest,source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=?")
@@ -176,10 +176,12 @@ async fn commit_reserved_archive(
             .checked_add(link.target.len() as u64)
             .ok_or_else(|| anyhow::anyhow!("logical size overflow"))?;
     }
-    let mut existing: HashMap<ChunkId, u32> = HashMap::new();
+    let mut existing: HashMap<ChunkId, crate::shared::dedup_response_layout::ChunkSize> =
+        HashMap::new();
     for batch in ordered.chunks(LOOKUP_BATCH) {
-        let mut q: QueryBuilder<MySql> =
-            QueryBuilder::new("SELECT digest,plain_bytes FROM ow_dedup_chunks WHERE digest IN (");
+        let mut q: QueryBuilder<MySql> = QueryBuilder::new(
+            "SELECT digest,plain_bytes,stored_bytes FROM ow_dedup_chunks WHERE digest IN (",
+        );
         let mut list = q.separated(",");
         for id in batch {
             list.push_bind(id.0.to_vec());
@@ -190,13 +192,19 @@ async fn commit_reserved_archive(
             let digest: [u8; 32] = digest
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid stored digest"))?;
-            existing.insert(ChunkId(digest), row.try_get("plain_bytes")?);
+            existing.insert(
+                ChunkId(digest),
+                crate::shared::dedup_response_layout::ChunkSize {
+                    plain: row.try_get("plain_bytes")?,
+                    stored: row.try_get("stored_bytes")?,
+                },
+            );
         }
     }
     for file in &manifest.files {
         for chunk in &file.content.chunks {
             if let Some(size) = existing.get(&chunk.id) {
-                if *size != chunk.plain_size {
+                if size.plain != chunk.plain_size {
                     anyhow::bail!("existing chunk size mismatch");
                 }
             } else if spool.chunks().get(&chunk.id).map(|x| x.plain_bytes) != Some(chunk.plain_size)
@@ -321,7 +329,45 @@ async fn commit_reserved_archive(
             .await?;
     }
 
+    let mut response_sizes = existing.clone();
+    for pack in &new_packs {
+        for chunk in &pack.chunks {
+            response_sizes.insert(
+                chunk.id,
+                crate::shared::dedup_response_layout::ChunkSize {
+                    plain: chunk.plain,
+                    stored: chunk.stored,
+                },
+            );
+        }
+    }
+    let layout_manifest = manifest.clone();
+    let layout_blob = blob.clone();
+    let layout_settings = metrics.response_layout;
+    let layout = tokio::task::spawn_blocking(move || {
+        let layout = crate::shared::dedup_response_layout::build(
+            &layout_manifest,
+            &response_sizes,
+            layout_settings.checkpoint_interval,
+            layout_settings.max_checkpoints,
+            layout_settings.max_range_bytes,
+        )?;
+        crate::shared::dedup_layout_store::prepare(
+            &layout_blob,
+            &layout,
+            layout_settings.max_bytes,
+            layout_settings.max_checkpoints,
+        )
+    })
+    .await??;
+
     worker.assert_lock().await?;
+    if job.operation == "replace" {
+        let mut retirement = worker.pool.begin().await?;
+        crate::shared::manifest_readers::mark_retiring(&mut retirement, &job.object_key, &job.id)
+            .await?;
+        retirement.commit().await?;
+    }
     let mut tx = worker.connection.begin().await?;
     crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
     if job.operation == "replace" {
@@ -337,6 +383,9 @@ async fn commit_reserved_archive(
             .manifest;
         if current.as_deref() != Some(previous.as_slice()) {
             anyhow::bail!("archive changed before replacement commit");
+        }
+        if crate::shared::manifest_readers::readers_remain(&mut tx, &job.object_key).await? {
+            return Err(ReservationBusy.into());
         }
         decrement_manifest_refs(&mut tx, previous).await?;
         let removed = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
@@ -388,10 +437,11 @@ async fn commit_reserved_archive(
         }
     }
     sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(job.object_key.as_bytes()).bind(source_sha256.to_vec()).bind(blob).bind(job.attributes.to_string())
+        .bind(job.object_key.as_bytes()).bind(source_sha256.to_vec()).bind(blob.as_slice()).bind(job.attributes.to_string())
         .bind(source_bytes).bind(logical).bind((manifest.files.len() + manifest.symlinks.len()) as u64).bind(occurrences)
         .bind(ordered.len() as u64).bind((ordered.len()-existing.len()) as u64).bind(new_plain).bind(new_stored)
         .execute(&mut *tx).await?;
+    crate::shared::dedup_layout_store::insert(&mut tx, &job.object_key, &layout).await?;
     sqlx::query("INSERT INTO ow_dedup_ingest_metrics (object_key,job_id,hash_ms,prepare_ms,source_read_bytes,source_read_calls,source_seek_calls,staged_bytes,staged_chunks,manifest_bytes,s3_put_ms,s3_verify_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(job.object_key.as_bytes()).bind(&job.id)
         .bind(metrics.hash_ms).bind(metrics.prepare_ms).bind(metrics.source_read_bytes)

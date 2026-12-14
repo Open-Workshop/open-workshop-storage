@@ -22,13 +22,10 @@ use object_store::{
     aws::AmazonS3Builder, memory::InMemory, path::Path as ObjectPath, prefix::PrefixStore,
     ObjectStore, ObjectStoreExt,
 };
-use open_workshop_storage::distributor::dedup::{
-    catalog::{Catalog, PinOwner},
-    plan, stream,
-};
+use open_workshop_storage::distributor::dedup::{catalog::Catalog, plan, stream};
 use open_workshop_storage::loader::dedup::{
     commit::{
-        collect_unreferenced_pack, commit_archive, delete_archive_metadata, ChunkDeletionNotice,
+        collect_unreferenced_pack, commit_archive, commit_delete, ChunkDeletionNotice,
         ChunkDeletionNotifier, GcOutcome, IngestMetrics,
     },
     queue::Queue,
@@ -105,7 +102,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let root = std::env::temp_dir().join(format!("ow-reader-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    let new_owner = || PinOwner::acquire(&root, uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let catalog = Catalog::connect(
         &url,
         &database,
@@ -113,7 +109,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &bucket_identity,
         &region,
         3000,
-        new_owner()?,
     )
     .await?;
     assert!(Catalog::connect(
@@ -123,7 +118,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         "wrong-bucket",
         "garage",
         3000,
-        new_owner()?,
     )
     .await
     .is_err());
@@ -187,9 +181,73 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;
+    let built: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archive_layout WHERE object_key=?")
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        built, 1,
+        "Loader must publish sparse metadata with the archive"
+    );
+    // Simulate an existing archive created before sparse metadata existed.
+    sqlx::query("DELETE FROM ow_dedup_archive_layout WHERE object_key=?")
+        .bind(key.as_bytes())
+        .execute(&db)
+        .await?;
+    let backfill = || async {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_archive_layout_backfill"))
+            .env("OW_DISTRIBUTOR_DATABASE_URL", &url)
+            .env("OW_DISTRIBUTOR_DATABASE_NAME", &database)
+            .env("OW_DISTRIBUTOR_S3_ENDPOINT", "http://127.0.0.1:3900")
+            .env("OW_DISTRIBUTOR_S3_BUCKET", &bucket_identity)
+            .env("OW_DISTRIBUTOR_S3_PREFIX", "")
+            .env("OW_DISTRIBUTOR_S3_REGION", &region)
+            .env("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "3000")
+            .env("OW_LAYOUT_BACKFILL_CHECKPOINT_INTERVAL", "4")
+            .env("OW_LAYOUT_BACKFILL_MAX_CHECKPOINTS", "4096")
+            .env("OW_LAYOUT_BACKFILL_MAX_BYTES", "1048576")
+            .env("OW_LAYOUT_BACKFILL_MAX_RANGE_BYTES", "1048576")
+            .env("OW_LAYOUT_BACKFILL_MAX_MANIFEST_BYTES", "67108864")
+            .env("OW_DISTRIBUTOR_MANIFEST_LEASE_SECONDS", "30")
+            .env("OW_DISTRIBUTOR_MANIFEST_HEARTBEAT_SECONDS", "5")
+            .env("OW_DISTRIBUTOR_MANIFEST_IDLE_SECONDS", "60")
+            .env("OW_LAYOUT_BACKFILL_BATCH", "10")
+            .env("OW_LAYOUT_BACKFILL_PAUSE_MS", "0")
+            .env("OW_LAYOUT_BACKFILL_MAX_ITEMS", "0")
+            .env("OW_LAYOUT_BACKFILL_LOG_EVERY", "1")
+            .output()
+            .await
+    };
+    let first = backfill().await?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("finished indexed=1"));
+    let second = backfill().await?;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stderr).contains("finished indexed=0"));
+    let remaining_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?")
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        remaining_leases, 0,
+        "finished one-shot backfill must release its manifest lease"
+    );
     sqlx::query("UPDATE ow_dedup_archives SET logical_bytes=logical_bytes+1 WHERE object_key=?")
         .bind(key.as_bytes())
         .execute(&db)
@@ -206,74 +264,26 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         .archive(&key)
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing published archive"))?;
+    let first_chunk = &manifest.files[0].content.chunks[..1];
+    let window = catalog.chunks_for_window(first_chunk).await?;
+    assert_eq!(
+        window.len(),
+        1,
+        "only the requested chunk window is resolved"
+    );
+    assert!(window.contains_key(&first_chunk[0].id));
+    let mut invalid_chunk = first_chunk[0].clone();
+    invalid_chunk.plain_size += 1;
+    assert!(catalog.chunks_for_window(&[invalid_chunk]).await.is_err());
     let plan = plan::build(
         &resolved.manifest,
         &resolved.chunks,
         1024 * 1024,
         1024 * 1024,
     )?;
-    let another_reader = catalog.archive(&key).await?.expect("parallel reader");
     let pack_id: Vec<u8> = sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks LIMIT 1")
         .fetch_one(&db)
         .await?;
-    let node = uuid::Uuid::new_v4();
-    let instance = uuid::Uuid::new_v4();
-    let mut stale_owner = node.as_bytes().to_vec();
-    stale_owner.extend_from_slice(instance.as_bytes());
-    let held = PinOwner::acquire(&root, node, instance)?;
-    assert!(
-        PinOwner::acquire(&root, node, instance).is_err(),
-        "live instance must keep its exclusive lock"
-    );
-    let stale_reader = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO ow_dedup_pack_read_pins(reader_id,pack_id,owner_id) VALUES (?,?,?)")
-        .bind(stale_reader.as_bytes().to_vec())
-        .bind(&pack_id)
-        .bind(&stale_owner)
-        .execute(&db)
-        .await?;
-    drop(held);
-    let recovered_owner = PinOwner::acquire(&root, node, instance)?;
-    let recovered = Catalog::connect(
-        &url,
-        &database,
-        "http://127.0.0.1:3900",
-        &bucket_identity,
-        &region,
-        3000,
-        recovered_owner.clone(),
-    )
-    .await?;
-    let stale_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE reader_id=?")
-            .bind(stale_reader.as_bytes().to_vec())
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(
-        stale_count, 0,
-        "restart should release this instance's stale pins"
-    );
-    assert!(
-        Catalog::connect(
-            &url,
-            &database,
-            "http://127.0.0.1:3900",
-            &bucket_identity,
-            &region,
-            3000,
-            recovered_owner
-        )
-        .await
-        .is_err(),
-        "rebinding a live owner must never erase active pins"
-    );
-    drop(recovered);
-    let pins: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-            .bind(&pack_id)
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(pins, 2, "parallel readers must both pin the pack");
     let resolved_chunk_count = resolved.chunks.len();
     let resolved_location = resolved
         .chunks
@@ -282,22 +292,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         .expect("chunk location")
         .location
         .clone();
-    drop(another_reader);
     drop(resolved);
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-                    .bind(&pack_id)
-                    .fetch_one(&db)
-                    .await?;
-            if count == 0 {
-                break Ok::<_, sqlx::Error>(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
     let allowed = Arc::new(AtomicBool::new(false));
     let visible = Arc::new(AtomicBool::new(false));
     let access_flag = allowed.clone();
@@ -379,6 +374,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             2 * 1024 * 1024,
         )?,
         plan_budget_bytes: 1024 * 1024,
+        layout_max_bytes: 1048576,
+        layout_max_checkpoints: 4096,
+        window_elements: 4,
+        lease_ttl: std::time::Duration::from_secs(30),
+        lease_heartbeat: std::time::Duration::from_secs(5),
+        lease_idle: std::time::Duration::from_secs(300),
+        planning_slots: Arc::new(Semaphore::new(4)),
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: None,
         integrity: Arc::new(
@@ -412,11 +414,12 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let _ = common::response_bytes(unicode).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-                    .bind(&pack_id)
-                    .fetch_one(&db)
-                    .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?",
+            )
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
             if count == 0 {
                 break Ok::<_, sqlx::Error>(());
             }
@@ -427,21 +430,25 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let response = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let pins: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-            .bind(&pack_id)
+        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?")
+            .bind(key.as_bytes())
             .fetch_one(&db)
             .await?;
-    assert_eq!(pins, 1, "streaming response must retain the pack pin");
+    assert_eq!(pins, 1, "streaming response must retain the manifest lease");
+    let pin_table: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ow_dedup_pack_read_pins'")
+        .fetch_one(&db).await?;
+    assert_eq!(pin_table, 0, "streaming must not reserve packs");
     let busy = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     let full = common::response_bytes(response).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-                    .bind(&pack_id)
-                    .fetch_one(&db)
-                    .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?",
+            )
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
             if count == 0 {
                 break Ok::<_, sqlx::Error>(());
             }
@@ -468,6 +475,15 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         Some(b"test.txt".as_slice())
     );
     assert!(link.header().entry_type().is_symlink());
+    let interrupted = common::call(&app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(interrupted.status(), StatusCode::OK);
+    sqlx::query("UPDATE ow_dedup_manifest_readers SET expires_at=TIMESTAMPADD(SECOND,-1,CURRENT_TIMESTAMP(6)) WHERE object_key=?")
+        .bind(key.as_bytes()).execute(&db).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        interrupted.into_body().collect().await.is_err(),
+        "stream must stop if its manifest lease cannot be renewed"
+    );
     let location = &resolved_location;
     let pack_path = ObjectPath::from(location.pack_key.clone());
     let original_pack = store.get(&pack_path).await?.bytes().await?;
@@ -555,7 +571,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &bucket_identity,
         &region,
         3000,
-        new_owner()?,
     )
     .await?;
     let credentials = s3::creds::Credentials::new(Some("test"), Some("test"), None, None, None)?;
@@ -588,6 +603,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             2 * 1024 * 1024,
         )?,
         plan_budget_bytes: 1024 * 1024,
+        layout_max_bytes: 1048576,
+        layout_max_checkpoints: 4096,
+        window_elements: 4,
+        lease_ttl: std::time::Duration::from_secs(30),
+        lease_heartbeat: std::time::Duration::from_secs(5),
+        lease_idle: std::time::Duration::from_secs(300),
+        planning_slots: Arc::new(Semaphore::new(4)),
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: Some(HotHandle::from_cache(hot_cache.clone())),
         integrity: Arc::new(
@@ -635,7 +657,31 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
 
     let active_download = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(active_download.status(), StatusCode::OK);
-    assert!(delete_archive_metadata(&mut worker, &key).await?);
+    let delete_id = queue.enqueue_delete(&key, uuid::Uuid::new_v4()).await?;
+    let job = worker
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("delete job not claimed"))?;
+    assert_eq!(job.id, delete_id);
+    let rejected = common::call(&hot_app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(
+        rejected.status(),
+        StatusCode::NOT_FOUND,
+        "new readers must be rejected once deletion is queued"
+    );
+    assert!(
+        commit_delete(&mut worker, &job).await.is_err(),
+        "active manifest reader must defer deletion"
+    );
+    let references: u64 =
+        sqlx::query_scalar("SELECT reference_count FROM ow_dedup_chunks WHERE pack_id=? LIMIT 1")
+            .bind(&pack_id)
+            .fetch_one(&db)
+            .await?;
+    assert!(
+        references > 0,
+        "deferred deletion must retain chunk references"
+    );
     let notifier = TestNotifier(AtomicUsize::new(0));
     assert_eq!(
         collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 100).await?,
@@ -644,11 +690,12 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     assert_eq!(common::response_bytes(active_download).await, full);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins WHERE pack_id=?")
-                    .bind(&pack_id)
-                    .fetch_one(&db)
-                    .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?",
+            )
+            .bind(key.as_bytes())
+            .fetch_one(&db)
+            .await?;
             if count == 0 {
                 break Ok::<_, sqlx::Error>(());
             }
@@ -656,6 +703,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         }
     })
     .await??;
+    assert!(commit_delete(&mut worker, &job).await?);
     let candidates: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_gc_queue WHERE pack_id=?")
             .bind(&pack_id)

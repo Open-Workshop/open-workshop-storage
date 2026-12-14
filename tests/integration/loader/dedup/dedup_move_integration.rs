@@ -68,6 +68,9 @@ async fn put_archive(
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;
@@ -393,6 +396,17 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         .enqueue_archive_move(&source, &destination, true, request)
         .await?;
     let job = worker.next().await?.unwrap();
+    let active = open_workshop_storage::shared::manifest_readers::acquire(
+        &db,
+        &destination,
+        std::time::Duration::from_secs(30),
+        64 * 1024 * 1024,
+    )
+    .await?;
+    let open_workshop_storage::shared::manifest_readers::Acquisition::Active(active) = active
+    else {
+        anyhow::bail!("destination reader was not admitted")
+    };
     let mut stale_move = job.clone();
     stale_move.attempts = job.attempts.saturating_sub(1);
     assert!(
@@ -414,6 +428,21 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         "replacement must wait for the old destination pack"
     );
     operation_locks::cancel(&db, conflict).await?;
+    assert!(matches!(
+        open_workshop_storage::shared::manifest_readers::acquire(
+            &db,
+            &destination,
+            std::time::Duration::from_secs(30),
+            64 * 1024 * 1024,
+        )
+        .await?,
+        open_workshop_storage::shared::manifest_readers::Acquisition::Retiring
+    ));
+    assert!(
+        commit_archive_move(&mut worker, &job).await.is_err(),
+        "replacement must wait for active destination readers"
+    );
+    open_workshop_storage::shared::manifest_readers::release(&db, active.lease).await?;
     let other_intent = uuid::Uuid::new_v4();
     let other_pack = uuid::Uuid::from_slice(&other_pack)?;
     assert!(

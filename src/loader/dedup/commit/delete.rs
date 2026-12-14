@@ -39,10 +39,9 @@ pub(super) async fn decrement_manifest_refs(
 }
 
 /// Remove a logical archive and decrement each referenced chunk once, even
-/// when that chunk occurs repeatedly in the manifest. This is a metadata-only
-/// operation: committed packs and zero-reference chunks remain available to
-/// in-flight readers and may be reused by subsequent writes. Physical cleanup
-/// needs a separate reader-safety protocol and is intentionally not done here.
+/// when that chunk occurs repeatedly in the manifest. Active readers finish
+/// before references are decremented. Packs that become unreferenced are
+/// queued for the Loader's physical cleanup and may be reused before it runs.
 ///
 /// Call only from the single writer after claiming a durable delete job.
 /// `false` means that the object was already absent. A crash rolls back both
@@ -60,6 +59,11 @@ pub async fn commit_delete(worker: &mut Worker, job: &Job) -> anyhow::Result<boo
         anyhow::bail!("expected a running delete job");
     }
     reservation::ensure_job_attempt(worker, job).await?;
+    // The target may have appeared after an unguarded delete was queued.
+    // Publish the durable retirement before attempting to drain readers.
+    let mut tx = worker.connection.begin().await?;
+    crate::shared::manifest_readers::mark_retiring(&mut tx, &job.object_key, &job.id).await?;
+    tx.commit().await?;
     delete_with_reservation(
         worker,
         &job.object_key,
@@ -134,6 +138,9 @@ async fn delete_archive_transaction(
         }
     }
     let removed = if let Some(blob) = blob {
+    if crate::shared::manifest_readers::readers_remain(&mut tx, object_key).await? {
+        return Err(ReservationBusy.into());
+    }
     decrement_manifest_refs(&mut tx, &blob).await?;
     let deleted = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
         .bind(object_key.as_bytes())

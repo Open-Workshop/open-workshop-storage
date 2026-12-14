@@ -10,10 +10,7 @@ use object_store::{
 use tokio::sync::Semaphore;
 
 use crate::distributor::dedup::{
-    catalog::{Catalog, PinOwner},
-    hot_cache::HotHandle,
-    hot_settings::HotSettings,
-    integrity::IntegrityPolicy,
+    catalog::Catalog, hot_cache::HotHandle, hot_settings::HotSettings, integrity::IntegrityPolicy,
     signed::SignedUrls,
 };
 
@@ -24,6 +21,13 @@ pub struct Reader {
     pub requests: Arc<Semaphore>,
     pub max_range_bytes: u64,
     pub plan_budget_bytes: usize,
+    pub layout_max_bytes: usize,
+    pub layout_max_checkpoints: usize,
+    pub window_elements: usize,
+    pub lease_ttl: Duration,
+    pub lease_heartbeat: Duration,
+    pub lease_idle: Duration,
+    pub planning_slots: Arc<Semaphore>,
     pub max_blurhash_bytes: u64,
     pub hot: Option<Arc<HotHandle>>,
     pub integrity: Arc<IntegrityPolicy>,
@@ -101,6 +105,32 @@ impl Reader {
         super::observability::lookahead_capacity(lookahead_budget as u64);
         let plan_budget_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
+        let layout_max_bytes =
+            required_bounded_setting("OW_DISTRIBUTOR_LAYOUT_MAX_BYTES", 16_777_215)?;
+        let layout_max_checkpoints =
+            required_bounded_setting("OW_DISTRIBUTOR_LAYOUT_MAX_CHECKPOINTS", 1_000_000)?;
+        let window_elements = required_bounded_setting("OW_DISTRIBUTOR_WINDOW_ELEMENTS", 4096)?;
+        let lease_ttl = Duration::from_secs(required_bounded_setting(
+            "OW_DISTRIBUTOR_MANIFEST_LEASE_SECONDS",
+            3600,
+        )? as u64);
+        let lease_heartbeat = Duration::from_secs(required_bounded_setting(
+            "OW_DISTRIBUTOR_MANIFEST_HEARTBEAT_SECONDS",
+            1200,
+        )? as u64);
+        let lease_idle = Duration::from_secs(required_bounded_setting(
+            "OW_DISTRIBUTOR_MANIFEST_IDLE_SECONDS",
+            86400,
+        )? as u64);
+        if lease_heartbeat
+            .checked_mul(3)
+            .is_none_or(|value| value > lease_ttl)
+        {
+            anyhow::bail!("manifest lease duration must cover at least three heartbeat intervals");
+        }
+        if lease_idle < lease_ttl {
+            anyhow::bail!("manifest idle timeout must cover a lease duration");
+        }
         let max_blurhash_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_BLURHASH_MAX_BYTES", 32 * 1024 * 1024)? as u64;
         let signed_url_seconds =
@@ -137,10 +167,6 @@ impl Reader {
         } else {
             format!("{bucket}/{prefix}")
         };
-        let pin_node = uuid::Uuid::parse_str(&required("OW_DISTRIBUTOR_PIN_NODE_ID")?)?;
-        let pin_instance = uuid::Uuid::parse_str(&required("OW_DISTRIBUTOR_PIN_INSTANCE_ID")?)?;
-        let pin_dir = required("OW_DISTRIBUTOR_PIN_LOCK_DIR")?;
-        let pin_owner = PinOwner::acquire(std::path::Path::new(&pin_dir), pin_node, pin_instance)?;
         let catalog = Catalog::connect(
             &database_url,
             &database_name,
@@ -148,7 +174,6 @@ impl Reader {
             &bound_bucket,
             &region,
             chunk_lookup_batch,
-            pin_owner,
         )
         .await?;
         let credentials =
@@ -189,6 +214,13 @@ impl Reader {
             requests: Arc::new(Semaphore::new(concurrency)),
             max_range_bytes,
             plan_budget_bytes,
+            layout_max_bytes,
+            layout_max_checkpoints,
+            window_elements,
+            lease_ttl,
+            lease_heartbeat,
+            lease_idle,
+            planning_slots: Arc::new(Semaphore::new(concurrency)),
             max_blurhash_bytes,
             hot,
             integrity,

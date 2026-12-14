@@ -416,7 +416,11 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         hidden_gets: 2,
         fail_puts: 1,
     };
-    let metrics = IngestMetrics::new(Duration::from_millis(120), Duration::from_millis(20))?;
+    let metrics = IngestMetrics::new(
+        Duration::from_millis(120),
+        Duration::from_millis(20),
+        crate::shared::dedup_response_layout::Settings::new(4, 4096, 1048576, 1048576)?,
+    )?;
     let first_attempt = commit_archive(
         &mut worker,
         &store,

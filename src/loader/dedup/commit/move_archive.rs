@@ -16,6 +16,13 @@ pub async fn commit_archive_move(worker: &mut Worker, job: &Job) -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("archive move requires replacement mode"))?;
     worker.assert_lock().await?;
     reservation::ensure_job_attempt(worker, job).await?;
+    let mut keys = [&job.source, &job.object_key];
+    keys.sort_unstable();
+    let mut retirement = worker.pool.begin().await?;
+    for key in keys {
+        crate::shared::manifest_readers::mark_retiring(&mut retirement, key, &job.id).await?;
+    }
+    retirement.commit().await?;
     let source_blob: Vec<u8> =
         sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.source.as_bytes())
@@ -58,6 +65,9 @@ async fn commit_reserved_archive_move(
         .bind(job.source.as_bytes()).fetch_optional(&mut *tx).await?
         .ok_or_else(|| anyhow::anyhow!("prepared archive not found"))?;
     if source.try_get::<Vec<u8>,_>("manifest")? != expected_source { return Err(ReservationBusy.into()); }
+    if crate::shared::manifest_readers::readers_remain(&mut tx, &job.source).await? {
+        return Err(ReservationBusy.into());
+    }
     let source_bytes: u64 = source.try_get("source_bytes")?;
     let logical_bytes: u64 = source.try_get("logical_bytes")?;
     let file_count: u64 = source.try_get("file_count")?;
@@ -77,6 +87,9 @@ async fn commit_reserved_archive_move(
         anyhow::bail!("archive destination conflicts with replacement mode");
     }
     if let Some(old) = old {
+        if crate::shared::manifest_readers::readers_remain(&mut tx, &job.object_key).await? {
+            return Err(ReservationBusy.into());
+        }
         decrement_manifest_refs(&mut tx, &old).await?;
         if sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.object_key.as_bytes())
@@ -93,6 +106,8 @@ async fn commit_reserved_archive_move(
     if copied != 1 {
         anyhow::bail!("prepared archive changed");
     }
+    sqlx::query("INSERT INTO ow_dedup_archive_layout (object_key,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,checkpoints,checkpoints_sha256) SELECT ?,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,checkpoints,checkpoints_sha256 FROM ow_dedup_archive_layout WHERE object_key=?")
+        .bind(job.object_key.as_bytes()).bind(job.source.as_bytes()).execute(&mut *tx).await?;
     for table in [
         "ow_dedup_ingest_metrics",
         "ow_dedup_lookup_metrics",

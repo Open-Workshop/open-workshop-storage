@@ -64,6 +64,7 @@ impl Queue {
                 .bind(&id)
                 .execute(&mut *tx)
                 .await?;
+            crate::shared::manifest_readers::mark_retiring(&mut tx, object_key, &id).await?;
         }
         tx.commit().await?;
         Ok(id)
@@ -227,7 +228,7 @@ impl Queue {
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,'',JSON_OBJECT()) ON DUPLICATE KEY UPDATE id=id")
             .bind(&id).bind(object_key.as_bytes()).execute(&mut *tx).await?;
-        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
+        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(j.status AS CHAR) AS status,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
             .bind(&id).fetch_one(&mut *tx).await?;
         let key: Vec<u8> = row.try_get("object_key")?;
         let source: Vec<u8> = row.try_get("source")?;
@@ -243,6 +244,10 @@ impl Queue {
         }
         sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'delete') ON DUPLICATE KEY UPDATE job_id=job_id")
             .bind(&id).execute(&mut *tx).await?;
+        let status: String = row.try_get("status")?;
+        if matches!(status.as_str(), "queued" | "running") {
+            crate::shared::manifest_readers::mark_retiring(&mut tx, object_key, &id).await?;
+        }
         tx.commit().await?;
         Ok(id)
     }

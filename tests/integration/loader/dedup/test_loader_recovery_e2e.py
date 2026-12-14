@@ -121,7 +121,7 @@ class RestartAfterRefusedUpload(unittest.TestCase):
                     "OW_DEDUP_S3_ACCESS_KEY": os.environ["GARAGE_DEFAULT_ACCESS_KEY"],
                     "OW_DEDUP_S3_SECRET_KEY": os.environ["GARAGE_DEFAULT_SECRET_KEY"],
                     "OW_DEDUP_DISK_RESERVE_BYTES": "0", "OW_DEDUP_STAGING_LIMIT_BYTES": "67108864",
-                    "OW_DEDUP_STAGING_TOTAL_BYTES": "67108864", "OW_DEDUP_PACK_BYTES": "1048576",
+                    "OW_DEDUP_STAGING_TOTAL_BYTES": "67108864", "OW_DEDUP_PACK_BYTES": "1048576", "OW_DEDUP_LAYOUT_CHECKPOINT_INTERVAL": "4", "OW_DEDUP_LAYOUT_MAX_CHECKPOINTS": "4096", "OW_DEDUP_LAYOUT_MAX_BYTES": "1048576", "OW_DEDUP_LAYOUT_MAX_RANGE_BYTES": "1048576",
                     "OW_DEDUP_ARCHIVE_WORKERS": "1",
                     "OW_DEDUP_PACK_UPLOAD_CONCURRENCY": "2", "OW_DEDUP_PACK_UPLOAD_MEMORY_BYTES": "5242880",
                     # Longer than the independent-job deadline below: a worker

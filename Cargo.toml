@@ -118,7 +118,17 @@ name = "dedup_manifest_local"
 path = "src/bin/dedup_manifest_local.rs"
 required-features = ["dedup-experimental"]
 
+[[bin]]
+name = "archive_layout_backfill"
+path = "tools/archive-layout-backfill/main.rs"
+required-features = ["dedup-storage"]
+
 # Integration test targets are grouped by component under tests/integration.
+
+[[test]]
+name = "manifest_readers"
+path = "tests/integration/shared/manifest_readers.rs"
+required-features = ["dedup-storage"]
 
 [[test]]
 name = "archive"

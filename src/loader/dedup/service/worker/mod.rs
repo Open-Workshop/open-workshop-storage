@@ -240,6 +240,22 @@ pub(super) async fn worker_loop(
             if handles_archives {
                 match tokio::time::timeout(
                     Duration::from_secs(settings.cleanup_timeout_seconds),
+                    crate::shared::manifest_readers::purge_expired(
+                        &worker.pool,
+                        settings.cleanup_batch_size,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(count)) if count > 0 => {
+                        tracing::info!(count, "expired manifest readers removed")
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => tracing::warn!(error=%err, "manifest reader cleanup deferred"),
+                    Err(_) => tracing::warn!("manifest reader cleanup timed out"),
+                }
+                match tokio::time::timeout(
+                    Duration::from_secs(settings.cleanup_timeout_seconds),
                     cleanup_abandoned_packs(
                         &mut worker,
                         store.as_ref(),

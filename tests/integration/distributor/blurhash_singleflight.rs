@@ -63,13 +63,6 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         root.path(),
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )?;
-    let owner = || {
-        open_workshop_storage::distributor::dedup::catalog::PinOwner::acquire(
-            root.path(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        )
-    };
     let image = root.path().join("image.png");
     common::write_png(&image, 6, 4, [128, 64, 32]);
     let image = Arc::new(std::fs::read(image)?);
@@ -124,16 +117,7 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
     let mut worker = queue
         .worker_for_storage(&server.base_url, "test", "test")
         .await?;
-    let catalog = Catalog::connect(
-        &url,
-        &database,
-        &server.base_url,
-        "test",
-        "test",
-        3000,
-        owner()?,
-    )
-    .await?;
+    let catalog = Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000).await?;
     let key = format!("resource/mods/42/{}.png", uuid::Uuid::new_v4());
     let id = queue
         .enqueue_file(
@@ -198,16 +182,8 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         }
         let state = common::test_state_with_config(config);
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(
-                &url,
-                &database,
-                &server.base_url,
-                "test",
-                "test",
-                3000,
-                owner()?,
-            )
-            .await?,
+            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
+                .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),
@@ -220,6 +196,13 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
                 2 * 1024 * 1024,
             )?,
             plan_budget_bytes: 1024 * 1024,
+            layout_max_bytes: 1048576,
+            layout_max_checkpoints: 4096,
+            window_elements: 4,
+            lease_ttl: std::time::Duration::from_secs(30),
+            lease_heartbeat: std::time::Duration::from_secs(5),
+            lease_idle: std::time::Duration::from_secs(300),
+            planning_slots: Arc::new(Semaphore::new(4)),
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
             integrity: Arc::new(
@@ -327,16 +310,8 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
         config.blurhash_redis_url = Some(shared_redis_url);
         config.redis_prefix = format!("ow-blurhash-test-{}", uuid::Uuid::new_v4());
         let reader = Arc::new(Reader {
-            catalog: Catalog::connect(
-                &url,
-                &database,
-                &server.base_url,
-                "test",
-                "test",
-                3000,
-                owner()?,
-            )
-            .await?,
+            catalog: Catalog::connect(&url, &database, &server.base_url, "test", "test", 3000)
+                .await?,
             store: store.clone(),
             signed: None,
             requests: Arc::new(Semaphore::new(8)),
@@ -349,6 +324,13 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
                 2 * 1024 * 1024,
             )?,
             plan_budget_bytes: 1024 * 1024,
+            layout_max_bytes: 1048576,
+            layout_max_checkpoints: 4096,
+            window_elements: 4,
+            lease_ttl: std::time::Duration::from_secs(30),
+            lease_heartbeat: std::time::Duration::from_secs(5),
+            lease_idle: std::time::Duration::from_secs(300),
+            planning_slots: Arc::new(Semaphore::new(4)),
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
             integrity: Arc::new(

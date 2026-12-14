@@ -87,6 +87,9 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
         &IngestMetrics::new(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            open_workshop_storage::shared::dedup_response_layout::Settings::new(
+                4, 4096, 1048576, 1048576,
+            )?,
         )?,
     )
     .await?;
@@ -130,6 +133,9 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
     let metrics = IngestMetrics::new(
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(1),
+        open_workshop_storage::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )?,
     )?;
     let mut items = [
         BatchItem {
@@ -227,6 +233,9 @@ async fn corrupt_batch_does_not_publish_any_archive() -> anyhow::Result<()> {
     let metrics = IngestMetrics::new(
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(1),
+        open_workshop_storage::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )?,
     )?;
     let mut items = [
         BatchItem {
@@ -336,6 +345,9 @@ async fn failed_s3_batch_can_be_deferred_and_retried_without_partial_publish() -
     let mut metrics = IngestMetrics::new(
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(1),
+        open_workshop_storage::shared::dedup_response_layout::Settings::new(
+            4, 4096, 1048576, 1048576,
+        )?,
     )?;
     metrics.s3_put_retries_disabled = true;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;

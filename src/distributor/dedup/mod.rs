@@ -1,6 +1,7 @@
 //! Read-only delivery of the versioned deduplicated storage format.
 pub(crate) mod blurhash;
 pub mod catalog;
+pub mod chunk_window;
 pub mod hot_cache;
 pub mod hot_events;
 pub mod hot_ledger;
@@ -10,11 +11,15 @@ pub mod hot_settings;
 pub mod http;
 pub mod integrity;
 pub mod lookahead;
+pub mod manifest_lease;
 mod observability;
 pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_cache_metrics};
 pub mod plan;
 pub mod reader;
+pub use crate::shared::dedup_response_layout as response_layout;
 pub mod signed;
+mod sparse_http;
+pub mod sparse_stream;
 pub mod stream;
-pub mod tar_frames;
+pub use crate::shared::dedup_tar_frames as tar_frames;
 mod whole;

@@ -300,23 +300,19 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
-        // Pins survive Distributor/MySQL disconnects. Their absence must be
-        // checked under the pack row lock before any physical S3 deletion.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ow_dedup_pack_read_pins (\
-            reader_id BINARY(16) NOT NULL, pack_id BINARY(16) NOT NULL, owner_id BINARY(32) NULL,\
-            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
-            PRIMARY KEY(reader_id,pack_id), KEY by_pack(pack_id), KEY by_owner(owner_id),\
-            FOREIGN KEY(pack_id) REFERENCES ow_dedup_packs(id)\
-            ) ENGINE=InnoDB",
-        )
-        .execute(&pool)
-        .await?;
-        let pin_owner: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_pack_read_pins' AND column_name='owner_id'")
+        // Old distributors used durable pack pins. They must be drained
+        // before switching GC to manifest leases; do not silently discard
+        // evidence of an old download during a rolling upgrade.
+        let legacy_pins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ow_dedup_pack_read_pins'")
             .fetch_one(&pool).await?;
-        if pin_owner == 0 {
-            sqlx::query("ALTER TABLE ow_dedup_pack_read_pins ADD COLUMN owner_id BINARY(32) NULL, ADD KEY by_owner(owner_id)")
-                .execute(&pool).await?;
+        if legacy_pins != 0 {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_pack_read_pins")
+                .fetch_one(&pool)
+                .await?;
+            anyhow::ensure!(
+                count == 0,
+                "legacy pack readers must be drained before switching to manifest leases"
+            );
         }
         // A zero-reference transition schedules the containing pack without
         // repeatedly scanning the full chunk catalog.
@@ -384,6 +380,31 @@ impl Queue {
         // delete the archive row, cascading the generation automatically.
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_archive_generation (object_key VARBINARY(512) PRIMARY KEY,generation BINARY(16) NOT NULL,FOREIGN KEY(object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE) ENGINE=InnoDB")
             .execute(&pool).await?;
+        // A live read protects the archive's existing chunk references. The
+        // retirement marker prevents new readers while old readers drain.
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_manifest_readers (\
+            reader_id BINARY(16) PRIMARY KEY, object_key VARBINARY(512) NOT NULL,\
+            expires_at TIMESTAMP(6) NOT NULL, KEY by_archive (object_key,expires_at), KEY by_expiry (expires_at),\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_manifest_retirements (\
+            object_key VARBINARY(512) NOT NULL, job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY(object_key,job_id),\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE,\
+            FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB").execute(&pool).await?;
+        // Sparse logical positions contain no S3 locations or chunk bodies.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_archive_layout (\
+            object_key VARBINARY(512) PRIMARY KEY, manifest_sha256 BINARY(32) NOT NULL,\
+            format_revision INT UNSIGNED NOT NULL, zstd_version INT UNSIGNED NOT NULL,\
+            representation_id BINARY(16) NOT NULL, total_bytes BIGINT UNSIGNED NOT NULL,\
+            checkpoints MEDIUMBLOB NOT NULL, checkpoints_sha256 BINARY(32) NOT NULL,\
+            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // Whole resources use immutable S3 objects; metadata and the current
         // logical-key mapping remain in MySQL. Retired versions are retained
         // until a separate reader-safe reclamation protocol exists.

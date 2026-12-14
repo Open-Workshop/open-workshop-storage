@@ -146,7 +146,47 @@ async fn pack(
 }
 
 #[tokio::test]
-async fn gc_fences_readers_writers_and_recovers_ambiguous_deletes() -> anyhow::Result<()> {
+async fn upgrade_refuses_to_ignore_legacy_pack_readers() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: isolated MySQL not configured");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let options: sqlx::mysql::MySqlConnectOptions = url.parse()?;
+    anyhow::ensure!(
+        matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1")
+            && options.get_database() == Some(name.as_str()),
+        "test database must be local and match configured name"
+    );
+    let queue = Queue::open(&url, &name).await?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    sqlx::query(
+        "CREATE TABLE ow_dedup_pack_read_pins (reader_id BINARY(16) PRIMARY KEY) ENGINE=InnoDB",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query("INSERT INTO ow_dedup_pack_read_pins VALUES (?)")
+        .bind(uuid::Uuid::new_v4().as_bytes().to_vec())
+        .execute(&db)
+        .await?;
+    assert!(
+        Queue::open(&url, &name).await.is_err(),
+        "active legacy readers must block the upgrade"
+    );
+    sqlx::query("DELETE FROM ow_dedup_pack_read_pins")
+        .execute(&db)
+        .await?;
+    assert!(Queue::open(&url, &name).await.is_ok());
+    sqlx::query("DROP TABLE ow_dedup_pack_read_pins")
+        .execute(&db)
+        .await?;
+    drop(queue);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_fences_writers_and_recovers_ambiguous_deletes() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: isolated MySQL not configured");
         return Ok(());
@@ -176,20 +216,6 @@ async fn gc_fences_readers_writers_and_recovers_ambiguous_deletes() -> anyhow::R
     );
     sqlx::query("UPDATE ow_dedup_chunks SET reference_count=0 WHERE digest=?")
         .bind(digest.to_vec())
-        .execute(&db)
-        .await?;
-    let reader = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO ow_dedup_pack_read_pins(reader_id,pack_id) VALUES (?,?)")
-        .bind(reader.as_bytes().to_vec())
-        .bind(id.as_bytes().to_vec())
-        .execute(&db)
-        .await?;
-    assert_eq!(
-        collect_unreferenced_pack(&mut worker, store.as_ref(), &notifier, 1).await?,
-        GcOutcome::Idle
-    );
-    sqlx::query("DELETE FROM ow_dedup_pack_read_pins WHERE reader_id=?")
-        .bind(reader.as_bytes().to_vec())
         .execute(&db)
         .await?;
     notifier.fail.store(true, Ordering::SeqCst);

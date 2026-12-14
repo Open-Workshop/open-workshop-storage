@@ -72,11 +72,6 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
     let worker = queue
         .worker_for_storage("http://127.0.0.1:3900", "head-test", "test")
         .await?;
-    let pins = common::temp_dir("head-pins");
-    std::fs::set_permissions(
-        pins.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
     let catalog = Catalog::connect(
         &url,
         &database,
@@ -84,11 +79,6 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         "head-test",
         "test",
         chunk_lookup_batch,
-        open_workshop_storage::distributor::dedup::catalog::PinOwner::acquire(
-            pins.path(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        )?,
     )
     .await?;
     let id = uuid::Uuid::new_v4();
@@ -145,9 +135,36 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         let blob = encode_archive_manifest(&manifest, 64 * 1024 * 1024)?;
         let key = format!("archive/mods/42/{number}-{files}.zip");
         sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) VALUES (?,?,?,'{}',?,?,?,?,?,?,?,?)")
-            .bind(key.as_bytes()).bind(vec![2u8;32]).bind(blob).bind(number as u64 * 16).bind(number as u64 * 32768)
+            .bind(key.as_bytes()).bind(vec![2u8;32]).bind(&blob).bind(number as u64 * 16).bind(number as u64 * 32768)
             .bind(files as u64).bind(number as u64).bind(number as u64).bind(number as u64)
             .bind(number as u64 * 32768).bind(number as u64 * 16).execute(&pool).await?;
+        let sizes = (0..number)
+            .map(|id| {
+                (
+                    ChunkId(digest(id)),
+                    open_workshop_storage::shared::dedup_response_layout::ChunkSize {
+                        plain: 32768,
+                        stored: 16,
+                    },
+                )
+            })
+            .collect();
+        let layout = open_workshop_storage::shared::dedup_response_layout::build(
+            &manifest,
+            &sizes,
+            512,
+            4096,
+            16 * 1024 * 1024,
+        )?;
+        let prepared = open_workshop_storage::shared::dedup_layout_store::prepare(
+            &blob,
+            &layout,
+            1024 * 1024,
+            4096,
+        )?;
+        let mut tx = pool.begin().await?;
+        open_workshop_storage::shared::dedup_layout_store::insert(&mut tx, &key, &prepared).await?;
+        tx.commit().await?;
     }
     let access = common::spawn_server(Router::new().route(
         "/mod/{id}",
@@ -173,6 +190,13 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
             32 * 1024 * 1024,
         )?,
         plan_budget_bytes: 128 * 1024 * 1024,
+        layout_max_bytes: 1048576,
+        layout_max_checkpoints: 4096,
+        window_elements: 4,
+        lease_ttl: std::time::Duration::from_secs(30),
+        lease_heartbeat: std::time::Duration::from_secs(5),
+        lease_idle: std::time::Duration::from_secs(300),
+        planning_slots: Arc::new(Semaphore::new(4)),
         max_blurhash_bytes: 1024 * 1024,
         hot: None,
         integrity: Arc::new(

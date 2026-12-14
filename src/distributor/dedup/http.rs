@@ -3,30 +3,24 @@
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
     extract::{Extension, Path, Query},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
-use sha2::{Digest, Sha256};
 
 use crate::distributor::{
-    dedup::{
-        plan::{self, ArchivePlan, Segment},
-        reader::Reader,
-    },
+    dedup::reader::Reader,
     requests::{DownloadPath, DownloadQuery},
 };
 use crate::shared::{access_client, runtime::AppState};
 
-fn error(status: StatusCode, message: &'static str) -> Response {
+pub(super) fn error(status: StatusCode, message: &'static str) -> Response {
     (status, message).into_response()
 }
 
 /// Preserve a user-facing Unicode name without allowing response-header or
 /// path injection. ASCII fallback keeps older download clients usable.
-fn archive_disposition(requested: Option<&str>) -> String {
+pub(super) fn archive_disposition(requested: Option<&str>) -> String {
     let name = requested
         .filter(|v| {
             !v.is_empty()
@@ -74,37 +68,9 @@ fn archive_disposition(requested: Option<&str>) -> String {
     format!("attachment; filename=\"{fallback}.tar.zst\"; filename*=UTF-8''{encoded}")
 }
 
-/// Strong validator derived from immutable pack locations and exact generated
-/// metadata frames. A moved or recompressed pack produces a different ETag.
-fn etag(plan: &ArchivePlan) -> String {
-    let mut hash = Sha256::new();
-    for segment in &plan.segments {
-        match segment {
-            Segment::Inline(bytes) => {
-                hash.update([0]);
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(bytes);
-            }
-            Segment::Range { key, start, length }
-            | Segment::VerifiedRange {
-                key, start, length, ..
-            } => {
-                hash.update([1]);
-                hash.update((key.len() as u64).to_le_bytes());
-                hash.update(key.as_bytes());
-                hash.update(start.to_le_bytes());
-                hash.update(length.to_le_bytes());
-            }
-        }
-    }
-    let digest = hash.finalize();
-    let value: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("\"{value}\"")
-}
-
 /// Resolve a single RFC 9110 bytes range to [start, end). Multiple ranges are
 /// not supported; return 416 instead of accidentally serving an incorrect body.
-fn byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
+pub(super) fn byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
     let range = value.strip_prefix("bytes=")?;
     if range.contains(',') || total == 0 {
         return None;
@@ -184,146 +150,5 @@ pub async fn download(
         return error(StatusCode::SERVICE_UNAVAILABLE, "Archive reader busy");
     };
     let object_key = format!("archive/{}", path.path);
-    let hot_cache = if method == Method::GET {
-        match &reader.hot {
-            Some(handle) => handle.current().await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    // A partial HTTP request must not make every chunk in the archive look
-    // popular. Full downloads are counted once per distinct catalog chunk.
-    let observe_hot = method == Method::GET && !headers.contains_key(header::RANGE);
-    let planning_hot = hot_cache.clone();
-    let pin_packs = method == Method::GET;
-    // Keep the slot even if the client disconnects while a non-cancellable
-    // blocking metadata task is still running. This prevents abandoned tasks
-    // from bypassing the reader's concurrency limit.
-    let planning_reader = reader.clone();
-    let prepare = async move {
-        let resolved = match crate::shared::telemetry::operation(
-            "Storage: resolve archive catalog",
-            vec![],
-            planning_reader
-                .catalog
-                .archive_for_response(&object_key, pin_packs),
-        )
-        .await?
-        {
-            Some(archive) => archive,
-            None => return Ok::<_, anyhow::Error>(None),
-        };
-        let super::catalog::ResolvedArchive {
-            manifest,
-            chunks,
-            pack_guard,
-        } = resolved;
-        let max_range_bytes = planning_reader.max_range_bytes;
-        let plan_budget_bytes = planning_reader.plan_budget_bytes;
-        let (result, permit) = tokio::task::spawn_blocking(move || {
-            let result = plan::build(&manifest, &chunks, max_range_bytes, plan_budget_bytes);
-            if result.is_ok() && observe_hot {
-                if let Some(cache) = planning_hot {
-                    for chunk in chunks.values() {
-                        cache.observe(super::hot_pack::SourceRange {
-                            object_key: chunk.location.pack_key.clone(),
-                            offset: chunk.location.offset,
-                            length: u64::from(chunk.location.stored_size),
-                        });
-                    }
-                }
-            }
-            (result, permit)
-        })
-        .await?;
-        Ok(Some((result?, permit, pack_guard)))
-    };
-    let (plan, permit, pack_guard) =
-        match crate::shared::telemetry::spawn_with_context(&state.archive_tasks, prepare).await {
-            Ok(Ok(Some(value))) => value,
-            Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "File not found"),
-            Ok(Err(err)) => {
-                tracing::error!(error = %err, "archive preparation failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "archive preparation task failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
-            }
-        };
-    let tag = etag(&plan);
-    let total = plan.compressed_bytes;
-    let mut selected = None;
-    if method == Method::GET
-        && headers
-            .get(header::IF_RANGE)
-            .is_none_or(|value| value.as_bytes() == tag.as_bytes())
-    {
-        if let Some(value) = headers.get(header::RANGE) {
-            selected = value
-                .to_str()
-                .ok()
-                .and_then(|value| byte_range(value, total));
-            if selected.is_none() {
-                return Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| {
-                        error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid response")
-                    });
-            }
-        }
-    }
-    let disposition = archive_disposition(query.filename.as_deref());
-    let mut response = Response::builder()
-        .status(if selected.is_some() {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
-        })
-        .header(header::CONTENT_TYPE, "application/zstd")
-        .header(header::CONTENT_DISPOSITION, disposition)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "private, no-store")
-        .header(header::ETAG, tag)
-        .header("X-Unpacked-Bytes", plan.unpacked_bytes.to_string());
-    let plan = if let Some((start, end)) = selected {
-        response = response.header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{}/{total}", end - 1),
-        );
-        match plan.slice(start, end) {
-            Ok(plan) => plan,
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid range"),
-        }
-    } else {
-        plan
-    };
-    response = response.header(header::CONTENT_LENGTH, plan.compressed_bytes.to_string());
-    let body = if method == Method::HEAD {
-        drop(pack_guard);
-        Body::empty()
-    } else {
-        let hot = match hot_cache {
-            Some(cache) => Some(cache.read_context().await),
-            None => None,
-        };
-        let body = super::lookahead::body(
-            plan,
-            reader.store.clone(),
-            hot,
-            Some(permit),
-            reader.integrity.clone(),
-            reader.lookahead.clone(),
-        );
-        Body::from_stream(body.into_data_stream().map(move |result| {
-            let _keep_guard = &pack_guard;
-            result
-        }))
-    };
-    response
-        .body(body)
-        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid response"))
+    super::sparse_http::download(reader, object_key, query.filename, method, headers, permit).await
 }
