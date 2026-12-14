@@ -35,7 +35,7 @@ futures-util = "0.3"
 hmac = "0.13"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 moka = { version = "0.12.16", features = ["future"] }
-bytes = { version = "1", features = ["serde"] }
+bytes = "1"
 http-body-util = "0.1"
 http-body = "1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -117,11 +117,6 @@ required-features = ["dedup-experimental"]
 name = "dedup_manifest_local"
 path = "src/bin/dedup_manifest_local.rs"
 required-features = ["dedup-experimental"]
-
-[[bin]]
-name = "archive_plan_backfill"
-path = "tools/archive-plan-backfill/main.rs"
-required-features = ["dedup-storage"]
 
 # Integration test targets are grouped by component under tests/integration.
 

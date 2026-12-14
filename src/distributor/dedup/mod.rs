@@ -13,7 +13,6 @@ pub mod lookahead;
 mod observability;
 pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_cache_metrics};
 pub mod plan;
-pub mod plan_index;
 pub mod reader;
 pub mod signed;
 pub mod stream;

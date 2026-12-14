@@ -107,8 +107,6 @@ struct Instruments {
     deliveries: Counter<u64>,
     integrity_failures: Counter<u64>,
     integrity_samples: Counter<u64>,
-    response_index_events: Counter<u64>,
-    response_index_bytes: Histogram<u64>,
     lookahead_ranges: Counter<u64>,
     lookahead_bytes: Counter<u64>,
     blurhash_images: Counter<u64>,
@@ -138,8 +136,6 @@ fn instruments() -> &'static Instruments {
             deliveries: meter.u64_counter("ow.storage.resource.deliveries").with_description("Resource responses by delivery method; redirects do not measure subsequent client downloads").build(),
             integrity_failures: meter.u64_counter("ow.storage.chunk.integrity_failures").with_description("Archive chunk verification failures during downloads").build(),
             integrity_samples: meter.u64_counter("ow.storage.chunk.integrity_samples").with_description("Chunks selected or skipped for integrity verification").build(),
-            response_index_events: meter.u64_counter("ow.storage.response_index.events").with_description("Archive response index hits, misses, builds and failures").build(),
-            response_index_bytes: meter.u64_histogram("ow.storage.response_index.bytes").with_description("Compressed bytes in a built archive response index").with_unit("By").build(),
             lookahead_ranges: meter.u64_counter("ow.storage.read_ahead.ranges").with_description("Buffered physical range fetches and logical range outputs").build(),
             lookahead_bytes: meter.u64_counter("ow.storage.read_ahead.bytes").with_description("Bytes fetched, emitted to HTTP, or left unused in read-ahead buffers").with_unit("By").build(),
             blurhash_images: meter.u64_counter("ow.blurhash.images").with_description("Unique image outcomes per completed BlurHash request").build(),
@@ -150,17 +146,6 @@ fn instruments() -> &'static Instruments {
             hot_capacity: meter.u64_gauge("ow.storage.hot_cache.capacity").with_description("Configured hot-cache capacity").with_unit("By").build(),
         }
     })
-}
-
-pub(super) fn response_index_event(result: &'static str) {
-    instruments()
-        .response_index_events
-        .add(1, &[KeyValue::new("result", result)]);
-}
-
-pub(super) fn response_index_built(bytes: u64) {
-    instruments().response_index_bytes.record(bytes, &[]);
-    response_index_event("built");
 }
 
 pub(super) fn lookahead_fetched(bytes: u64) {

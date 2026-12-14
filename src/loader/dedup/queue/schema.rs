@@ -384,38 +384,6 @@ impl Queue {
         // delete the archive row, cascading the generation automatically.
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_archive_generation (object_key VARBINARY(512) PRIMARY KEY,generation BINARY(16) NOT NULL,FOREIGN KEY(object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE) ENGINE=InnoDB")
             .execute(&pool).await?;
-        // A derived index of the exact HTTP representation; deleting or
-        // replacing an archive discards it automatically with its manifest.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ow_dedup_archive_response_index (\
-            object_key VARBINARY(512) PRIMARY KEY, manifest_sha256 BINARY(32) NOT NULL,\
-            range_bytes BIGINT UNSIGNED NOT NULL, encoded LONGBLOB NOT NULL,\
-            encoded_sha256 BINARY(32) NOT NULL,\
-            FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
-            ) ENGINE=InnoDB",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ow_dedup_archive_response_budget (\
-            id TINYINT UNSIGNED PRIMARY KEY, allocated_bytes BIGINT UNSIGNED NOT NULL\
-            ) ENGINE=InnoDB",
-        )
-        .execute(&pool)
-        .await?;
-        let response_budget: Option<u8> =
-            sqlx::query_scalar("SELECT id FROM ow_dedup_archive_response_budget WHERE id=1")
-                .fetch_optional(&pool)
-                .await?;
-        if response_budget.is_none() {
-            sqlx::query(
-                "INSERT IGNORE INTO ow_dedup_archive_response_budget (id,allocated_bytes) \
-                SELECT 1,CAST(COALESCE(SUM(OCTET_LENGTH(encoded)),0) AS UNSIGNED) \
-                FROM ow_dedup_archive_response_index",
-            )
-            .execute(&pool)
-            .await?;
-        }
         // Whole resources use immutable S3 objects; metadata and the current
         // logical-key mapping remain in MySQL. Retired versions are retained
         // until a separate reader-safe reclamation protocol exists.

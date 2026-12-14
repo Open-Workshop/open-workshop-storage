@@ -365,116 +365,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     } else {
         None
     };
-    // A full index budget must leave the archive downloadable without
-    // persisting an oversized cache entry.
-    let limited_index_builds = Arc::new(Semaphore::new(1));
-    let limited_reader = Arc::new(Reader {
-        catalog: Catalog::connect(
-            &url,
-            &database,
-            "http://127.0.0.1:3900",
-            &bucket_identity,
-            &region,
-            3000,
-            new_owner()?,
-        )
-        .await?,
-        store: store.clone(),
-        signed: None,
-        requests: Arc::new(Semaphore::new(1)),
-        max_range_bytes: 1024 * 1024,
-        lookahead: open_workshop_storage::distributor::dedup::lookahead::Settings::new(
-            64,
-            1024 * 1024,
-            2,
-            1024 * 1024,
-            2 * 1024 * 1024,
-        )?,
-        plan_budget_bytes: 1024 * 1024,
-        index_builds: limited_index_builds.clone(),
-        index_max_total_bytes: 1,
-        max_blurhash_bytes: 8 * 1024 * 1024,
-        hot: None,
-        integrity: Arc::new(
-            open_workshop_storage::distributor::dedup::integrity::IntegrityPolicy::new(100, 2)?,
-        ),
-    });
-    let limited_app = build_dedup_distributor_router(
-        common::test_state_with_config(config.clone()),
-        limited_reader,
-    );
-    let uri = format!("/download/{}?filename=Example", key);
-    allowed.store(true, Ordering::SeqCst);
-    let limited = common::call(&limited_app, Method::HEAD, &uri, Body::empty()).await;
-    assert_eq!(limited.status(), StatusCode::OK);
-    let _ = common::response_bytes(limited).await;
-    let completed = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        limited_index_builds.acquire(),
-    )
-    .await??;
-    drop(completed);
-    let limited_entries: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archive_response_index")
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(limited_entries, 0, "index budget must be enforced");
-    drop(limited_app);
-    allowed.store(false, Ordering::SeqCst);
-
-    let run_backfill = || async {
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_archive_plan_backfill"))
-            .env("OW_DISTRIBUTOR_DATABASE_URL", &url)
-            .env("OW_DISTRIBUTOR_DATABASE_NAME", &database)
-            .env("OW_DISTRIBUTOR_S3_ENDPOINT", "http://127.0.0.1:3900")
-            .env("OW_DISTRIBUTOR_S3_BUCKET", &bucket_identity)
-            .env("OW_DISTRIBUTOR_S3_PREFIX", "")
-            .env("OW_DISTRIBUTOR_S3_REGION", &region)
-            .env("OW_DISTRIBUTOR_CHUNK_LOOKUP_BATCH", "3000")
-            .env("OW_DISTRIBUTOR_MAX_RANGE_BYTES", "1048576")
-            .env("OW_DISTRIBUTOR_PLAN_BYTES", "1048576")
-            .env("OW_DISTRIBUTOR_INDEX_MAX_TOTAL_BYTES", "67108864")
-            .env("OW_INDEX_BACKFILL_BATCH", "10")
-            .env("OW_INDEX_BACKFILL_PAUSE_MS", "0")
-            .env("OW_INDEX_BACKFILL_MAX_ITEMS", "1")
-            .env(
-                "OW_INDEX_BACKFILL_PIN_NODE_ID",
-                uuid::Uuid::new_v4().to_string(),
-            )
-            .env(
-                "OW_INDEX_BACKFILL_PIN_INSTANCE_ID",
-                uuid::Uuid::new_v4().to_string(),
-            )
-            .env("OW_DISTRIBUTOR_PIN_LOCK_DIR", &root)
-            .output()
-            .await
-    };
-    let first_backfill = run_backfill().await?;
-    assert!(
-        first_backfill.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first_backfill.stderr)
-    );
-    let backfilled: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archive_response_index")
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(backfilled, 1, "standalone backfill should store the index");
-    let repeated_backfill = run_backfill().await?;
-    assert!(
-        repeated_backfill.status.success(),
-        "{}",
-        String::from_utf8_lossy(&repeated_backfill.stderr)
-    );
-    assert!(String::from_utf8_lossy(&repeated_backfill.stderr).contains("finished indexed=0"));
-    sqlx::query("DELETE FROM ow_dedup_archive_response_index WHERE object_key=?")
-        .bind(key.as_bytes())
-        .execute(&db)
-        .await?;
-    sqlx::query("UPDATE ow_dedup_archive_response_budget SET allocated_bytes=0 WHERE id=1")
-        .execute(&db)
-        .await?;
-
     let reader = Arc::new(Reader {
         catalog,
         store: store.clone(),
@@ -489,8 +379,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             2 * 1024 * 1024,
         )?,
         plan_budget_bytes: 1024 * 1024,
-        index_builds: Arc::new(Semaphore::new(1)),
-        index_max_total_bytes: 64 * 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: None,
         integrity: Arc::new(
@@ -499,6 +387,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     });
     let app_state = common::test_state_with_config(config);
     let app = build_dedup_distributor_router(app_state.clone(), reader.clone());
+    let uri = format!("/download/{}?filename=Example", key);
     let denied = common::call(&app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     allowed.store(true, Ordering::SeqCst);
@@ -514,70 +403,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     );
     let tag = head.headers()["etag"].to_str()?.to_owned();
     assert!(common::response_bytes(head).await.is_empty());
-    let indexed: i64 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM ow_dedup_archive_response_index WHERE object_key=?",
-            )
-            .bind(key.as_bytes())
-            .fetch_one(&db)
-            .await?;
-            if count != 0 {
-                break Ok::<_, sqlx::Error>(count);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    assert_eq!(indexed, 1, "first response should persist a reusable index");
-    let (allocated, actual): (u64, u64) = sqlx::query_as(
-        "SELECT b.allocated_bytes,CAST(OCTET_LENGTH(i.encoded) AS UNSIGNED) \
-         FROM ow_dedup_archive_response_budget b JOIN ow_dedup_archive_response_index i \
-         ON b.id=1 WHERE i.object_key=?",
-    )
-    .bind(key.as_bytes())
-    .fetch_one(&db)
-    .await?;
-    assert_eq!(
-        allocated, actual,
-        "the budget must account for the stored index"
-    );
     let unicode_uri = format!("/download/{}?filename=%D0%9C%D0%BE%D0%B4.zip", key);
     let unicode = common::call(&app, Method::HEAD, &unicode_uri, Body::empty()).await;
     assert_eq!(unicode.status(), StatusCode::OK);
     assert!(unicode.headers()["content-disposition"]
         .to_str()?
         .contains("filename*=UTF-8''%D0%9C%D0%BE%D0%B4.tar.zst"));
-    assert_eq!(unicode.headers()["etag"], tag);
     let _ = common::response_bytes(unicode).await;
-    sqlx::query("UPDATE ow_dedup_archive_response_index SET encoded_sha256=? WHERE object_key=?")
-        .bind([0u8; 32].as_slice())
-        .bind(key.as_bytes())
-        .execute(&db)
-        .await?;
-    let recovered = common::call(&app, Method::HEAD, &uri, Body::empty()).await;
-    assert_eq!(
-        recovered.status(),
-        StatusCode::OK,
-        "a corrupt index must be rebuilt"
-    );
-    assert_eq!(recovered.headers()["etag"], tag);
-    let _ = common::response_bytes(recovered).await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let hash: Vec<u8> = sqlx::query_scalar(
-                "SELECT encoded_sha256 FROM ow_dedup_archive_response_index WHERE object_key=?",
-            )
-            .bind(key.as_bytes())
-            .fetch_one(&db)
-            .await?;
-            if hash != [0u8; 32] {
-                break Ok::<_, sqlx::Error>(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let count: i64 =
@@ -756,8 +588,6 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             2 * 1024 * 1024,
         )?,
         plan_budget_bytes: 1024 * 1024,
-        index_builds: Arc::new(Semaphore::new(1)),
-        index_max_total_bytes: 64 * 1024 * 1024,
         max_blurhash_bytes: 8 * 1024 * 1024,
         hot: Some(HotHandle::from_cache(hot_cache.clone())),
         integrity: Arc::new(

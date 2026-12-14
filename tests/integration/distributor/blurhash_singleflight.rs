@@ -220,8 +220,6 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
                 2 * 1024 * 1024,
             )?,
             plan_budget_bytes: 1024 * 1024,
-            index_builds: Arc::new(Semaphore::new(1)),
-            index_max_total_bytes: 64 * 1024 * 1024,
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
             integrity: Arc::new(
@@ -351,8 +349,6 @@ async fn parallel_cold_requests_read_the_same_image_once() -> anyhow::Result<()>
                 2 * 1024 * 1024,
             )?,
             plan_budget_bytes: 1024 * 1024,
-            index_builds: Arc::new(Semaphore::new(1)),
-            index_max_total_bytes: 64 * 1024 * 1024,
             max_blurhash_bytes: 1024 * 1024,
             hot: None,
             integrity: Arc::new(

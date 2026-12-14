@@ -1,6 +1,6 @@
 //! HTTP delivery of archives from the deduplicated storage backend.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -22,28 +22,6 @@ use crate::shared::{access_client, runtime::AppState};
 
 fn error(status: StatusCode, message: &'static str) -> Response {
     (status, message).into_response()
-}
-
-fn observe_indexed(plan: &ArchivePlan, cache: &super::hot_cache::HotCache) {
-    let mut seen = HashSet::new();
-    for segment in &plan.segments {
-        if let Segment::VerifiedRange {
-            key, start, frames, ..
-        } = segment
-        {
-            for frame in frames {
-                if seen.insert(frame.id) {
-                    if let Some(offset) = start.checked_add(frame.offset) {
-                        cache.observe(super::hot_pack::SourceRange {
-                            object_key: key.clone(),
-                            offset,
-                            length: u64::from(frame.length),
-                        });
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Preserve a user-facing Unicode name without allowing response-header or
@@ -223,39 +201,7 @@ pub async fn download(
     // blocking metadata task is still running. This prevents abandoned tasks
     // from bypassing the reader's concurrency limit.
     let planning_reader = reader.clone();
-    let index_tasks = state.archive_tasks.clone();
     let prepare = async move {
-        match crate::shared::telemetry::operation(
-            "Storage: load response index",
-            vec![],
-            planning_reader.catalog.indexed_plan(
-                &object_key,
-                planning_reader.plan_budget_bytes,
-                planning_reader.max_range_bytes,
-            ),
-        )
-        .await
-        {
-            Ok(Some(indexed)) => {
-                super::observability::response_index_event("hit");
-                let mut plan = indexed.plan;
-                if observe_hot {
-                    if let Some(cache) = planning_hot.clone() {
-                        plan = tokio::task::spawn_blocking(move || {
-                            observe_indexed(&plan, &cache);
-                            plan
-                        })
-                        .await?;
-                    }
-                }
-                return Ok::<_, anyhow::Error>(Some((plan, permit, Some(indexed.guard))));
-            }
-            Ok(None) => super::observability::response_index_event("miss"),
-            Err(error) => {
-                super::observability::response_index_event("unavailable");
-                tracing::warn!(%error, "response index unavailable; rebuilding");
-            }
-        }
         let resolved = match crate::shared::telemetry::operation(
             "Storage: resolve archive catalog",
             vec![],
@@ -270,7 +216,6 @@ pub async fn download(
         };
         let super::catalog::ResolvedArchive {
             manifest,
-            manifest_sha256,
             chunks,
             pack_guard,
         } = resolved;
@@ -292,63 +237,7 @@ pub async fn download(
             (result, permit)
         })
         .await?;
-        let plan = result?;
-        if let Ok(index_guard) = planning_reader.index_builds.clone().try_acquire_owned() {
-            let index_plan = plan.clone();
-            let index_reader = planning_reader.clone();
-            let index_key = object_key.clone();
-            drop(crate::shared::telemetry::spawn_with_context(
-                &index_tasks,
-                async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        super::plan_index::encode(&index_plan, plan_budget_bytes, max_range_bytes)
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(encoded)) => {
-                            let bytes = encoded.len() as u64;
-                            match index_reader
-                                .catalog
-                                .store_index(
-                                    &index_key,
-                                    manifest_sha256,
-                                    max_range_bytes,
-                                    encoded,
-                                    index_reader.index_max_total_bytes,
-                                )
-                                .await
-                            {
-                                Ok(super::plan_index::StoreOutcome::Stored) => {
-                                    super::observability::response_index_built(bytes)
-                                }
-                                Ok(super::plan_index::StoreOutcome::Superseded) => {
-                                    super::observability::response_index_event("superseded")
-                                }
-                                Ok(super::plan_index::StoreOutcome::BudgetFull) => {
-                                    super::observability::response_index_event("budget_full")
-                                }
-                                Err(error) => {
-                                    super::observability::response_index_event("build_failed");
-                                    tracing::warn!(%error, "could not save response index");
-                                }
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            super::observability::response_index_event("build_failed");
-                            tracing::warn!(%error, "could not encode response index");
-                        }
-                        Err(error) => {
-                            super::observability::response_index_event("build_failed");
-                            tracing::warn!(%error, "response index encoder failed");
-                        }
-                    }
-                    drop(index_guard);
-                },
-            ));
-        } else {
-            super::observability::response_index_event("build_busy");
-        }
-        Ok(Some((plan, permit, pack_guard)))
+        Ok(Some((result?, permit, pack_guard)))
     };
     let (plan, permit, pack_guard) =
         match crate::shared::telemetry::spawn_with_context(&state.archive_tasks, prepare).await {
