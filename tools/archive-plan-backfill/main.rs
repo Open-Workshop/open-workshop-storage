@@ -24,8 +24,8 @@ fn number<T: std::str::FromStr>(name: &str) -> Result<T> {
 
 async fn pending(pool: &MySqlPool, after: &[u8], range: u64, batch: u32) -> Result<Vec<Vec<u8>>> {
     Ok(sqlx::query_scalar(
-        "SELECT a.object_key FROM ow_dedup_archives a \
-         LEFT JOIN ow_dedup_archive_response_index i ON i.object_key=a.object_key \
+        "SELECT a.object_key FROM ow_dedup_archives a FORCE INDEX (PRIMARY) \
+         LEFT JOIN ow_dedup_archive_response_index i FORCE INDEX (PRIMARY) ON i.object_key=a.object_key \
          WHERE a.object_key>? AND (i.object_key IS NULL OR i.range_bytes<>? \
          OR i.manifest_sha256<>UNHEX(SHA2(a.manifest,256))) \
          ORDER BY a.object_key LIMIT ?",
