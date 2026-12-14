@@ -2,6 +2,7 @@
 pub(crate) mod blurhash;
 pub mod catalog;
 pub mod chunk_window;
+mod delivery_observation;
 pub mod hot_cache;
 pub mod hot_events;
 pub mod hot_ledger;

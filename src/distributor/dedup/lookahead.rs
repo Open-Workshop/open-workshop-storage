@@ -228,18 +228,26 @@ fn make_window(
         let task = async move {
             // Never reserve a read slot while waiting for the memory budget:
             // the preceding window may still need that slot to release it.
+            let budget_started = std::time::Instant::now();
             let guard = lease.await?;
+            let budget_wait_ms = budget_started.elapsed().as_secs_f64() * 1000.0;
+            let slot_started = std::time::Instant::now();
             let _slot = reads
                 .acquire_owned()
                 .await
                 .map_err(|e| Arc::new(io::Error::other(e)))?;
+            let slot_wait_ms = slot_started.elapsed().as_secs_f64() * 1000.0;
             let length = group.end - group.start;
             let result = crate::shared::telemetry::operation(
                 "Storage: read ahead archive range",
-                vec![KeyValue::new(
-                    "ow.storage.read.range_bytes",
-                    i64::try_from(length).unwrap_or(i64::MAX),
-                )],
+                vec![
+                    KeyValue::new(
+                        "ow.storage.read.range_bytes",
+                        i64::try_from(length).unwrap_or(i64::MAX),
+                    ),
+                    KeyValue::new("ow.storage.read.budget_wait_ms", budget_wait_ms),
+                    KeyValue::new("ow.storage.read.slot_wait_ms", slot_wait_ms),
+                ],
                 archive_stream::read_range(
                     store.as_ref(),
                     hot.as_ref().map(|h| {
@@ -399,7 +407,7 @@ pub fn body(
                 bytes
             })
         });
-    Body::from_stream(source)
+    Body::from_stream(super::delivery_observation::Delivery::new(source))
 }
 
 #[cfg(test)]

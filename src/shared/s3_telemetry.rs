@@ -11,6 +11,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -201,38 +202,111 @@ struct TracedStream {
     inner: BoxStream<'static, object_store::Result<Bytes>>,
     trace: Option<Trace>,
     bytes: u64,
+    started: Instant,
+    first_byte: Option<Duration>,
+    pending_since: Option<Instant>,
+    last_ready: Option<Instant>,
+    pending_total: Duration,
+    pending_max: Duration,
+    unpolled_total: Duration,
+    unpolled_max: Duration,
+    chunks: u64,
+}
+
+impl TracedStream {
+    fn finish(&mut self, outcome: &'static str) {
+        if self.trace.as_ref().is_none_or(|trace| trace.finished) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(since) = self.pending_since.take() {
+            let elapsed = now.duration_since(since);
+            self.pending_total += elapsed;
+            self.pending_max = self.pending_max.max(elapsed);
+        }
+        if let Some(trace) = self.trace.as_mut() {
+            let span = trace.context.span();
+            let millis = |d: Duration| d.as_secs_f64() * 1000.0;
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.elapsed_ms",
+                millis(now.duration_since(self.started)),
+            ));
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.pending_ms",
+                millis(self.pending_total),
+            ));
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.max_pending_ms",
+                millis(self.pending_max),
+            ));
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.unpolled_ms",
+                millis(self.unpolled_total),
+            ));
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.max_unpolled_ms",
+                millis(self.unpolled_max),
+            ));
+            span.set_attribute(KeyValue::new(
+                "ow.storage.s3.body.chunks",
+                i64::try_from(self.chunks).unwrap_or(i64::MAX),
+            ));
+            span.set_attribute(KeyValue::new("ow.storage.s3.outcome", outcome));
+            if let Some(first) = self.first_byte {
+                span.set_attribute(KeyValue::new(
+                    "ow.storage.s3.body.first_byte_ms",
+                    millis(first),
+                ));
+            }
+            trace.finish(outcome == "complete", Some(self.bytes));
+        }
+    }
 }
 impl Stream for TracedStream {
     type Item = object_store::Result<Bytes>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let now = Instant::now();
+        if let Some(last) = self.last_ready.take() {
+            let elapsed = now.duration_since(last);
+            self.unpolled_total += elapsed;
+            self.unpolled_max = self.unpolled_max.max(elapsed);
+        }
         match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
-                self.bytes = self.bytes.saturating_add(bytes.len() as u64);
-                Poll::Ready(Some(Ok(bytes)))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                let bytes = self.bytes;
-                if let Some(trace) = self.trace.as_mut() {
-                    trace.finish(false, Some(bytes));
+            Poll::Ready(value) => {
+                if let Some(since) = self.pending_since.take() {
+                    let elapsed = now.duration_since(since);
+                    self.pending_total += elapsed;
+                    self.pending_max = self.pending_max.max(elapsed);
                 }
-                Poll::Ready(Some(Err(error)))
-            }
-            Poll::Ready(None) => {
-                let bytes = self.bytes;
-                if let Some(trace) = self.trace.as_mut() {
-                    trace.finish(true, Some(bytes));
+                match value {
+                    Some(Ok(bytes)) => {
+                        let first_byte = now.duration_since(self.started);
+                        self.first_byte.get_or_insert(first_byte);
+                        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+                        self.chunks = self.chunks.saturating_add(1);
+                        self.last_ready = Some(now);
+                        Poll::Ready(Some(Ok(bytes)))
+                    }
+                    Some(Err(error)) => {
+                        self.finish("body_error");
+                        Poll::Ready(Some(Err(error)))
+                    }
+                    None => {
+                        self.finish("complete");
+                        Poll::Ready(None)
+                    }
                 }
-                Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                self.pending_since.get_or_insert(now);
+                Poll::Pending
+            }
         }
     }
 }
 impl Drop for TracedStream {
     fn drop(&mut self) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.finish(false, Some(self.bytes));
-        }
+        self.finish("cancelled");
     }
 }
 
@@ -325,14 +399,25 @@ impl ObjectStore for Instrumented {
             .as_ref()
             .map(|t| t.context.clone())
             .unwrap_or_else(Context::current);
+        let headers_started = Instant::now();
         let result = self
             .inner
             .get_opts(location, options)
             .with_context(context)
             .await;
+        if let Some(trace) = trace.as_ref() {
+            trace.context.span().set_attribute(KeyValue::new(
+                "ow.storage.s3.headers.elapsed_ms",
+                headers_started.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
         match result {
             Err(error) => {
                 if let Some(trace) = trace.as_mut() {
+                    trace
+                        .context
+                        .span()
+                        .set_attribute(KeyValue::new("ow.storage.s3.outcome", "headers_error"));
                     trace.finish(false, None);
                 }
                 Err(error)
@@ -352,6 +437,15 @@ impl ObjectStore for Instrumented {
                                 inner,
                                 trace: Some(trace),
                                 bytes: 0,
+                                started: Instant::now(),
+                                first_byte: None,
+                                pending_since: None,
+                                last_ready: None,
+                                pending_total: Duration::ZERO,
+                                pending_max: Duration::ZERO,
+                                unpolled_total: Duration::ZERO,
+                                unpolled_max: Duration::ZERO,
+                                chunks: 0,
                             }));
                         }
                         other => {

@@ -173,7 +173,10 @@ async fn s3_calls_are_child_spans_covering_body_and_not_object_keys() {
                 .all(|span| span.parent_span_id != network_parent),
             "span ended before the body finished"
         );
-        release_tx.send(()).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            release_tx.send(()).unwrap();
+        });
         assert_eq!(body.next().await.unwrap().unwrap(), "def");
         assert!(body.next().await.is_none());
     }
@@ -188,6 +191,17 @@ async fn s3_calls_are_child_spans_covering_body_and_not_object_keys() {
             .find(|span| span.parent_span_id == network_parent)
             .unwrap();
         assert_eq!(network.name, "S3.GetObject");
+        assert_eq!(
+            find_attr(network, "ow.storage.s3.outcome").as_deref(),
+            Some("complete")
+        );
+        assert!(find_attr(network, "ow.storage.s3.headers.elapsed_ms").is_some());
+        assert!(find_attr(network, "ow.storage.s3.body.first_byte_ms").is_some());
+        let pause: f64 = find_attr(network, "ow.storage.s3.body.max_pending_ms")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pause >= 50.0, "network pause was not recorded: {pause} ms");
         assert_eq!(
             find_attr(network, "http.response.body.size").as_deref(),
             Some("6")

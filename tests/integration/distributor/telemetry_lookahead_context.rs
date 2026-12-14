@@ -161,6 +161,26 @@ async fn buffered_s3_read_remains_in_http_trace_after_headers() {
         assert_eq!(read.parent_span_id, server.span_context.span_id());
         assert_eq!(read.span_context.trace_id(), server.span_context.trace_id());
     }
+    let delivery = spans
+        .iter()
+        .find(|span| {
+            span.name == "Storage: deliver archive window"
+                && span.parent_span_id == server.span_context.span_id()
+        })
+        .unwrap();
+    let attr = |name| {
+        delivery
+            .attributes
+            .iter()
+            .find(|value| value.key.as_str() == name)
+            .map(|value| value.value.to_string())
+    };
+    assert_eq!(attr("ow.storage.delivery.bytes").as_deref(), Some("8"));
+    assert_eq!(
+        attr("ow.storage.delivery.outcome").as_deref(),
+        Some("complete")
+    );
+    assert!(attr("ow.storage.delivery.max_pending_ms").is_some());
     let verified = spans
         .iter()
         .find(|span| span.name == "GET /verified")
