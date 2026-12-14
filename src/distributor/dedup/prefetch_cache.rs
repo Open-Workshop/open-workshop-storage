@@ -292,20 +292,23 @@ impl PrefetchCache {
             () = cancelled.cancelled() => return Ok(()),
             permit = self.memory.clone().acquire_many_owned(permits) => permit?,
         };
-        let path = Path::parse(&key.object)?;
-        let end = key
-            .start
-            .checked_add(key.length)
-            .ok_or_else(|| anyhow::anyhow!("prefetch range overflow"))?;
-        let read = async {
-            self.cold
-                .get_range(&path, key.start..end)
-                .await
-                .map_err(io::Error::other)
+        Path::parse(&key.object)?;
+        let flight = self.shared.flight(&key)?;
+        let read_key = key.clone();
+        let read = |progress: Arc<super::shared_ranges::Progress>| async move {
+            super::stream::read_range_progress(
+                self.cold.as_ref(),
+                None,
+                &read_key.object,
+                read_key.start,
+                read_key.length,
+                Some(&progress),
+            )
+            .await
         };
         let (bytes, loaded) = tokio::select! {
             () = cancelled.cancelled() => return Ok(()),
-            result = self.shared.get_or_read(key.clone(), read) => result.map_err(|error| io::Error::new(error.kind(), error.to_string()))?,
+            result = self.shared.get_or_read(key.clone(), flight, read) => result.map_err(|error| io::Error::new(error.kind(), error.to_string()))?,
         };
         if bytes.len() as u64 != key.length || cancelled.is_cancelled() {
             return Ok(());

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
-use object_store::{path::Path, ObjectStore, ObjectStoreExt};
+use object_store::{path::Path, GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use opentelemetry::KeyValue;
 
 use crate::distributor::dedup::hot_events::Event;
@@ -39,9 +39,36 @@ async fn cold_range(
     key: &str,
     start: u64,
     end: u64,
+    progress: Option<&super::shared_ranges::Progress>,
 ) -> Result<Bytes, io::Error> {
     let started = std::time::Instant::now();
-    let result = store.get_range(&Path::from(key), start..end).await;
+    let result = async {
+        let response = store
+            .get_opts(
+                &Path::from(key),
+                GetOptions {
+                    range: Some(GetRange::Bounded(start..end)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mut body = response.into_stream();
+        let mut output = BytesMut::new();
+        while let Some(part) = body.next().await {
+            let part = part?;
+            if let Some(progress) = progress {
+                progress
+                    .append(&part)
+                    .map_err(|e| object_store::Error::Generic {
+                        store: "stream",
+                        source: Box::new(e),
+                    })?;
+            }
+            output.extend_from_slice(&part);
+        }
+        Ok::<Bytes, object_store::Error>(output.freeze())
+    }
+    .await;
     let bytes = match result {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -74,6 +101,17 @@ pub(super) async fn read_range(
     key: &str,
     start: u64,
     length: u64,
+) -> Result<Bytes, io::Error> {
+    read_range_progress(store, hot, key, start, length, None).await
+}
+
+pub(super) async fn read_range_progress(
+    store: &dyn ObjectStore,
+    hot: Option<HotRange<'_>>,
+    key: &str,
+    start: u64,
+    length: u64,
+    progress: Option<&super::shared_ranges::Progress>,
 ) -> Result<Bytes, io::Error> {
     let end = start
         .checked_add(length)
@@ -210,24 +248,27 @@ pub(super) async fn read_range(
                     }
                     if cursor < source_offset {
                         result.extend_from_slice(
-                            &cold_range(store, key, cursor, source_offset).await?,
+                            &cold_range(store, key, cursor, source_offset, progress).await?,
                         );
                     }
                     let begin = (item.entry.offset - hit.entry.offset) as usize;
                     let finish = begin + item.entry.length as usize;
+                    if let Some(progress) = progress {
+                        progress.append(&bytes[begin..finish])?;
+                    }
                     result.extend_from_slice(&bytes[begin..finish]);
                     cursor = source_offset + item.entry.length;
                 }
             }
             if cursor != start {
                 if cursor < end {
-                    result.extend_from_slice(&cold_range(store, key, cursor, end).await?);
+                    result.extend_from_slice(&cold_range(store, key, cursor, end, progress).await?);
                 }
                 return Ok(result.freeze());
             }
         }
     }
-    cold_range(store, key, start, end).await
+    cold_range(store, key, start, end, progress).await
 }
 
 pub fn body(plan: ArchivePlan, store: Arc<dyn ObjectStore>) -> Body {

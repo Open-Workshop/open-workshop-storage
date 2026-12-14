@@ -93,13 +93,53 @@ type Output =
     BoxFuture<'static, Result<(Bytes, Option<(Arc<BufferedRange>, usize, usize)>), io::Error>>;
 
 struct BufferedRange {
-    bytes: Bytes,
+    flight: Arc<super::shared_ranges::Progress>,
     key: super::shared_ranges::Key,
     shared: Arc<super::shared_ranges::SharedRanges>,
     emitted: Mutex<Vec<(usize, usize)>>,
     failed: AtomicBool,
-    events: Option<tokio::sync::mpsc::Sender<super::hot_events::Event>>,
+    promotion: Arc<Promotion>,
+    _fetch: AbortReadTask,
     _lease: Arc<OwnedSemaphorePermit>,
+}
+
+struct AbortReadTask(Option<tokio::task::JoinHandle<()>>);
+impl Drop for AbortReadTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+struct Promotion {
+    key: super::shared_ranges::Key,
+    events: Option<tokio::sync::mpsc::Sender<super::hot_events::Event>>,
+    received: AtomicBool,
+    consumed: AtomicBool,
+    published: AtomicBool,
+}
+impl Promotion {
+    fn publish_if_ready(&self) {
+        if self.received.load(Ordering::Acquire)
+            && self.consumed.load(Ordering::Acquire)
+            && !self.published.swap(true, Ordering::AcqRel)
+        {
+            if let Some(events) = &self.events {
+                let source = super::hot_pack::SourceRange {
+                    object_key: self.key.object.clone(),
+                    offset: self.key.start,
+                    length: self.key.length,
+                };
+                if events
+                    .try_send(super::hot_events::Event::Available(source))
+                    .is_err()
+                {
+                    super::observability::dropped("available");
+                }
+            }
+        }
+    }
 }
 
 impl BufferedRange {
@@ -122,24 +162,15 @@ impl Drop for BufferedRange {
                 end = stop;
             }
         }
-        if covered == self.bytes.len() && !self.failed.load(Ordering::Relaxed) {
-            if let Some(events) = &self.events {
-                let source = super::hot_pack::SourceRange {
-                    object_key: self.key.object.clone(),
-                    offset: self.key.start,
-                    length: self.key.length,
-                };
-                if events
-                    .try_send(super::hot_events::Event::Available(source))
-                    .is_err()
-                {
-                    super::observability::dropped("available");
-                }
-            }
+        if covered as u64 == self.key.length && !self.failed.load(Ordering::Relaxed) {
+            self.promotion.consumed.store(true, Ordering::Release);
+            self.promotion.publish_if_ready();
+            // All bytes were consumed: finish the bounded read and cache it.
+            self._fetch.0.take();
         }
         super::observability::lookahead_released(
-            self.bytes.len() as u64,
-            self.bytes.len().saturating_sub(covered) as u64,
+            self.key.length,
+            self.key.length.saturating_sub(covered as u64),
         );
     }
 }
@@ -349,49 +380,81 @@ fn make_window(
                 start: group.start,
                 length,
             };
-            let read = async {
-                if let Some(prefetch) = hot.as_ref().and_then(|context| context.prefetch.as_ref()) {
-                    if let Some(bytes) = prefetch.read(&key).await {
-                        return Ok(bytes);
+            let flight = shared.flight(&key).map_err(Arc::new)?;
+            let fetch_flight = flight.clone();
+            let fetch_key = key.clone();
+            let get_key = key.clone();
+            let fetch_shared = shared.clone();
+            let fetch_hot = hot.clone();
+            let fetch_guard = guard.clone();
+            let promotion = Arc::new(Promotion {
+                key: key.clone(),
+                events: hot.as_ref().and_then(|context| context.events.clone()),
+                received: AtomicBool::new(false),
+                consumed: AtomicBool::new(false),
+                published: AtomicBool::new(false),
+            });
+            let fetch_promotion = promotion.clone();
+            let fetch = AbortReadTask(Some(tokio::spawn(
+                async move {
+                    let _guard = fetch_guard;
+                    let _slot = _slot;
+                    let read = |progress: Arc<super::shared_ranges::Progress>| async move {
+                        if let Some(prefetch) = fetch_hot
+                            .as_ref()
+                            .and_then(|context| context.prefetch.as_ref())
+                        {
+                            if let Some(bytes) = prefetch.read(&fetch_key).await {
+                                return Ok(bytes);
+                            }
+                        }
+                        archive_stream::read_range_progress(
+                            store.as_ref(),
+                            fetch_hot.as_ref().map(|h| {
+                                (
+                                    h.store.as_ref(),
+                                    h.index.as_ref(),
+                                    h.events.as_ref(),
+                                    h.timeout,
+                                )
+                            }),
+                            &group.key,
+                            group.start,
+                            length,
+                            Some(&progress),
+                        )
+                        .await
+                    };
+                    let result = crate::shared::telemetry::operation(
+                        "Storage: read ahead archive range",
+                        vec![
+                            KeyValue::new(
+                                "ow.storage.read.range_bytes",
+                                i64::try_from(length).unwrap_or(i64::MAX),
+                            ),
+                            KeyValue::new("ow.storage.read.budget_wait_ms", budget_wait_ms),
+                            KeyValue::new("ow.storage.read.slot_wait_ms", slot_wait_ms),
+                        ],
+                        fetch_shared.get_or_read(get_key, fetch_flight, read),
+                    )
+                    .await;
+                    if let Ok((result, loaded)) = result {
+                        super::observability::lookahead_fetched(result.len() as u64, loaded);
+                        fetch_promotion.received.store(true, Ordering::Release);
+                        fetch_promotion.publish_if_ready();
                     }
                 }
-                archive_stream::read_range(
-                    store.as_ref(),
-                    hot.as_ref().map(|h| {
-                        (
-                            h.store.as_ref(),
-                            h.index.as_ref(),
-                            h.events.as_ref(),
-                            h.timeout,
-                        )
-                    }),
-                    &group.key,
-                    group.start,
-                    length,
-                )
-                .await
-            };
-            let (result, loaded) = crate::shared::telemetry::operation(
-                "Storage: read ahead archive range",
-                vec![
-                    KeyValue::new(
-                        "ow.storage.read.range_bytes",
-                        i64::try_from(length).unwrap_or(i64::MAX),
-                    ),
-                    KeyValue::new("ow.storage.read.budget_wait_ms", budget_wait_ms),
-                    KeyValue::new("ow.storage.read.slot_wait_ms", slot_wait_ms),
-                ],
-                shared.get_or_read(key.clone(), read),
-            )
-            .await?;
-            super::observability::lookahead_fetched(result.len() as u64, loaded);
+                .with_context(Context::current())
+                .instrument(tracing::Span::current()),
+            )));
             Ok(Arc::new(BufferedRange {
-                bytes: result,
+                flight,
                 key,
                 shared,
                 emitted: Mutex::new(Vec::new()),
                 failed: AtomicBool::new(false),
-                events: hot.as_ref().and_then(|context| context.events.clone()),
+                promotion,
+                _fetch: fetch,
                 _lease: guard,
             }))
         };
@@ -410,8 +473,60 @@ fn make_window(
             .shared(),
         );
     }
-    let mut outputs = Vec::with_capacity(segments.len());
+    // Keep the original grouping for S3, but expose each independently
+    // verifiable frame as soon as its bytes have arrived.
+    let mut pieces = Vec::with_capacity(segments.len());
     for (segment, assignment) in segments.into_iter().zip(assignments) {
+        match segment {
+            Segment::VerifiedRange {
+                key,
+                start,
+                frames,
+                output_start,
+                output_end,
+                ..
+            } => {
+                for mut frame in frames {
+                    let frame_start = frame.offset;
+                    let frame_end = frame_start
+                        .checked_add(u64::from(frame.length))
+                        .ok_or_else(|| io::Error::other("frame range overflow"))?;
+                    let first = output_start.max(frame_start);
+                    let last = output_end.min(frame_end);
+                    if first >= last {
+                        continue;
+                    }
+                    let at = start
+                        .checked_add(frame_start)
+                        .ok_or_else(|| io::Error::other("frame range overflow"))?;
+                    let mapped = match assignment {
+                        Some((index, offset)) => Some((
+                            index,
+                            offset
+                                .checked_add(frame_start)
+                                .ok_or_else(|| io::Error::other("frame assignment overflow"))?,
+                        )),
+                        None => None,
+                    };
+                    frame.offset = 0;
+                    pieces.push((
+                        Segment::VerifiedRange {
+                            key: key.clone(),
+                            start: at,
+                            length: u64::from(frame.length),
+                            frames: vec![frame],
+                            output_start: first - frame_start,
+                            output_end: last - frame_start,
+                        },
+                        mapped,
+                    ));
+                }
+            }
+            other => pieces.push((other, assignment)),
+        }
+    }
+    let mut outputs = Vec::with_capacity(pieces.len());
+    for (segment, assignment) in pieces {
         let (lease, policy) = (lease.clone(), policy.clone());
         let group = assignment.and_then(|(i, offset)| groups[i].clone().map(|g| (g, offset)));
         let output: Output = async move {
@@ -429,10 +544,8 @@ fn make_window(
                     let end = start
                         .checked_add(usize::try_from(length).map_err(io::Error::other)?)
                         .ok_or_else(|| io::Error::other("range overflow"))?;
-                    if end > group.bytes.len() {
-                        return Err(io::Error::other("invalid read assignment"));
-                    }
-                    Ok((group.bytes.slice(start..end), Some((group, start, end))))
+                    let bytes = group.flight.slice(start, end).await?;
+                    Ok((bytes, Some((group, start, end))))
                 }
                 Segment::VerifiedRange {
                     length,
@@ -450,10 +563,7 @@ fn make_window(
                     let end = start
                         .checked_add(usize::try_from(length).map_err(io::Error::other)?)
                         .ok_or_else(|| io::Error::other("range overflow"))?;
-                    if end > group.bytes.len() {
-                        return Err(io::Error::other("invalid read assignment"));
-                    }
-                    let bytes = group.bytes.slice(start..end);
+                    let bytes = group.flight.slice(start, end).await?;
                     let verified = crate::shared::telemetry::operation(
                         "Storage: verify archive chunks",
                         vec![KeyValue::new(

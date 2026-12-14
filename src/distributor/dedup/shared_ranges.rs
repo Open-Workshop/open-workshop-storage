@@ -1,14 +1,15 @@
 //! Bounded process-wide reuse and coalescing for identical immutable ranges.
 use std::{
+    collections::HashMap,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use moka::future::Cache;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -22,6 +23,102 @@ pub(super) struct Key {
 pub struct SharedRanges {
     cache: Cache<Key, Bytes>,
     prefetch: RwLock<Weak<super::prefetch_cache::PrefetchCache>>,
+    flights: Mutex<HashMap<Key, Weak<Progress>>>,
+}
+
+#[derive(Debug, Default)]
+struct ProgressState {
+    bytes: BytesMut,
+    done: bool,
+    error: Option<String>,
+}
+
+/// A bounded range being read. Subscribers can consume completed chunks while
+/// one shared upstream request is still receiving the rest of the range.
+#[derive(Debug)]
+pub(super) struct Progress {
+    state: Mutex<ProgressState>,
+    changed: tokio::sync::watch::Sender<u64>,
+    expected: usize,
+    invalidated: AtomicBool,
+}
+
+impl Progress {
+    fn new(expected: usize) -> Self {
+        let (changed, _) = tokio::sync::watch::channel(0);
+        Self {
+            state: Mutex::new(ProgressState::default()),
+            changed,
+            expected,
+            invalidated: AtomicBool::new(false),
+        }
+    }
+    fn notify(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    fn reset(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bytes.clear();
+        state.done = false;
+        state.error = None;
+        drop(state);
+        self.notify();
+    }
+    pub(super) fn append(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.invalidated.load(Ordering::Acquire) {
+            return Err(io::Error::other("invalidated S3 range"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.bytes.len().saturating_add(bytes.len()) > self.expected {
+            return Err(io::Error::other("S3 range exceeded expected length"));
+        }
+        state.bytes.extend_from_slice(bytes);
+        drop(state);
+        self.notify();
+        Ok(())
+    }
+    fn finish(&self, result: &Result<(Bytes, bool), Arc<io::Error>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok((bytes, _)) if bytes.len() == self.expected => {
+                state.bytes.clear();
+                state.bytes.extend_from_slice(bytes);
+                state.error = None;
+            }
+            Ok(_) => state.error = Some("incomplete S3 range".into()),
+            Err(error) => state.error = Some(error.to_string()),
+        }
+        state.done = true;
+        drop(state);
+        self.notify();
+    }
+    pub(super) async fn slice(&self, start: usize, end: usize) -> io::Result<Bytes> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            {
+                if self.invalidated.load(Ordering::Acquire) {
+                    return Err(io::Error::other("invalidated S3 range"));
+                }
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if end > self.expected || start > end {
+                    return Err(io::Error::other("invalid range slice"));
+                }
+                if let Some(error) = &state.error {
+                    return Err(io::Error::other(error.clone()));
+                }
+                if end <= state.bytes.len() {
+                    return Ok(Bytes::copy_from_slice(&state.bytes[start..end]));
+                }
+                if state.done {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete S3 range",
+                    ));
+                }
+            }
+            changed.changed().await.map_err(io::Error::other)?;
+        }
+    }
 }
 
 impl SharedRanges {
@@ -37,6 +134,7 @@ impl SharedRanges {
                 .time_to_idle(idle)
                 .build(),
             prefetch: RwLock::new(Weak::new()),
+            flights: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -53,6 +151,16 @@ impl SharedRanges {
     }
 
     pub(super) async fn invalidate(&self, key: &Key) {
+        let flight = self
+            .flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(Weak::upgrade);
+        if let Some(flight) = flight {
+            flight.invalidated.store(true, Ordering::Release);
+            flight.notify();
+        }
         self.cache.invalidate(key).await;
         let prefetch = self
             .prefetch
@@ -68,22 +176,45 @@ impl SharedRanges {
         self.cache.get(key).await
     }
 
-    pub(super) async fn get_or_read<F>(
+    pub(super) fn flight(&self, key: &Key) -> io::Result<Arc<Progress>> {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = flights.get(key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        flights.retain(|_, flight| flight.strong_count() != 0);
+        let flight = Arc::new(Progress::new(
+            usize::try_from(key.length).map_err(io::Error::other)?,
+        ));
+        flights.insert(key.clone(), Arc::downgrade(&flight));
+        Ok(flight)
+    }
+
+    pub(super) async fn get_or_read<F, Fut>(
         &self,
         key: Key,
+        flight: Arc<Progress>,
         read: F,
     ) -> Result<(Bytes, bool), Arc<io::Error>>
     where
-        F: std::future::Future<Output = Result<Bytes, io::Error>>,
+        F: FnOnce(Arc<Progress>) -> Fut,
+        Fut: std::future::Future<Output = Result<Bytes, io::Error>>,
     {
         let loaded = AtomicBool::new(false);
-        let bytes = self
+        let cache_key = key.clone();
+        let mut result = self
             .cache
             .try_get_with(key, async {
                 loaded.store(true, Ordering::Relaxed);
-                read.await
+                flight.reset();
+                read(flight.clone()).await
             })
-            .await?;
-        Ok((bytes, loaded.load(Ordering::Relaxed)))
+            .await
+            .map(|bytes| (bytes, loaded.load(Ordering::Relaxed)));
+        if flight.invalidated.load(Ordering::Acquire) {
+            self.cache.invalidate(&cache_key).await;
+            result = Err(Arc::new(io::Error::other("invalidated S3 range")));
+        }
+        flight.finish(&result);
+        result
     }
 }

@@ -5,6 +5,335 @@ use http_body_util::BodyExt;
 use object_store::{memory::InMemory, path::Path, *};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// A cold object streams its first half and stalls until the test permits the rest.
+#[derive(Debug, Default)]
+struct SlowBodyStore {
+    inner: InMemory,
+    reads: AtomicUsize,
+    split: AtomicUsize,
+    release: Arc<tokio::sync::Notify>,
+}
+impl std::fmt::Display for SlowBodyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "slow-body-store")
+    }
+}
+#[async_trait]
+impl ObjectStore for SlowBodyStore {
+    async fn put_opts(
+        &self,
+        p: &Path,
+        v: PutPayload,
+        o: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(p, v, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &Path,
+        o: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.get_opts(p, o).await?;
+        let meta = result.meta.clone();
+        let range = result.range.clone();
+        let attributes = result.attributes.clone();
+        let bytes = result.bytes().await?;
+        let split = self.split.load(Ordering::SeqCst).max(2).min(bytes.len());
+        let first = bytes.slice(..split);
+        let rest = bytes.slice(split..);
+        let release = self.release.clone();
+        let body = futures_util::stream::once(async move { Ok(first) }).chain(
+            futures_util::stream::once(async move {
+                release.notified().await;
+                Ok(rest)
+            }),
+        );
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(body)),
+            meta,
+            range,
+            attributes,
+        })
+    }
+    fn delete_stream(
+        &self,
+        p: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(p)
+    }
+    fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+#[tokio::test]
+async fn verifies_and_sends_first_frame_before_next_frame_arrives() {
+    use super::super::plan::VerifiedFrame;
+    use crate::shared::dedup_format::ChunkId;
+    use sha2::{Digest, Sha256};
+    let first = b"first checked chunk";
+    let second = b"second checked chunk";
+    let a = zstd::bulk::compress(first, 1).unwrap();
+    let b = zstd::bulk::compress(second, 1).unwrap();
+    let store = Arc::new(SlowBodyStore::default());
+    store.split.store(a.len(), Ordering::SeqCst);
+    let combined = [a.as_slice(), b.as_slice()].concat();
+    store
+        .inner
+        .put(&Path::from("pack"), combined.clone().into())
+        .await
+        .unwrap();
+    let segment = Segment::VerifiedRange {
+        key: "pack".into(),
+        start: 0,
+        length: combined.len() as u64,
+        frames: vec![
+            VerifiedFrame {
+                id: ChunkId(Sha256::digest(first).into()),
+                plain_size: first.len() as u32,
+                offset: 0,
+                length: a.len() as u32,
+            },
+            VerifiedFrame {
+                id: ChunkId(Sha256::digest(second).into()),
+                plain_size: second.len() as u32,
+                offset: a.len() as u64,
+                length: b.len() as u32,
+            },
+        ],
+        output_start: 0,
+        output_end: combined.len() as u64,
+    };
+    let plan = ArchivePlan {
+        segments: vec![segment],
+        compressed_bytes: combined.len() as u64,
+        unpacked_bytes: 0,
+    };
+    let mut response = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(100, 1).unwrap()),
+        settings(1024),
+    );
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), response.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(frame, a);
+    store.release.notify_one();
+    assert_eq!(response.collect().await.unwrap().to_bytes(), b);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn corrupt_early_frame_is_not_delivered_or_left_in_shared_cache() {
+    use super::super::plan::VerifiedFrame;
+    use crate::shared::dedup_format::ChunkId;
+    let raw = b"checked chunk";
+    let a = zstd::bulk::compress(raw, 1).unwrap();
+    let b = zstd::bulk::compress(b"later", 1).unwrap();
+    let store = Arc::new(SlowBodyStore::default());
+    store.split.store(a.len(), Ordering::SeqCst);
+    let combined = [a.as_slice(), b.as_slice()].concat();
+    store
+        .inner
+        .put(&Path::from("pack"), combined.clone().into())
+        .await
+        .unwrap();
+    let segment = Segment::VerifiedRange {
+        key: "pack".into(),
+        start: 0,
+        length: combined.len() as u64,
+        frames: vec![
+            VerifiedFrame {
+                id: ChunkId([9; 32]),
+                plain_size: raw.len() as u32,
+                offset: 0,
+                length: a.len() as u32,
+            },
+            VerifiedFrame {
+                id: ChunkId([0; 32]),
+                plain_size: 5,
+                offset: a.len() as u64,
+                length: b.len() as u32,
+            },
+        ],
+        output_start: 0,
+        output_end: combined.len() as u64,
+    };
+    let plan = ArchivePlan {
+        segments: vec![segment],
+        compressed_bytes: combined.len() as u64,
+        unpacked_bytes: 0,
+    };
+    let config = settings(1024);
+    let key = super::super::shared_ranges::Key {
+        object: "pack".into(),
+        start: 0,
+        length: combined.len() as u64,
+    };
+    let flight = config.shared.flight(&key).unwrap();
+    let prefetch_shared = config.shared.clone();
+    let prefetch_key = key.clone();
+    let prefetch_flight = flight.clone();
+    let prefetch_store = store.clone();
+    let prefetch = tokio::spawn(async move {
+        prefetch_shared
+            .get_or_read(
+                prefetch_key.clone(),
+                prefetch_flight,
+                |progress| async move {
+                    super::super::stream::read_range_progress(
+                        prefetch_store.as_ref(),
+                        None,
+                        &prefetch_key.object,
+                        0,
+                        prefetch_key.length,
+                        Some(&progress),
+                    )
+                    .await
+                },
+            )
+            .await
+    });
+    flight.slice(0, a.len()).await.unwrap();
+    let mut response = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(100, 1).unwrap()),
+        config.clone(),
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), response.frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "a failed integrity check must not emit the frame"
+    );
+    drop(response);
+    store.release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), prefetch)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(config.shared.get_cached(&key).await.is_none());
+}
+
+#[tokio::test]
+async fn sends_complete_chunks_while_the_remaining_range_is_still_downloading() {
+    let store = Arc::new(SlowBodyStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcd").into())
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 2), piece(2, 2)],
+        compressed_bytes: 4,
+        unpacked_bytes: 0,
+    };
+    let mut response = body(
+        plan,
+        store.clone(),
+        None,
+        None,
+        Arc::new(IntegrityPolicy::new(0, 1).unwrap()),
+        settings(16),
+    );
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(1), response.frame())
+        .await
+        .expect("a completed first chunk must not wait for the rest of the S3 response")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&frame[..], b"ab");
+    store.release.notify_one();
+    assert_eq!(&response.collect().await.unwrap().to_bytes()[..], b"cd");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn other_download_continues_when_the_first_subscriber_disconnects() {
+    let store = Arc::new(SlowBodyStore::default());
+    store
+        .inner
+        .put(&Path::from("pack"), Bytes::from_static(b"abcd").into())
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        segments: vec![piece(0, 2), piece(2, 2)],
+        compressed_bytes: 4,
+        unpacked_bytes: 0,
+    };
+    let config = settings(16);
+    let policy = Arc::new(IntegrityPolicy::new(0, 1).unwrap());
+    let mut first = body(
+        plan.clone(),
+        store.clone(),
+        None,
+        None,
+        policy.clone(),
+        config.clone(),
+    );
+    let first_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), first.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&first_bytes[..], b"ab");
+    let mut second = body(plan, store.clone(), None, None, policy, config);
+    let second_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), second.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&second_bytes[..], b"ab");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    drop(first);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while store.reads.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("another subscriber must retry after the first owner disconnects");
+    store.release.notify_one();
+    assert_eq!(
+        &tokio::time::timeout(std::time::Duration::from_secs(2), second.collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes()[..],
+        b"cd"
+    );
+}
+
 #[derive(Debug, Default)]
 struct CountStore {
     inner: InMemory,
