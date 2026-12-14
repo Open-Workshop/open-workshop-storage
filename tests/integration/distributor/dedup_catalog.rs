@@ -201,6 +201,26 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         .bind(key.as_bytes())
         .execute(&db)
         .await?;
+    // Give the backfill multiple real manifests sharing the same chunks, so
+    // its concurrent workers contend on realistic reference data.
+    let mut extra_keys = Vec::new();
+    let unique_chunks: std::collections::HashSet<_> = manifest
+        .files
+        .iter()
+        .flat_map(|file| file.content.chunks.iter().map(|chunk| chunk.id))
+        .collect();
+    for _ in 0..3 {
+        let extra = format!("archive/mods/42/{}.zip", uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO ow_dedup_archives (object_key,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes) SELECT ?,source_sha256,manifest,attributes,source_bytes,logical_bytes,file_count,chunk_occurrences,distinct_chunks,new_chunks,new_plain_bytes,new_stored_bytes FROM ow_dedup_archives WHERE object_key=?")
+            .bind(extra.as_bytes()).bind(key.as_bytes()).execute(&db).await?;
+        extra_keys.push(extra);
+    }
+    for id in &unique_chunks {
+        sqlx::query("UPDATE ow_dedup_chunks SET reference_count=reference_count+3 WHERE digest=?")
+            .bind(id.0.as_slice())
+            .execute(&db)
+            .await?;
+    }
     let backfill = || async {
         tokio::process::Command::new(env!("CARGO_BIN_EXE_archive_layout_backfill"))
             .env("OW_DISTRIBUTOR_DATABASE_URL", &url)
@@ -219,6 +239,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             .env("OW_DISTRIBUTOR_MANIFEST_HEARTBEAT_SECONDS", "5")
             .env("OW_DISTRIBUTOR_MANIFEST_IDLE_SECONDS", "60")
             .env("OW_LAYOUT_BACKFILL_BATCH", "10")
+            .env("OW_LAYOUT_BACKFILL_CONCURRENCY", "4")
             .env("OW_LAYOUT_BACKFILL_PAUSE_MS", "0")
             .env("OW_LAYOUT_BACKFILL_MAX_ITEMS", "0")
             .env("OW_LAYOUT_BACKFILL_LOG_EVERY", "1")
@@ -231,7 +252,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    assert!(String::from_utf8_lossy(&first.stderr).contains("finished indexed=1"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("finished indexed=4"));
     let second = backfill().await?;
     assert!(
         second.status.success(),
@@ -239,6 +260,24 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         String::from_utf8_lossy(&second.stderr)
     );
     assert!(String::from_utf8_lossy(&second.stderr).contains("finished indexed=0"));
+    for extra in &extra_keys {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archive_layout WHERE object_key=?")
+                .bind(extra.as_bytes())
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 1, "every concurrent archive must be prepared");
+        sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
+            .bind(extra.as_bytes())
+            .execute(&db)
+            .await?;
+    }
+    for id in &unique_chunks {
+        sqlx::query("UPDATE ow_dedup_chunks SET reference_count=reference_count-3 WHERE digest=?")
+            .bind(id.0.as_slice())
+            .execute(&db)
+            .await?;
+    }
     let remaining_leases: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_manifest_readers WHERE object_key=?")
             .bind(key.as_bytes())

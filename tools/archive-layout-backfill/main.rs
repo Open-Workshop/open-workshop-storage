@@ -4,6 +4,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
+use futures_util::{stream, StreamExt};
 use open_workshop_storage::{
     distributor::dedup::{catalog::Catalog, manifest_lease::ManifestLease},
     shared::{
@@ -125,11 +126,13 @@ async fn main() -> Result<()> {
         max_manifest_bytes: number("OW_LAYOUT_BACKFILL_MAX_MANIFEST_BYTES")?,
     };
     let batch: u32 = number("OW_LAYOUT_BACKFILL_BATCH")?;
+    let concurrency: usize = number("OW_LAYOUT_BACKFILL_CONCURRENCY")?;
     let delay: u64 = number("OW_LAYOUT_BACKFILL_PAUSE_MS")?;
     let max_items: u64 = number("OW_LAYOUT_BACKFILL_MAX_ITEMS")?;
     let log_every: u64 = number("OW_LAYOUT_BACKFILL_LOG_EVERY")?;
     anyhow::ensure!(
         (1..=1000).contains(&batch)
+            && (1..=8).contains(&concurrency)
             && delay <= 60_000
             && log_every > 0
             && (1..=64 * 1024 * 1024).contains(&config.max_manifest_bytes),
@@ -146,21 +149,53 @@ async fn main() -> Result<()> {
     let catalog =
         Arc::new(Catalog::connect(&url, &database, &endpoint, &identity, &region, lookup).await?);
     let pool = MySqlPoolOptions::new()
-        .max_connections(2)
+        .max_connections(u32::try_from(concurrency + 1)?)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                // Avoid InnoDB gap-lock deadlocks when several distinct archives
+                // insert their first checkpoint into the same index page.
+                sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&url)
         .await?;
     let (mut indexed, mut skipped, mut failed) = (0u64, 0u64, 0u64);
     let started = std::time::Instant::now();
     let mut after = Vec::new();
     loop {
-        let keys = pending(&pool, &after, batch).await?;
+        let mut keys = pending(&pool, &after, batch).await?;
+        if max_items != 0 {
+            let remaining = max_items.saturating_sub(indexed + skipped + failed);
+            keys.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
+        }
         if keys.is_empty() {
             break;
         }
-        for key in keys {
-            after = key.clone();
-            let key = String::from_utf8(key)?;
-            match build_one(&pool, &catalog, &key, &config).await {
+        after = keys
+            .last()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("empty batch"))?;
+        let work = stream::iter(keys).map(|key| {
+            let pool = &pool;
+            let catalog = &catalog;
+            let config = &config;
+            async move {
+                if delay != 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                let result = match String::from_utf8(key) {
+                    Ok(key) => (key.clone(), build_one(pool, catalog, &key, config).await),
+                    Err(error) => ("<invalid key>".to_owned(), Err(error.into())),
+                };
+                result
+            }
+        });
+        let mut results = work.buffer_unordered(concurrency);
+        while let Some((key, result)) = results.next().await {
+            match result {
                 Ok(true) => indexed += 1,
                 Ok(false) => skipped += 1,
                 Err(error) => {
@@ -172,17 +207,12 @@ async fn main() -> Result<()> {
             if processed.is_multiple_of(log_every) {
                 eprintln!("processed={processed} indexed={indexed} skipped={skipped} failed={failed} elapsed_seconds={:.1}", started.elapsed().as_secs_f64());
             }
-            if max_items != 0 && processed >= max_items {
-                break;
-            }
-            if delay != 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
         }
         if max_items != 0 && indexed + skipped + failed >= max_items {
             break;
         }
     }
+
     eprintln!(
         "finished indexed={indexed} skipped={skipped} failed={failed} elapsed_seconds={:.1}",
         started.elapsed().as_secs_f64()
