@@ -77,7 +77,9 @@ impl Popularity {
         .fetch_one(&mut *tx)
         .await?;
         if count > self.max_candidates {
-            sqlx::query("DELETE FROM ow_hot_cache_popularity WHERE cache_id=? ORDER BY last_seen ASC LIMIT ?")
+            // MySQL may otherwise scan the primary key and sort all candidates.
+            // This index begins with cache_id and then orders by last_seen.
+            sqlx::query("DELETE /*+ INDEX(ow_hot_cache_popularity expiry) */ FROM ow_hot_cache_popularity WHERE cache_id=? ORDER BY last_seen ASC LIMIT ?")
                 .bind(self.cache_id.as_bytes().as_slice()).bind(count - self.max_candidates).execute(&mut *tx).await?;
         }
         let mut select = QueryBuilder::<MySql>::new("SELECT source_key,source_offset,source_length FROM ow_hot_cache_popularity WHERE cache_id=");

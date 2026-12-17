@@ -57,7 +57,14 @@ async fn demand_survives_restart_and_stays_within_its_database_limit() -> anyhow
             .await?,
         vec![source.clone()]
     );
-    after_restart.observe_many(&[other, third]).await?;
+    // Make the eviction order independent of the database clock resolution.
+    sqlx::query("UPDATE ow_hot_cache_popularity SET last_seen=last_seen - INTERVAL 10 SECOND WHERE cache_id=?")
+        .bind(id.as_bytes().as_slice())
+        .execute(&pool)
+        .await?;
+    after_restart
+        .observe_many(&[other.clone(), third.clone()])
+        .await?;
     let count: u64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS UNSIGNED) FROM ow_hot_cache_popularity WHERE cache_id=?",
     )
@@ -65,6 +72,16 @@ async fn demand_survives_restart_and_stays_within_its_database_limit() -> anyhow
     .fetch_one(&pool)
     .await?;
     assert_eq!(count, 2);
+    let remaining: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT source_key FROM ow_hot_cache_popularity WHERE cache_id=? ORDER BY source_key",
+    )
+    .bind(id.as_bytes().as_slice())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        remaining,
+        vec![other.object_key.into_bytes(), third.object_key.into_bytes()]
+    );
     let contained = SourceRange {
         object_key: "pack/shared".into(),
         offset: 0,
