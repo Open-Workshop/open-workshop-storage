@@ -505,7 +505,12 @@ pub(super) fn router(api: HotPublic) -> Router {
         .layer(axum::middleware::from_fn(
             crate::shared::web::cors_middleware,
         ));
-    let manager = Router::new().route("/transfer/abandon", post(abandon));
+    let manager = Router::new()
+        .route(
+            "/healthz",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/transfer/abandon", post(abandon));
     browser.merge(manager).with_state(api)
 }
 

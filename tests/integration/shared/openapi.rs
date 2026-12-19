@@ -73,6 +73,7 @@ async fn loader_swagger_ui_and_openapi_are_exposed() {
     let openapi =
         json_from_response(call(&app, Method::GET, "/openapi.json", Body::empty()).await).await;
     let paths = openapi["paths"].as_object().expect("paths object");
+    assert!(paths.contains_key("/healthz"));
     assert!(!paths.contains_key("/upload"));
     assert!(!paths.contains_key("/delete"));
     assert!(!paths.contains_key("/transfer/start"));

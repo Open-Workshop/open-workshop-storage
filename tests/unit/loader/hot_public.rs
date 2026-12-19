@@ -110,6 +110,13 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     let app = router(public.clone());
     assert_eq!(
         app.clone()
+            .oneshot(Request::get("/healthz").body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
             .oneshot(Request::get("/jobs").body(Body::empty())?)
             .await?
             .status(),

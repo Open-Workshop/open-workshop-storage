@@ -206,6 +206,7 @@ struct DistributorApiDoc;
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(
+        healthz_doc,
         transfer_prepare_doc,
         transfer_upload_doc,
         transfer_ws_doc,
