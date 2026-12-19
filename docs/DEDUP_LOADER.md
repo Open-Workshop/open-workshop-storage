@@ -153,8 +153,10 @@ validates its management token. For archives it binds the destination and
 replacement mode to the signed upload's saved claims and queues one stable
 move ID. It returns 202 while that move is queued/running, 200 with the recorded
 result after commit, and 409 on conflict. Manager must retry 202 and ambiguous
-transport failures without marking the upload failed. `final_bytes` is the
-original ZIP size, not the generated tar.zst size. This route must only be
+transport failures without marking the upload failed. Archive responses contain
+`direct_bytes` (exact tar.zst HTTP body length), `torrent_bytes` (sum of stored
+sizes of distinct manifest chunks), and `unpacked_bytes` (original logical bytes).
+Whole-file responses retain `final_bytes`. This route must only be
 reachable by the trusted Manager, separately from the public upload route.
 
 `OW_DEDUP_INCOMING_LIMIT_BYTES` opts into a bounded private receiving area

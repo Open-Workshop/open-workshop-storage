@@ -342,6 +342,30 @@ impl Layout {
     }
 }
 
+/// Compressed payload bytes required to download each distinct chunk once.
+pub fn torrent_bytes(
+    manifest: &ArchiveManifest,
+    chunks: &HashMap<ChunkId, ChunkSize>,
+) -> Result<u64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for chunk in manifest.files.iter().flat_map(|file| &file.content.chunks) {
+        if seen.insert(chunk.id) {
+            let size = chunks
+                .get(&chunk.id)
+                .ok_or_else(|| anyhow!("missing chunk"))?;
+            ensure!(
+                size.plain == chunk.plain_size && size.stored > 0,
+                "invalid chunk size"
+            );
+            total = total
+                .checked_add(u64::from(size.stored))
+                .ok_or_else(|| anyhow!("torrent length overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
 /// Build once when a manifest is committed or migrated. This needs the stored
 /// sizes but persists neither the pack names nor individual block locations.
 pub fn build(

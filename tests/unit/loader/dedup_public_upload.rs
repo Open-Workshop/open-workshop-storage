@@ -446,7 +446,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
         .execute(&db)
         .await?;
     sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(&movement)
-        .bind(serde_json::json!({"operation":"move_archive","object_key":"archive/mods/42/main.zip","source_bytes":3,"logical_bytes":9}).to_string()).execute(&db).await?;
+        .bind(serde_json::json!({"operation":"move_archive","object_key":"archive/mods/42/main.zip","source_bytes":3,"direct_bytes":20,"torrent_bytes":5,"logical_bytes":9}).to_string()).execute(&db).await?;
     let moved = app
         .clone()
         .oneshot(do_move("manage-secret", "mods/42/main.zip"))
@@ -454,7 +454,8 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(moved.status(), StatusCode::OK);
     let moved: serde_json::Value =
         serde_json::from_slice(&to_bytes(moved.into_body(), 4096).await?)?;
-    assert_eq!(moved["final_bytes"], 3);
+    assert_eq!(moved["direct_bytes"], 20);
+    assert_eq!(moved["torrent_bytes"], 5);
     assert_eq!(moved["unpacked_bytes"], 9);
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(&movement)

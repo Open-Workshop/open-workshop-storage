@@ -142,6 +142,9 @@ async fn commit_reserved_archive(
         if old.source_sha256.as_slice() != source_sha256 {
             anyhow::bail!("object key already exists with a different source");
         }
+        let (direct_bytes, torrent_bytes): (u64, u64) = sqlx::query_as(
+            "SELECT total_bytes,torrent_bytes FROM ow_dedup_archive_layout WHERE object_key=? AND torrent_bytes IS NOT NULL"
+        ).bind(job.object_key.as_bytes()).fetch_one(&mut *worker.connection).await?;
         worker
             .finish_with_result(
                 &job.id,
@@ -149,7 +152,7 @@ async fn commit_reserved_archive(
                 &serde_json::json!({
                     "version": 1, "kind": "archive", "operation": "ingest",
                 "object_key": job.object_key, "source_bytes": old.source_bytes,
-                "logical_bytes": old.logical_bytes, "file_count": old.file_count, "already_present": true
+                "logical_bytes": old.logical_bytes, "direct_bytes": direct_bytes, "torrent_bytes": torrent_bytes, "file_count": old.file_count, "already_present": true
                 }),
             )
             .await?;
@@ -355,6 +358,7 @@ async fn commit_reserved_archive(
         crate::shared::dedup_layout_store::prepare(
             &layout_blob,
             &layout,
+            crate::shared::dedup_response_layout::torrent_bytes(&layout_manifest, &response_sizes)?,
             layout_settings.max_bytes,
             layout_settings.max_checkpoints,
         )
@@ -459,7 +463,7 @@ async fn commit_reserved_archive(
         &serde_json::json!({
             "version": 1, "kind": "archive", "operation": job.operation,
             "object_key": job.object_key, "source_bytes": source_bytes,
-            "logical_bytes": logical, "file_count": manifest.files.len() + manifest.symlinks.len(),
+            "logical_bytes": logical, "direct_bytes": layout.direct_bytes(), "torrent_bytes": layout.torrent_bytes(), "file_count": manifest.files.len() + manifest.symlinks.len(),
             "already_present": false
         }),
     )

@@ -227,9 +227,22 @@ async fn move_archive(
             Ok(Some(result))
                 if result["operation"] == "move_archive" && result["object_key"] == destination =>
             {
-                // This is the original ZIP size, not the generated tar.zst size.
-                match (result["source_bytes"].as_u64(), result["logical_bytes"].as_u64()) {
-                    (Some(size), Some(unpacked)) => (StatusCode::OK, Json(serde_json::json!({"job_id":form.job_id,"final_path":destination,"final_bytes":size,"unpacked_bytes":unpacked}))).into_response(),
+                match (
+                    result["direct_bytes"].as_u64(),
+                    result["torrent_bytes"].as_u64(),
+                    result["logical_bytes"].as_u64(),
+                ) {
+                    (Some(direct), Some(torrent), Some(unpacked)) => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "job_id": form.job_id,
+                            "final_path": destination,
+                            "direct_bytes": direct,
+                            "torrent_bytes": torrent,
+                            "unpacked_bytes": unpacked
+                        })),
+                    )
+                        .into_response(),
                     _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 }
             }

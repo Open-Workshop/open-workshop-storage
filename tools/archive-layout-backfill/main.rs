@@ -32,7 +32,7 @@ async fn pending(pool: &MySqlPool, after: &[u8], batch: u32) -> Result<Vec<Vec<u
     Ok(sqlx::query_scalar(
         "SELECT a.object_key FROM ow_dedup_archives a FORCE INDEX (PRIMARY) \
          LEFT JOIN ow_dedup_archive_layout l FORCE INDEX (PRIMARY) ON l.object_key=a.object_key \
-         WHERE a.object_key>? AND (l.object_key IS NULL OR l.format_revision<>? OR l.zstd_version<>?) \
+         WHERE a.object_key>? AND (l.object_key IS NULL OR l.format_revision<>? OR l.zstd_version<>? OR l.torrent_bytes IS NULL) \
          ORDER BY a.object_key LIMIT ?",
     ).bind(after).bind(dedup_response_layout::FORMAT_REVISION).bind(dedup_response_layout::zstd_version()).bind(batch).fetch_all(pool).await?)
 }
@@ -75,7 +75,7 @@ async fn build_one(
         anyhow::ensure!(manifest == resolved.manifest, "manifest changed during migration");
         let sizes: HashMap<_, _> = resolved.chunks.into_iter().map(|(id, chunk)| (id, ChunkSize { plain: chunk.plain_size, stored: chunk.location.stored_size })).collect();
         let layout = dedup_response_layout::build(&manifest, &sizes, settings.checkpoint_interval, settings.max_checkpoints, settings.max_range_bytes)?;
-        dedup_layout_store::prepare(&blob, &layout, settings.max_bytes, settings.max_checkpoints)
+        dedup_layout_store::prepare(&blob, &layout, dedup_response_layout::torrent_bytes(&manifest, &sizes)?, settings.max_bytes, settings.max_checkpoints)
     });
     let prepared = guard.while_valid(build).await???;
     guard.progress();
@@ -87,9 +87,12 @@ async fn build_one(
         .bind(key.as_bytes()).fetch_one(&mut *tx).await?;
     if exists == 0 {
         dedup_layout_store::insert(&mut tx, key, &prepared).await?;
+    } else {
+        sqlx::query("UPDATE ow_dedup_archive_layout SET torrent_bytes=? WHERE object_key=? AND torrent_bytes IS NULL")
+            .bind(prepared.torrent_bytes()).bind(key.as_bytes()).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    Ok(exists == 0)
+    Ok(true)
     }.await;
     let release = guard.finish().await;
     match (result, release) {

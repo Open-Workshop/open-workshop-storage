@@ -374,6 +374,7 @@ async fn commit_reserved_batch(
                 crate::shared::dedup_layout_store::prepare(
                     &blob,
                     &layout,
+                    crate::shared::dedup_response_layout::torrent_bytes(&manifest, &sizes)?,
                     settings.max_bytes,
                     settings.max_checkpoints,
                 )
@@ -464,6 +465,7 @@ async fn commit_reserved_batch(
                 "version": 1, "kind": "archive", "operation": "ingest",
                 "object_key": item.job.object_key, "source_bytes": item.source_bytes,
                 "logical_bytes": stats.logical,
+                "direct_bytes": layout.direct_bytes(), "torrent_bytes": layout.torrent_bytes(),
                 "file_count": item.manifest.files.len() + item.manifest.symlinks.len(),
                 "already_present": false
             }),

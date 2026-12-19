@@ -281,7 +281,9 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                     mod = await session.get(catalog.Mod, mod_id)
                     if job.status == "completed":
                         self.assertEqual(mod.condition, 0)
-                        self.assertGreater(mod.size, 0)
+                        self.assertGreater(mod.size_direct, 0)
+                        self.assertGreater(mod.size_torrent, 0)
+                        self.assertLessEqual(mod.size_torrent, mod.size_direct)
                         self.assertEqual(mod.size_unpacked, len(source_bytes))
                         break
                     self.assertNotEqual(job.status, "failed")

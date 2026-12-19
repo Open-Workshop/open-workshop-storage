@@ -148,6 +148,10 @@ fn sparse_checkpoints_reconstruct_exact_existing_stream_at_every_offset() {
     assert!(Layout::decode(&encoded[..encoded.len() - 1], 1024 * 1024, 100).is_err());
     assert!(Layout::decode(&encoded, 1024 * 1024, 1).is_err());
     assert_eq!(layout.total, expected.len() as u64);
+    assert_eq!(
+        torrent_bytes(&manifest, &sizes(&chunks)).unwrap(),
+        pack.len() as u64
+    );
     for offset in 0..expected.len() {
         let cp = layout.checkpoint_for(offset as u64).unwrap();
         let tail = bytes_from_sequence(Sequence::new(&manifest, cp.cursor), &chunks, &pack);

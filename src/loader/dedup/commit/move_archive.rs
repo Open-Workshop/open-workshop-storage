@@ -71,6 +71,9 @@ async fn commit_reserved_archive_move(
     let source_bytes: u64 = source.try_get("source_bytes")?;
     let logical_bytes: u64 = source.try_get("logical_bytes")?;
     let file_count: u64 = source.try_get("file_count")?;
+    let (direct_bytes, torrent_bytes): (u64, u64) = sqlx::query_as(
+        "SELECT total_bytes,torrent_bytes FROM ow_dedup_archive_layout WHERE object_key=? AND torrent_bytes IS NOT NULL"
+    ).bind(job.source.as_bytes()).fetch_one(&mut *tx).await?;
     let whole: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
         .bind(job.object_key.as_bytes())
         .fetch_one(&mut *tx)
@@ -106,7 +109,7 @@ async fn commit_reserved_archive_move(
     if copied != 1 {
         anyhow::bail!("prepared archive changed");
     }
-    sqlx::query("INSERT INTO ow_dedup_archive_layout (object_key,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,checkpoints,checkpoints_sha256) SELECT ?,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,checkpoints,checkpoints_sha256 FROM ow_dedup_archive_layout WHERE object_key=?")
+    sqlx::query("INSERT INTO ow_dedup_archive_layout (object_key,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,torrent_bytes,checkpoints,checkpoints_sha256) SELECT ?,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,torrent_bytes,checkpoints,checkpoints_sha256 FROM ow_dedup_archive_layout WHERE object_key=?")
         .bind(job.object_key.as_bytes()).bind(job.source.as_bytes()).execute(&mut *tx).await?;
     for table in [
         "ow_dedup_ingest_metrics",
@@ -137,6 +140,7 @@ async fn commit_reserved_archive_move(
             "version": 1, "kind": "archive", "operation": "move_archive",
             "object_key": job.object_key, "source_object_key": job.source,
             "source_bytes": source_bytes, "logical_bytes": logical_bytes,
+            "direct_bytes": direct_bytes, "torrent_bytes": torrent_bytes,
             "file_count": file_count, "replaced": replace
         }),
     )

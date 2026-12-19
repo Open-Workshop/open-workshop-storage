@@ -398,13 +398,22 @@ impl Queue {
             "CREATE TABLE IF NOT EXISTS ow_dedup_archive_layout (\
             object_key VARBINARY(512) PRIMARY KEY, manifest_sha256 BINARY(32) NOT NULL,\
             format_revision INT UNSIGNED NOT NULL, zstd_version INT UNSIGNED NOT NULL,\
-            representation_id BINARY(16) NOT NULL, total_bytes BIGINT UNSIGNED NOT NULL,\
+            representation_id BINARY(16) NOT NULL, total_bytes BIGINT UNSIGNED NOT NULL, torrent_bytes BIGINT UNSIGNED NULL,\
             checkpoints MEDIUMBLOB NOT NULL, checkpoints_sha256 BINARY(32) NOT NULL,\
             FOREIGN KEY (object_key) REFERENCES ow_dedup_archives(object_key) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
         .await?;
+        let torrent_column: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_archive_layout' AND column_name='torrent_bytes'")
+            .fetch_one(&pool).await?;
+        if torrent_column == 0 {
+            sqlx::query(
+                "ALTER TABLE ow_dedup_archive_layout ADD COLUMN torrent_bytes BIGINT UNSIGNED NULL",
+            )
+            .execute(&pool)
+            .await?;
+        }
         // Whole resources use immutable S3 objects; metadata and the current
         // logical-key mapping remain in MySQL. Retired versions are retained
         // until a separate reader-safe reclamation protocol exists.

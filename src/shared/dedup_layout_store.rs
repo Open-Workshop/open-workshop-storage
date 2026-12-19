@@ -20,12 +20,14 @@ pub struct PreparedLayout {
     checkpoints_sha256: [u8; 32],
     representation_id: uuid::Uuid,
     total: u64,
+    torrent: u64,
 }
 
 /// Called in bounded blocking work before the short publishing transaction.
 pub fn prepare(
     manifest: &[u8],
     layout: &Layout,
+    torrent_bytes: u64,
     max_bytes: usize,
     max_checkpoints: usize,
 ) -> Result<PreparedLayout> {
@@ -36,7 +38,17 @@ pub fn prepare(
         checkpoints,
         representation_id: uuid::Uuid::new_v4(),
         total: layout.total,
+        torrent: torrent_bytes,
     })
+}
+
+impl PreparedLayout {
+    pub fn direct_bytes(&self) -> u64 {
+        self.total
+    }
+    pub fn torrent_bytes(&self) -> u64 {
+        self.torrent
+    }
 }
 
 /// Store with the manifest in one transaction. Replacing the archive deletes
@@ -46,10 +58,10 @@ pub async fn insert(
     key: &str,
     prepared: &PreparedLayout,
 ) -> Result<()> {
-    let inserted = sqlx::query("INSERT INTO ow_dedup_archive_layout (object_key,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,checkpoints,checkpoints_sha256) SELECT object_key,?,?,?,?,?,?,? FROM ow_dedup_archives WHERE object_key=? AND UNHEX(SHA2(manifest,256))=?")
+    let inserted = sqlx::query("INSERT INTO ow_dedup_archive_layout (object_key,manifest_sha256,format_revision,zstd_version,representation_id,total_bytes,torrent_bytes,checkpoints,checkpoints_sha256) SELECT object_key,?,?,?,?,?,?,?,? FROM ow_dedup_archives WHERE object_key=? AND UNHEX(SHA2(manifest,256))=?")
         .bind(prepared.manifest_sha256.to_vec()).bind(dedup_response_layout::FORMAT_REVISION)
         .bind(dedup_response_layout::zstd_version()).bind(prepared.representation_id.as_bytes().to_vec())
-        .bind(prepared.total).bind(&prepared.checkpoints).bind(prepared.checkpoints_sha256.to_vec())
+        .bind(prepared.total).bind(prepared.torrent).bind(&prepared.checkpoints).bind(prepared.checkpoints_sha256.to_vec())
         .bind(key.as_bytes()).bind(prepared.manifest_sha256.to_vec()).execute(&mut **tx).await?.rows_affected();
     ensure!(inserted == 1, "archive changed before layout publication");
     Ok(())

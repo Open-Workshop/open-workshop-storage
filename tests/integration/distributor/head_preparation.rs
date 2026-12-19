@@ -159,6 +159,7 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         let prepared = open_workshop_storage::shared::dedup_layout_store::prepare(
             &blob,
             &layout,
+            open_workshop_storage::shared::dedup_response_layout::torrent_bytes(&manifest, &sizes)?,
             1024 * 1024,
             4096,
         )?;
