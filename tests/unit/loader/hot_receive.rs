@@ -600,7 +600,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         .enqueue_with_id(
             &format!("prepared/archive/{bad_upload}"),
             &format!(".ow-incoming/{bad_upload}"),
-            &serde_json::json!({}),
+            &serde_json::json!({"upload":{"job_id":bad_upload.simple().to_string(),"mod_id":42,"mode":"create"}}),
             bad_upload,
         )
         .await?;
@@ -697,11 +697,44 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
     entry.read_to_string(&mut decoded)?;
     assert_eq!(decoded, content);
     receiver.release_stored(upload).await?;
+    let failed_id = bad_upload.to_string();
+    queue.subscribe_notifications(&failed_id).await?;
+    assert!(!queue
+        .reported_failed_hot_uploads(20, "")
+        .await?
+        .contains(&failed_id));
+    let failed = queue
+        .get(&failed_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("failed job missing"))?;
     assert_eq!(
-        queue.abandon_failed(&bad_upload.to_string()).await?,
-        Some(true)
+        queue
+            .acknowledge_notification(&failed_id, failed.attempts, "failed")
+            .await?,
+        crate::loader::dedup::queue::NotificationAck::Acknowledged
     );
+    assert!(queue
+        .reported_failed_hot_uploads(20, "")
+        .await?
+        .contains(&failed_id));
+    assert_eq!(queue.abandon_failed(&failed_id).await?, Some(true));
     receiver.release_stored(bad_upload).await?;
+    assert_eq!(
+        admission.status(bad_upload, [6; 32]).await?,
+        Some(AdmissionStatus::Released)
+    );
+    assert!(!queue
+        .reported_failed_hot_uploads(20, "")
+        .await?
+        .contains(&failed_id));
+    assert_eq!(
+        queue
+            .get(&failed_id)
+            .await?
+            .map(|job| job.status)
+            .as_deref(),
+        Some("failed")
+    );
     background.abort();
     while let Some(item) = main_store.list(None).try_next().await? {
         main_store.delete(&item.location).await?;

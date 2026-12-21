@@ -56,6 +56,18 @@ impl Queue {
             .await
     }
 
+    /// Manager-acknowledged failures cannot be retried under the same upload ID.
+    /// Retain the failed job history, but allow its charged hot source to be retired.
+    pub(crate) async fn reported_failed_hot_uploads(
+        &self,
+        limit: u32,
+        after: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query_scalar("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) FROM ow_hot_admission a INNER JOIN ow_dedup_jobs j ON j.id=a.upload_id INNER JOIN ow_dedup_job_notifications n ON n.job_id=j.id WHERE a.state='stored' AND j.status='failed' AND n.ack_attempt=j.attempts AND n.ack_status='failed' AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL AND j.id>? ORDER BY j.id LIMIT ?")
+            .bind(after).bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows)
+    }
+
     async fn pending_notifications_filtered(
         &self,
         limit: u32,

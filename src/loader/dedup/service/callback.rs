@@ -242,11 +242,47 @@ impl Sender {
         }
     }
 
+    async fn cleanup_reported_failure(
+        &self,
+        hot: &hot_receive::HotReceiver,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        if self.queue.abandon_failed(id).await? != Some(true) {
+            anyhow::bail!("reported failure changed before cleanup");
+        }
+        let upload = uuid::Uuid::parse_str(id)?;
+        hot.release_stored(upload).await?;
+        self.incoming.discard_hot_local(upload).await?;
+        Ok(())
+    }
+
     pub async fn run(self, shutdown: tokio_util::sync::CancellationToken) {
         let mut cursor = String::new();
+        let mut cleanup_cursor = String::new();
         loop {
             if shutdown.is_cancelled() {
                 break;
+            }
+            if let Some(hot) = &self.hot {
+                match self
+                    .queue
+                    .reported_failed_hot_uploads(self.batch_size, &cleanup_cursor)
+                    .await
+                {
+                    Ok(ids) if ids.is_empty() => cleanup_cursor.clear(),
+                    Ok(ids) => {
+                        for id in ids {
+                            if shutdown.is_cancelled() {
+                                break;
+                            }
+                            cleanup_cursor.clone_from(&id);
+                            if let Err(error) = self.cleanup_reported_failure(hot, &id).await {
+                                tracing::warn!(job_id=%id, %error, "reported upload cleanup deferred");
+                            }
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "reported upload cleanup query failed"),
+                }
             }
             match self
                 .queue
