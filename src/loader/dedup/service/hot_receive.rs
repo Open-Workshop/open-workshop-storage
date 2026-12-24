@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{
+    hot_multipart::list_multipart_ids,
     hot_queue_config::HotQueueConfig,
     hot_uploads::{Attempt, HotUploads},
 };
@@ -314,26 +315,14 @@ impl HotReceiver {
             return Ok(());
         }
         self.uploads.claim_cleanup(&attempt).await?;
-        for page in s3_telemetry::multipart(
-            &self.bucket,
-            "staging",
-            s3_telemetry::MultipartOperation::List,
-            self.bucket
-                .list_multiparts_uploads(Some(&attempt.object_key), None),
-        )
-        .await?
-        {
-            for multipart in page.uploads {
-                if multipart.key == attempt.object_key {
-                    s3_telemetry::multipart(
-                        &self.bucket,
-                        "staging",
-                        s3_telemetry::MultipartOperation::Abort,
-                        self.bucket.abort_upload(&attempt.object_key, &multipart.id),
-                    )
-                    .await?;
-                }
-            }
+        for multipart_id in list_multipart_ids(&self.bucket, &attempt.object_key).await? {
+            s3_telemetry::multipart(
+                &self.bucket,
+                "staging",
+                s3_telemetry::MultipartOperation::Abort,
+                self.bucket.abort_upload(&attempt.object_key, &multipart_id),
+            )
+            .await?;
         }
         let path = Path::from(attempt.object_key.clone());
         match self.store.delete(&path).await {
@@ -345,22 +334,11 @@ impl HotReceiver {
             Ok(_) => anyhow::bail!("S3 object remains after recovery cleanup"),
             Err(error) => return Err(error.into()),
         }
-        for page in s3_telemetry::multipart(
-            &self.bucket,
-            "staging",
-            s3_telemetry::MultipartOperation::List,
-            self.bucket
-                .list_multiparts_uploads(Some(&attempt.object_key), None),
-        )
-        .await?
+        if !list_multipart_ids(&self.bucket, &attempt.object_key)
+            .await?
+            .is_empty()
         {
-            if page
-                .uploads
-                .iter()
-                .any(|multipart| multipart.key == attempt.object_key)
-            {
-                anyhow::bail!("multipart upload remains after recovery cleanup");
-            }
+            anyhow::bail!("multipart upload remains after recovery cleanup");
         }
         self.uploads
             .finish_cleanup(&attempt, attempt.admission_state == "stored")

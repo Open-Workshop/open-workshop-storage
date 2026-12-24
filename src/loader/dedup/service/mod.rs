@@ -42,6 +42,7 @@ mod api;
 mod callback;
 mod gc;
 pub mod hot_admission;
+mod hot_multipart;
 mod hot_public;
 pub mod hot_queue_config;
 pub mod hot_receive;
@@ -424,12 +425,7 @@ pub async fn run(
             )
         })
         .collect();
-    let resources = async move {
-        let result = futures_util::future::try_join_all(resource_futures).await;
-        let released = resource_worker.shutdown().await;
-        result?;
-        released
-    };
+    let resources = resource_worker.supervise(futures_util::future::try_join_all(resource_futures));
     let archive_futures: Vec<_> = archive_children
         .into_iter()
         .map(|child| {
@@ -460,13 +456,7 @@ pub async fn run(
             )
         })
         .collect();
-    let worker = async move {
-        // The lock remains held until every child is stopped or dropped.
-        let result = futures_util::future::try_join_all(archive_futures).await;
-        let released = worker.shutdown().await;
-        result?;
-        released
-    };
+    let worker = worker.supervise(futures_util::future::try_join_all(archive_futures));
     let notify_shutdown = shutdown.clone();
     let notify = async move {
         match callbacks {

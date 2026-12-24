@@ -582,6 +582,36 @@ impl Worker {
         Ok(())
     }
 
+    /// Keep the owning MySQL session alive while child workers use their own connections.
+    pub(crate) async fn supervise(
+        mut self,
+        children: impl std::future::Future<Output = anyhow::Result<Vec<()>>>,
+    ) -> anyhow::Result<()> {
+        {
+            tokio::select! {
+                result = children => { result?; }
+                result = self.keep_lock_alive() => { result?; }
+            }
+        }
+        self.shutdown().await
+    }
+
+    async fn keep_lock_alive(&mut self) -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let wait_timeout: u64 =
+            sqlx::query_scalar("SELECT CAST(@@SESSION.wait_timeout AS UNSIGNED)")
+                .fetch_one(&mut *self.connection)
+                .await?;
+        let interval = (Duration::from_secs(wait_timeout) / 3).min(Duration::from_secs(30));
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            self.assert_lock_owner().await?;
+        }
+    }
+
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         if self.supervisor_id.is_some() {
             return Ok(());

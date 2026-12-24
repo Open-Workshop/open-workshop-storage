@@ -1864,6 +1864,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
+ "quick-xml 0.41.0",
  "rand 0.10.4",
  "redis",
  "regex",

@@ -56,6 +56,40 @@ async fn archive_children_stop_after_supervisor_loses_the_lock() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn supervisors_keep_both_queue_locks_through_mysql_idle_timeout() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("skipped: dedicated OW_DEDUP_TEST_DATABASE_URL is not set");
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open_with_capacity(&url, &name, 6).await?;
+    let (mut archives, mut resources) = queue
+        .workers_for_storage("http://test.invalid", "test", "test")
+        .await?;
+    let mut archive = queue.archive_child(&mut archives).await?;
+    let mut resource = queue.resource_child(&mut resources).await?;
+    for supervisor in [&mut archives, &mut resources] {
+        sqlx::query("SET SESSION wait_timeout = 2")
+            .execute(&mut *supervisor.connection)
+            .await?;
+    }
+    tokio::try_join!(
+        archives.supervise(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            archive.assert_lock_owner().await?;
+            Ok(vec![])
+        }),
+        resources.supervise(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            resource.assert_lock_owner().await?;
+            Ok(vec![])
+        }),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_worker_cannot_finish_or_defer_the_new_attempt() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
