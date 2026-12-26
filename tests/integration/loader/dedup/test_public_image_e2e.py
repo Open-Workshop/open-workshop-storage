@@ -32,8 +32,6 @@ import boto3
 import pymysql
 
 SECRET = b"local-image-e2e-secret"
-MANAGE_TOKEN = "ow-e2e-manage-token"
-MANAGE_HASH = "$2b$04$NLFy4fZ2wr7SPRRlH82c5OHzPwHC1p.yKdGGfwAIhuuhTK0mO1Q.2"
 
 
 def signed(payload):
@@ -348,7 +346,6 @@ class PublicImageE2E(unittest.TestCase):
                     "JOB_TTL_SECONDS": "60",
                     "MANAGER_TRANSFER_CALLBACK_URL": f"http://127.0.0.1:{server.server_port}/callback",
                     "TRANSFER_JWT_SECRET": SECRET.decode(),
-                    "STORAGE_MANAGE_TOKEN": MANAGE_HASH,
                     "RUST_LOG": "warn",
                 }
             )

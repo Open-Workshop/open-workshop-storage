@@ -149,9 +149,9 @@ address must use HTTPS or loopback HTTP. A future complete integration must
 handle progress and images before enabling this in use.
 
 When enabled, `POST /transfer/move` also accepts the existing Manager form and
-checks a Manager-signed bearer grant bound to the operation, job and destination. For archives it also checks the destination and
-replacement mode to the signed upload's saved claims and queues one stable
-move ID. It returns 202 while that move is queued/running, 200 with the recorded
+checks a Manager-signed bearer grant bound to the operation, job and destination.
+For archives it also verifies the destination and replacement mode against the
+signed upload's saved claims and queues one stable move ID. It returns 202 while that move is queued/running, 200 with the recorded
 result after commit, and 409 on conflict. Manager must retry 202 and ambiguous
 transport failures without marking the upload failed. Archive responses contain
 `direct_bytes` (exact tar.zst HTTP body length), `torrent_bytes` (sum of stored

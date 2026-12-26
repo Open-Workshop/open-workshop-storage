@@ -52,8 +52,6 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(buckets)), 3)
         self.assertTrue(all(b.startswith("ow-manager-e2e-") for b in buckets))
         secret = "local-manager-loader-roundtrip-secret"
-        manage_token = "ow-e2e-manage-token"
-        manage_hash = "$2b$04$NLFy4fZ2wr7SPRRlH82c5OHzPwHC1p.yKdGGfwAIhuuhTK0mO1Q.2"
         os.environ.setdefault("LOG_FORMAT", "%(message)s")
         sys.path.insert(0, os.environ["OW_MANAGER_SRC"])
         from open_workshop_manager import settings, tools, mod_events
@@ -195,7 +193,7 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 "OW_HOT_QUEUE_MAX_IMAGE_BYTES": "1048576", "OW_HOT_QUEUE_NOTIFY_INTERVAL_MS": "100",
                 "OW_DEDUP_IMAGE_MAX_OUTPUT_BYTES": "2097152", "OW_DEDUP_IMAGE_MAX_PIXELS": "8388608",
                 "MANAGER_TRANSFER_CALLBACK_URL": f"http://127.0.0.1:{bridge_port}/callback",
-                "TRANSFER_JWT_SECRET": secret, "STORAGE_MANAGE_TOKEN": manage_hash,
+                "TRANSFER_JWT_SECRET": secret,
             })
             if gc_context is not None:
                 loader_env.update({
@@ -245,7 +243,6 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 patch.object(settings, "TRANSFER_JWT_TTL_SECONDS", 300),
                 patch.object(settings, "STORAGE_TIMEOUT_SECONDS", 30),
                 patch.object(settings, "STORAGE_DELETE_TIMEOUT_SECONDS", 30),
-                patch.object(settings, "storage_manage_token", manage_token),
                 patch.object(settings, "storage_callback_retry_seconds", return_value=1),
                 patch.object(api_uploads, "_require_mod_access", AsyncMock()),
                 patch.object(api_uploads, "_require_resource_owner_access", AsyncMock()),

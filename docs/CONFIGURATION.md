@@ -54,7 +54,6 @@ independently. Request spans contain aggregated reporting counters.
 | --- | --- | --- |
 | `DELETE_FILE` | Manager -> storage | Secret used by `/delete` |
 | `UPLOAD_FILE` | Manager -> storage | Secret used by `/upload` |
-| `STORAGE_MANAGE_TOKEN` | Manager -> storage | Secret used by `/transfer/repack` and `/transfer/move` |
 
 Incoming form tokens are validated with bcrypt in the storage service.
 
@@ -130,5 +129,4 @@ export CLEANUP_INTERVAL_SECONDS=60
 export JOB_TTL_SECONDS=10800
 export DELETE_FILE=replace-with-bcrypt-hash
 export UPLOAD_FILE=replace-with-bcrypt-hash
-export STORAGE_MANAGE_TOKEN=replace-with-bcrypt-hash
 ```

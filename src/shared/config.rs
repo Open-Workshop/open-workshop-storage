@@ -43,7 +43,6 @@ pub struct AppConfig {
     pub job_ttl_seconds: u64,
     pub delete_file: Option<String>,
     pub upload_file: Option<String>,
-    pub storage_manage_token: Option<String>,
 }
 
 impl AppConfig {
@@ -85,8 +84,6 @@ impl AppConfig {
         let job_ttl_seconds = read_env_u64("JOB_TTL_SECONDS")?;
         let delete_file = read_env_optional_string_any(&["DELETE_FILE", "delete_file"]);
         let upload_file = read_env_optional_string_any(&["UPLOAD_FILE", "upload_file"]);
-        let storage_manage_token =
-            read_env_optional_string_any(&["STORAGE_MANAGE_TOKEN", "storage_manage_token"]);
 
         let config = Self {
             main_dir: PathBuf::from(main_dir),
@@ -134,7 +131,6 @@ impl AppConfig {
             job_ttl_seconds,
             delete_file,
             upload_file,
-            storage_manage_token,
         };
         if config.transfer_callback_ttl_seconds == 0
             || config.transfer_upload_concurrency == 0
@@ -203,7 +199,6 @@ impl AppConfig {
             job_ttl_seconds: 10800,
             delete_file: None,
             upload_file: None,
-            storage_manage_token: None,
         }
     }
 
@@ -211,7 +206,6 @@ impl AppConfig {
         match name {
             "delete_file" => self.delete_file.as_deref(),
             "upload_file" => self.upload_file.as_deref(),
-            "storage_manage_token" => self.storage_manage_token.as_deref(),
             _ => None,
         }
     }

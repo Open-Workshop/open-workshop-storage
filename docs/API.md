@@ -12,16 +12,16 @@ functional routes below stay at their natural root paths.
 
 ## Authentication Summary
 
-The service uses two authentication mechanisms.
-
 ### Internal token-based endpoints
 
 These endpoints expect a plain token from the caller and validate it against configured secrets:
 
 - `/upload` uses `upload_file`
 - `/delete` uses `delete_file`
-- `/transfer/repack` uses `storage_manage_token`
-- `/transfer/move` uses `storage_manage_token`
+
+`/transfer/move`, `/transfer/delete`, and `/transfer/abandon` require a
+Manager-signed bearer grant with audience `storage-management`. Each grant
+binds the operation and its job or file target.
 
 ### Access-service endpoints
 

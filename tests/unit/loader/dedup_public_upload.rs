@@ -392,7 +392,6 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("test-only-secret".into());
     config.transfer_max_bytes = Some(10);
-    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let app = router(queue.clone(), incoming.clone(), config, false);
     let id = uuid::Uuid::new_v4();
     let job_id = id.simple().to_string();

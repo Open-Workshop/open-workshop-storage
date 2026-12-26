@@ -24,7 +24,6 @@ static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const DELETE_TOKEN: &str = "delete-token";
 pub const UPLOAD_TOKEN: &str = "upload-token";
-pub const MANAGE_TOKEN: &str = "manage-token";
 pub const TRANSFER_SECRET: &str = "test-secret-with-safe-length-32+";
 
 pub struct TestDir {
@@ -125,7 +124,6 @@ pub fn test_config(root: &Path) -> AppConfig {
         job_ttl_seconds: 10800,
         delete_file: Some(bcrypt_hash(DELETE_TOKEN)),
         upload_file: Some(bcrypt_hash(UPLOAD_TOKEN)),
-        storage_manage_token: Some(bcrypt_hash(MANAGE_TOKEN)),
     }
 }
 

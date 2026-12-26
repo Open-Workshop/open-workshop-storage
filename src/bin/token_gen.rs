@@ -1,7 +1,7 @@
 use bcrypt::hash;
 use rand::distr::{Alphanumeric, SampleString};
 
-const TOKENS: [&str; 3] = ["delete_file", "upload_file", "storage_manage_token"];
+const TOKENS: [&str; 2] = ["delete_file", "upload_file"];
 
 fn generate_token(length: usize) -> String {
     Alphanumeric.sample_string(&mut rand::rng(), length)

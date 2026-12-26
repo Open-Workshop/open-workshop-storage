@@ -26,7 +26,6 @@ TRANSFER_MAX_BYTES=0
 
 DELETE_FILE=replace-with-bcrypt-hash
 UPLOAD_FILE=replace-with-bcrypt-hash
-STORAGE_MANAGE_TOKEN=replace-with-bcrypt-hash
 
 RUST_LOG=info
 
@@ -35,7 +34,7 @@ RUST_LOG=info
 # REDIS_PREFIX=open-workshop-storage
 ```
 
-`DELETE_FILE`, `UPLOAD_FILE`, and `STORAGE_MANAGE_TOKEN` must contain bcrypt hashes.
+`DELETE_FILE` and `UPLOAD_FILE` must contain bcrypt hashes.
 Generate matching plain values and hashes with:
 
 ```bash

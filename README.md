@@ -32,7 +32,7 @@ Set at least:
 - `MANAGER_URL`
 - `ACCESS_SERVICE_URL`
 - `TRANSFER_JWT_SECRET`
-- token hashes for `DELETE_FILE`, `UPLOAD_FILE`, and `STORAGE_MANAGE_TOKEN`
+- token hashes for `DELETE_FILE` and `UPLOAD_FILE`
 
 Generate token pairs with:
 

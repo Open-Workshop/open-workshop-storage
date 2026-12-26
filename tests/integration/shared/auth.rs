@@ -3,7 +3,7 @@ mod common;
 
 use serde_json::{Map, Value};
 
-use common::{temp_dir, test_config, transfer_token, DELETE_TOKEN, MANAGE_TOKEN, UPLOAD_TOKEN};
+use common::{temp_dir, test_config, transfer_token, DELETE_TOKEN, UPLOAD_TOKEN};
 use open_workshop_storage::shared::auth::{check_token, decode_transfer_jwt, is_safe_job_id};
 
 #[test]
@@ -13,7 +13,6 @@ fn checks_bcrypt_tokens_and_job_ids() {
 
     assert!(check_token(&config, "upload_file", UPLOAD_TOKEN));
     assert!(check_token(&config, "delete_file", DELETE_TOKEN));
-    assert!(check_token(&config, "storage_manage_token", MANAGE_TOKEN));
     assert!(!check_token(&config, "upload_file", "wrong-token"));
     assert!(is_safe_job_id("abcDEF123_-"));
     assert!(!is_safe_job_id("bad/job/id"));
