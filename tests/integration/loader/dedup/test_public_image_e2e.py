@@ -48,6 +48,20 @@ def signed(payload):
     ).decode()
 
 
+def management_headers(operation, fields):
+    grant = signed({
+        **fields,
+        "operation": operation,
+        "aud": "storage-management",
+        "iss": "manager",
+        "exp": int(time.time()) + 60,
+    })
+    return {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": f"Bearer {grant}",
+    }
+
+
 def decode(token):
     head, body, signature = token.encode().split(b".")
     expected = base64.urlsafe_b64encode(
@@ -213,20 +227,18 @@ class PublicImageE2E(unittest.TestCase):
                             target_path = f"mods/{payload['mod_id']}/main.zip"
                         else:
                             raise ValueError("unexpected transfer kind")
-                        body = urllib.parse.urlencode(
-                            {
-                                "job_id": payload["job_id"],
-                                "type": storage_type,
-                                "path": target_path,
-                                "token": MANAGE_TOKEN,
-                            }
-                        ).encode()
+                        move = {
+                            "job_id": payload["job_id"],
+                            "type": storage_type,
+                            "path": target_path,
+                        }
+                        body = urllib.parse.urlencode(move).encode()
                         status, data = call_public(
                             proxy_port,
                             "POST",
                             "/transfer/move",
                             body,
-                            {"Content-Type": "application/x-www-form-urlencoded"},
+                            management_headers("move", move),
                         )
                         if status == 200:
                             result = json.loads(data)
@@ -504,14 +516,12 @@ class PublicImageE2E(unittest.TestCase):
                     # Delete a whole resource and archive through the same
                     # Manager-only route; retries retain the original ID.
                     for kind, path in (("resource", "mods/42/12.webp"), ("archive", "mods/42/main.zip")):
-                        delete_body = urllib.parse.urlencode({
-                            "request_id": str(uuid.uuid4()), "type": kind,
-                            "path": path, "token": MANAGE_TOKEN,
-                        }).encode()
+                        delete = {"request_id": str(uuid.uuid4()), "type": kind, "path": path}
+                        delete_body = urllib.parse.urlencode(delete).encode()
+                        headers = management_headers("delete", delete)
                         deadline = time.monotonic() + 30
                         while time.monotonic() < deadline:
-                            status, data = call_public(proxy_port, "POST", "/transfer/delete", delete_body,
-                                {"Content-Type": "application/x-www-form-urlencoded"})
+                            status, data = call_public(proxy_port, "POST", "/transfer/delete", delete_body, headers)
                             if status == 200:
                                 break
                             self.assertEqual(status, 202)

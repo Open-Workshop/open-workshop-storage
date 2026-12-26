@@ -423,9 +423,11 @@ class ManagerLoaderRoundtrip(unittest.IsolatedAsyncioTestCase):
                 async with storage_engine.connect() as conn:
                     pack_keys = (await conn.execute(text("SELECT s3_key FROM ow_dedup_packs WHERE state='committed'"))).scalars().all()
                 self.assertTrue(pack_keys)
-                delete = {"request_id": request_id, "type": "archive", "path": f"mods/{mod_id}/main.zip", "token": manage_token}
+                delete = {"request_id": request_id, "type": "archive", "path": f"mods/{mod_id}/main.zip"}
+                with patch.object(settings, "TRANSFER_JWT_SECRET", secret):
+                    headers = tools._storage_command_headers("delete", delete, 30)
                 for _ in range(150):
-                    async with public.post(public_url + "/transfer/delete", data=delete) as response:
+                    async with public.post(public_url + "/transfer/delete", data=delete, headers=headers) as response:
                         if response.status == 200:
                             break
                         self.assertEqual(response.status, 202, await response.text())

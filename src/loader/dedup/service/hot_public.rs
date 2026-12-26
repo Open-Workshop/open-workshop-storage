@@ -7,7 +7,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use super::{
     hot_admission::{AdmissionStatus, HotAdmission, UploadSpec},
     hot_receive::HotReceiver,
-    public_upload::{claims, Claims},
+    public_upload::{claims, management_authorized, Claims},
     Queue,
 };
 use crate::shared::config::AppConfig;
@@ -49,18 +49,21 @@ struct Prepare {
 #[derive(Deserialize)]
 struct Abandon {
     job_id: String,
-    token: String,
 }
 
 /// Manager calls this only for an expired job while holding its own row lock.
 /// A successful response permanently prevents a delayed admission by this ID.
-async fn abandon(State(api): State<HotPublic>, axum::Form(data): axum::Form<Abandon>) -> Response {
-    let config = api.config.clone();
-    let authorized = tokio::task::spawn_blocking(move || {
-        crate::shared::auth::check_token(&config, "storage_manage_token", &data.token)
-    })
-    .await;
-    if !matches!(authorized, Ok(true)) {
+async fn abandon(
+    State(api): State<HotPublic>,
+    headers: HeaderMap,
+    axum::Form(data): axum::Form<Abandon>,
+) -> Response {
+    if !management_authorized(
+        &api.config,
+        &headers,
+        "abandon",
+        &[("job_id", &data.job_id)],
+    ) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Ok(id) = uuid::Uuid::parse_str(&data.job_id) else {

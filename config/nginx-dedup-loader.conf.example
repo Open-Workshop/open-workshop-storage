@@ -39,8 +39,8 @@ location ^~ /transfer/ws/ {
     proxy_pass http://ow_dedup_loader;
 }
 
-# These routes also require the management token. Restrict the network path to
-# the actual direct Manager peer; do not trust arbitrary X-Forwarded-For values.
+# The Loader verifies an operation- and target-bound Manager credential on
+# these routes. Restrict their network path to the direct Manager peer as well.
 location = /transfer/move {
     allow __MANAGER_ADDRESS__;
     deny all;

@@ -149,7 +149,7 @@ address must use HTTPS or loopback HTTP. A future complete integration must
 handle progress and images before enabling this in use.
 
 When enabled, `POST /transfer/move` also accepts the existing Manager form and
-validates its management token. For archives it binds the destination and
+checks a Manager-signed bearer grant bound to the operation, job and destination. For archives it also checks the destination and
 replacement mode to the signed upload's saved claims and queues one stable
 move ID. It returns 202 while that move is queued/running, 200 with the recorded
 result after commit, and 409 on conflict. Manager must retry 202 and ambiguous

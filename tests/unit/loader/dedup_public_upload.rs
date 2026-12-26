@@ -20,6 +20,48 @@ fn token(secret: &str, payload: serde_json::Value) -> String {
     )
 }
 
+fn management_token(operation: &str, mut fields: serde_json::Value) -> String {
+    fields["aud"] = "storage-management".into();
+    fields["iss"] = "manager".into();
+    fields["operation"] = operation.into();
+    fields["exp"] = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300)
+        .into();
+    token("test-only-secret", fields)
+}
+
+#[test]
+fn management_requires_the_authorized_operation_and_target() {
+    let mut config = AppConfig::for_test();
+    config.transfer_jwt_secret = Some("test-only-secret".into());
+    let fields = [
+        ("type", "resource"),
+        ("path", "mods/42/12.webp"),
+        ("request_id", "request"),
+    ];
+    let payload =
+        serde_json::json!({"type": fields[0].1, "path": fields[1].1, "request_id": fields[2].1});
+    let mut headers = HeaderMap::new();
+    assert!(!management_authorized(&config, &headers, "delete", &fields));
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", management_token("delete", payload))
+            .parse()
+            .unwrap(),
+    );
+    assert!(management_authorized(&config, &headers, "delete", &fields));
+    assert!(!management_authorized(&config, &headers, "move", &fields));
+    assert!(!management_authorized(
+        &config,
+        &headers,
+        "delete",
+        &[("path", "mods/43/12.webp")],
+    ));
+}
+
 #[test]
 fn image_upload_claims_bind_signed_owner_and_target() {
     let mut config = AppConfig::for_test();
@@ -116,40 +158,48 @@ async fn authenticated_file_delete_replays_the_same_queued_outcome() -> anyhow::
     std::fs::create_dir(&root)?;
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
     let mut config = AppConfig::for_test();
-    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
+    config.transfer_jwt_secret = Some("test-only-secret".into());
     let app = router(queue.clone(), incoming.clone(), config, true);
     let id = uuid::Uuid::new_v4();
-    let request = |path: &str, secret: &str| {
+    let request = |path: &str, authorized: bool| {
+        let grant = if authorized {
+            management_token(
+                "delete",
+                serde_json::json!({
+                    "type": "resource", "path": path, "request_id": id.to_string(),
+                }),
+            )
+        } else {
+            "invalid".to_owned()
+        };
         Request::post("/transfer/delete")
             .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
             .body(Body::from(format!(
-                "request_id={id}&type=resource&path={path}&token={secret}"
+                "request_id={id}&type=resource&path={path}"
             )))
             .unwrap()
     };
     assert_eq!(
         app.clone()
-            .oneshot(request("mods/1/2.webp", "wrong"))
+            .oneshot(request("mods/1/2.webp", false))
             .await?
             .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.clone()
-            .oneshot(request("../escape", "manage-secret"))
+            .oneshot(request("../escape", true))
             .await?
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let pending = app
-        .clone()
-        .oneshot(request("mods/1/2.webp", "manage-secret"))
-        .await?;
+    let pending = app.clone().oneshot(request("mods/1/2.webp", true)).await?;
     assert_eq!(pending.status(), StatusCode::ACCEPTED);
     assert_eq!(pending.headers()[header::RETRY_AFTER], "1");
     assert_eq!(
         app.clone()
-            .oneshot(request("mods/1/other.webp", "manage-secret"))
+            .oneshot(request("mods/1/other.webp", true))
             .await?
             .status(),
         StatusCode::CONFLICT
@@ -165,20 +215,25 @@ async fn authenticated_file_delete_replays_the_same_queued_outcome() -> anyhow::
         )
         .await?
     );
-    let result = app
-        .clone()
-        .oneshot(request("mods/1/2.webp", "manage-secret"))
-        .await?;
+    let result = app.clone().oneshot(request("mods/1/2.webp", true)).await?;
     assert_eq!(result.status(), StatusCode::OK);
     let value: serde_json::Value =
         serde_json::from_slice(&to_bytes(result.into_body(), 4096).await?)?;
     assert_eq!(value["object_key"], "resource/mods/1/2.webp");
     let archive_id = uuid::Uuid::new_v4();
     let archive = || {
+        let path = "mods/1/main.zip";
+        let grant = management_token(
+            "delete",
+            serde_json::json!({
+                "type": "archive", "path": path, "request_id": archive_id.to_string(),
+            }),
+        );
         Request::post("/transfer/delete")
             .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
             .body(Body::from(format!(
-                "request_id={archive_id}&type=archive&path=mods/1/main.zip&token=manage-secret"
+                "request_id={archive_id}&type=archive&path={path}"
             )))
             .unwrap()
     };
@@ -227,7 +282,6 @@ async fn signed_image_upload_and_move_are_bound_to_the_same_target() -> anyhow::
     let incoming = Arc::new(incoming::Incoming::open(&root, 100, 100, 0)?);
     let mut config = AppConfig::for_test();
     config.transfer_jwt_secret = Some("test-only-secret".into());
-    config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let app = router(queue.clone(), incoming.clone(), config, true);
     let id = uuid::Uuid::new_v4();
     let external = id.simple().to_string();
@@ -260,10 +314,17 @@ async fn signed_image_upload_and_move_are_bound_to_the_same_target() -> anyhow::
     assert_eq!(job.operation, "put_file");
     assert_eq!(job.attributes["upload"]["image_conversion"], "webp");
     let move_request = |path: &str| {
+        let grant = management_token(
+            "move",
+            serde_json::json!({
+                "type": "resource", "path": path, "job_id": external,
+            }),
+        );
         Request::post("/transfer/move")
             .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
             .body(Body::from(format!(
-                "job_id={external}&type=resource&path={path}&token=manage-secret"
+                "job_id={external}&type=resource&path={path}"
             )))
             .unwrap()
     };
@@ -386,24 +447,35 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(job.object_key, format!("prepared/archive/{id}"));
     assert_eq!(job.attributes["upload"]["mod_id"], 42);
     assert_eq!(job.attributes["upload"]["mode"], "create");
-    let do_move = |token: &str, path: &str| {
+    let do_move = |authorized: bool, path: &str| {
+        let grant = if authorized {
+            management_token(
+                "move",
+                serde_json::json!({
+                    "type": "archive", "path": path, "job_id": job_id,
+                }),
+            )
+        } else {
+            "invalid".to_owned()
+        };
         Request::post("/transfer/move")
             .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
             .body(Body::from(format!(
-                "job_id={job_id}&type=archive&path={path}&token={token}"
+                "job_id={job_id}&type=archive&path={path}"
             )))
             .unwrap()
     };
     assert_eq!(
         app.clone()
-            .oneshot(do_move("wrong", "mods/42/main.zip"))
+            .oneshot(do_move(false, "mods/42/main.zip"))
             .await?
             .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.clone()
-            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .oneshot(do_move(true, "mods/42/main.zip"))
             .await?
             .status(),
         StatusCode::CONFLICT
@@ -418,21 +490,21 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
         .await?;
     assert_eq!(
         app.clone()
-            .oneshot(do_move("manage-secret", "mods/43/main.zip"))
+            .oneshot(do_move(true, "mods/43/main.zip"))
             .await?
             .status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
         app.clone()
-            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .oneshot(do_move(true, "mods/42/main.zip"))
             .await?
             .status(),
         StatusCode::ACCEPTED
     );
     assert_eq!(
         app.clone()
-            .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+            .oneshot(do_move(true, "mods/42/main.zip"))
             .await?
             .status(),
         StatusCode::ACCEPTED
@@ -449,7 +521,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
         .bind(serde_json::json!({"operation":"move_archive","object_key":"archive/mods/42/main.zip","source_bytes":3,"direct_bytes":20,"torrent_bytes":5,"logical_bytes":9}).to_string()).execute(&db).await?;
     let moved = app
         .clone()
-        .oneshot(do_move("manage-secret", "mods/42/main.zip"))
+        .oneshot(do_move(true, "mods/42/main.zip"))
         .await?;
     assert_eq!(moved.status(), StatusCode::OK);
     let moved: serde_json::Value =

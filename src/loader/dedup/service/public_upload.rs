@@ -41,7 +41,6 @@ struct MoveForm {
     storage_type: String,
     #[serde(rename = "path")]
     path: String,
-    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -50,20 +49,46 @@ struct DeleteForm {
     #[serde(rename = "type")]
     storage_type: String,
     path: String,
-    token: String,
+}
+
+pub(super) fn management_authorized(
+    config: &AppConfig,
+    headers: &HeaderMap,
+    operation: &str,
+    fields: &[(&str, &str)],
+) -> bool {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let Some(claims) = auth::decode_transfer_jwt(config, token, "storage-management") else {
+        return false;
+    };
+    claims.get("iss").and_then(serde_json::Value::as_str) == Some("manager")
+        && claims.get("operation").and_then(serde_json::Value::as_str) == Some(operation)
+        && fields.iter().all(|(name, value)| {
+            claims.get(*name).and_then(serde_json::Value::as_str) == Some(*value)
+        })
 }
 
 async fn delete_resource(
     State(api): State<UploadApi>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<DeleteForm>,
 ) -> Response {
-    let config = api.config.clone();
-    let token = form.token.clone();
-    let authorized = tokio::task::spawn_blocking(move || {
-        auth::check_token(&config, "storage_manage_token", &token)
-    })
-    .await;
-    if !matches!(authorized, Ok(true)) {
+    if !management_authorized(
+        &api.config,
+        &headers,
+        "delete",
+        &[
+            ("type", &form.storage_type),
+            ("path", &form.path),
+            ("request_id", &form.request_id),
+        ],
+    ) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !matches!(
@@ -138,17 +163,19 @@ fn move_id(upload: uuid::Uuid) -> uuid::Uuid {
 
 async fn move_archive(
     State(api): State<UploadApi>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<MoveForm>,
 ) -> Response {
-    let Some(token) = form.token.clone() else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let config = api.config.clone();
-    let authorized = tokio::task::spawn_blocking(move || {
-        auth::check_token(&config, "storage_manage_token", &token)
-    })
-    .await;
-    if !matches!(authorized, Ok(true)) {
+    if !management_authorized(
+        &api.config,
+        &headers,
+        "move",
+        &[
+            ("job_id", &form.job_id),
+            ("type", &form.storage_type),
+            ("path", &form.path),
+        ],
+    ) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !matches!(

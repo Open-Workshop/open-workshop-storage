@@ -21,13 +21,21 @@ impl SpanExporter for CaptureSpans {
 }
 
 fn token(id: uuid::Uuid, mod_id: u64) -> String {
+    signed(serde_json::json!({
+        "job_id": id.simple().to_string(), "aud": "storage", "iss": "manager",
+        "transfer_kind": "archive", "mod_id": mod_id, "mode": "create", "pack_format": "zip",
+    }))
+}
+
+fn signed(mut payload: serde_json::Value) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + 300;
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({"job_id":id.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":mod_id,"mode":"create","pack_format":"zip"})).unwrap());
+    payload["exp"] = exp.into();
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
     let input = format!("{header}.{payload}");
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(b"test-only-secret").unwrap();
     mac.update(input.as_bytes());
@@ -91,7 +99,6 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     let mut app_config = AppConfig::for_test();
     app_config.transfer_jwt_secret = Some("test-only-secret".into());
     app_config.transfer_max_bytes = Some(100);
-    app_config.storage_manage_token = Some(bcrypt::hash("manage-secret", 4)?);
     let public = HotPublic {
         queue: queue.clone(),
         admission: admission.clone(),
@@ -170,29 +177,32 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
         serde_json::from_slice(&to_bytes(first.into_body(), 4096).await?)?;
     assert_eq!(first["status"], "ready");
     assert_eq!(first["retry_interval_ms"], config.notify_interval_ms);
-    let cancel = |id: uuid::Uuid, secret: &str| {
+    let cancel = |id: uuid::Uuid, authorized: bool| {
+        let grant = if authorized {
+            signed(serde_json::json!({
+                "job_id": id.to_string(), "operation": "abandon",
+                "aud": "storage-management", "iss": "manager",
+            }))
+        } else {
+            "invalid".to_owned()
+        };
         Request::post("/transfer/abandon")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("job_id={id}&token={secret}")))
+            .header("authorization", format!("Bearer {grant}"))
+            .body(Body::from(format!("job_id={id}")))
             .unwrap()
     };
     assert_eq!(
-        app.clone().oneshot(cancel(a, "wrong")).await?.status(),
+        app.clone().oneshot(cancel(a, false)).await?.status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        app.clone()
-            .oneshot(cancel(a, "manage-secret"))
-            .await?
-            .status(),
+        app.clone().oneshot(cancel(a, true)).await?.status(),
         StatusCode::CONFLICT
     );
     let abandoned = uuid::Uuid::new_v4();
     assert_eq!(
-        app.clone()
-            .oneshot(cancel(abandoned, "manage-secret"))
-            .await?
-            .status(),
+        app.clone().oneshot(cancel(abandoned, true)).await?.status(),
         StatusCode::NO_CONTENT
     );
     assert_eq!(
