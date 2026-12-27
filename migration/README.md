@@ -113,3 +113,42 @@ and a stable source tree.
 The `deploy/` templates describe the isolated Bucket.ru service and the MySQL
 disk watchdog used for this deployment. Credentials are supplied through
 root-only systemd environment files and are never stored in this repository.
+
+## One-time manifest v4 cutover
+
+Loader and Distributor both require v4. Do this once for a database with
+v1–v3 manifests. The migration changes only the three manifest columns and
+the corresponding archive layout hashes. It preserves keys, chunks, tar
+header timestamps, checkpoints, representation IDs and per-file SHA-256.
+
+1. Build `cargo build --locked --bin dedup_manifest_local --features dedup-experimental`
+   from the target revision. Use Python 3 with PyMySQL, msgpack and
+   zstandard, a local MySQL socket and an explicit `ow_dedup_...` database.
+   Test in isolation with `python3 migration/test_manifest_v4.py`. Set
+   `OW_MANIFEST_TEST_SOCKET` and `OW_MANIFEST_VALIDATOR` to include the
+   database test (empty local database `ow_test_manifest_v4`, root via socket).
+2. Save and verify a consistent dump of `ow_dedup_archives`,
+   `ow_dedup_archive_layout`, `ow_dedup_prepared_archives` and
+   `ow_dedup_operation_archives`. Retain both previous binaries and check
+   available space for both copies of the manifests and the database logs.
+3. While still serving, run `python3 migration/manifest_v4.py stage --database
+   "$DB" --validator "$VALIDATOR"`. Each new manifest passes the actual Rust
+   decoder before insertion into the three `ow_v4_backup_*` tables. This step
+   is resumable before switching. Repeat on new writes. The `check` action
+   checks both copies and the live data without converting anything.
+4. Drain uploads and readers, stop both services and prevent automatic
+   restarts. Run `python3 migration/manifest_v4.py apply --database "$DB"
+   --services-stopped`. It rechecks queues, hashes and coverage before the
+   first write. Each batch checks the exact source bytes before replacing
+   them and updates layout hashes in the same transaction. The final check
+   compares every live manifest and hash with the target. Use `verify` to
+   repeat this check before reopening writes.
+5. On failure before conversion, correct the cause and repeat staging.
+   For a partial or complete switch, keep both services stopped and run
+   `python3 migration/manifest_v4.py rollback --database "$DB"
+   --services-stopped` before restarting the old binaries. Never stage
+   over a partially switched database. Rollback expects no new writes.
+6. Start the new pair, check both health endpoints and compare download
+   checksums and range responses to pre-migration samples. Retain the
+   recovery tables and dump through the backup retention period. After
+   reopening uploads, reconcile subsequent writes before any restore.
