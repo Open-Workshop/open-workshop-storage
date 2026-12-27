@@ -117,6 +117,10 @@ impl Sender {
             .and_then(serde_json::Value::as_u64)
             .filter(|v| *v != 0)
             .ok_or_else(|| anyhow::anyhow!("mod ID missing"))?;
+        let format = upload
+            .get("pack_format")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("upload format missing"))?;
         let mode = upload
             .get("mode")
             .and_then(serde_json::Value::as_str)
@@ -140,13 +144,13 @@ impl Sender {
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("logical size missing"))?;
             serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"success", "mod_id":mod_id,
-                "mode":mode,"pack_format":"zip","bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"})
+                "mode":mode,"pack_format":format,"bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"})
         } else {
             // Internal errors can contain paths and other diagnostic details;
             // Manager receives a stable reason, while the private job retains
             // the complete error for an operator.
             serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"failed", "mod_id":mod_id,
-                "mode":mode,"pack_format":"zip","reason":"processing_failed","storage_layout":"dedup-v1"})
+                "mode":mode,"pack_format":format,"reason":"processing_failed","storage_layout":"dedup-v1"})
         };
         self.send_callback(&value).await?;
         self.finish_delivery(&job, event, internal_id).await

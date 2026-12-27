@@ -317,7 +317,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
     // Exercise the actual worker with a ZIP received through the hot bucket.
     // The main bucket is a separate local Garage bucket under a unique prefix.
     use object_store::prefix::PrefixStore;
-    use std::io::{Cursor, Read, Write};
+    use std::io::{Cursor, Read};
     let main_bucket = std::env::var("GARAGE_DEFAULT_BUCKET")?;
     anyhow::ensure!(
         main_bucket == "ow-storage-dev",
@@ -458,10 +458,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         tokio_util::sync::CancellationToken::new(),
     ));
     let content = format!("hot worker roundtrip {}", uuid::Uuid::new_v4());
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file("file.txt", zip::write::SimpleFileOptions::default())?;
-    zip.write_all(content.as_bytes())?;
-    let bytes = zip.finish()?.into_inner();
+    let bytes = crate::loader::dedup::zip_fixture::zip_files(&[("file.txt", content.as_bytes())]);
     let upload = uuid::Uuid::new_v4();
     admission
         .register(upload, bytes.len() as u64, [5; 32], &test_spec())

@@ -82,7 +82,7 @@ def archive_size(blob, index, offsets, decompressor):
     if len(content) > MAX_MANIFEST:
         raise ValueError("Manifest exceeds size limit")
     manifest = msgpack.unpackb(content, raw=False)
-    if manifest["version"] not in (1, 2, 3):
+    if manifest["version"] != 4:
         raise ValueError("Unsupported manifest version")
     seen = set()
     total = logical = occurrences = 0

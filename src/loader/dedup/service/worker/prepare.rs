@@ -89,9 +89,15 @@ impl<R: Read> Read for RateLimitedReader<R> {
             return Err(std::io::Error::other("read limit must be nonzero"));
         }
         let n = self.inner.read(buf)?;
-        self.bytes = self.bytes.saturating_add(n as u64);
-        self.total_bytes = self.total_bytes.saturating_add(n as u64);
         self.read_calls = self.read_calls.saturating_add(1);
+        self.account(n as u64);
+        Ok(n)
+    }
+}
+impl<R> RateLimitedReader<R> {
+    fn account(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         let target = Duration::from_secs_f64(self.bytes as f64 / self.limit as f64);
         if let Some(wait) = target.checked_sub(self.window_start.elapsed()) {
             std::thread::sleep(wait);
@@ -100,7 +106,6 @@ impl<R: Read> Read for RateLimitedReader<R> {
             self.window_start = Instant::now();
             self.bytes = 0;
         }
-        Ok(n)
     }
 }
 impl<R: Seek> Seek for RateLimitedReader<R> {
@@ -160,13 +165,18 @@ pub(super) fn prepare(
         max_lzma_dictionary_bytes: settings.max_lzma_dictionary_bytes,
     };
     let started = Instant::now();
-    let manifest = prepare_zip(
-        &mut input,
+    let manifest = prepare_archive(
+        &input.inner,
+        job.attributes
+            .pointer("/upload/pack_format")
+            .and_then(serde_json::Value::as_str),
         settings.chunk_params,
         settings.compression_level,
         limits,
         &mut spool,
     )?;
+    // The native decoder opens a separate descriptor. Budget one full pass.
+    input.account(metadata.len());
     let prepare_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (spool, lookup) = spool.into_parts();
     if !same_source(&metadata, &input.inner.metadata()?) {

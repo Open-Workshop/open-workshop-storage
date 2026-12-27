@@ -55,7 +55,7 @@ async fn stale_attempt_cannot_publish_after_job_is_reclaimed() -> anyhow::Result
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -63,7 +63,7 @@ async fn stale_attempt_cannot_publish_after_job_is_reclaimed() -> anyhow::Result
         files: vec![ArchiveFile {
             content,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            mtime: [2026, 12, 13, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],
@@ -167,7 +167,7 @@ async fn reclaimed_attempt_reuses_pack_from_stale_inflight_writer() -> anyhow::R
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -175,7 +175,7 @@ async fn reclaimed_attempt_reuses_pack_from_stale_inflight_writer() -> anyhow::R
         files: vec![ArchiveFile {
             content,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            mtime: [2026, 12, 13, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],
@@ -317,7 +317,7 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -325,7 +325,7 @@ async fn multiple_packs_overlap_without_changing_published_content() -> anyhow::
         files: vec![ArchiveFile {
             content: file,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],
@@ -465,7 +465,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
         let mut files = vec![ArchiveFile {
             content: file,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 11, 29, 0, 0, 0],
+            mtime: [2026, 11, 29, 0, 0, 0],
             source_metrics: None,
         }];
         if n == 1 {
@@ -474,7 +474,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             files.push(repeated);
         }
         let manifest = ArchiveManifest {
-            version: 1,
+            version: 4,
             chunker: "fastcdc-2020".into(),
             parameters: [32768, 131072, 524288],
             compression: "zstd-independent-frames".into(),
@@ -607,7 +607,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
     )?;
     let added_id = added_file.chunks[0].id;
     let updated = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -617,7 +617,7 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             .map(|content| ArchiveFile {
                 content,
                 unix_mode: 0o100644,
-                zip_datetime: [2026, 11, 29, 0, 0, 0],
+                mtime: [2026, 11, 29, 0, 0, 0],
                 source_metrics: None,
             })
             .collect(),
@@ -845,12 +845,12 @@ async fn commit_publishes_verified_packs_metadata_and_reuses_content() -> anyhow
             files.push(ArchiveFile {
                 content: file,
                 unix_mode: 0o100644,
-                zip_datetime: [2026, 11, 29, 0, 0, 0],
+                mtime: [2026, 11, 29, 0, 0, 0],
                 source_metrics: None,
             });
         }
         let manifest = ArchiveManifest {
-            version: 1,
+            version: 4,
             chunker: "fastcdc-2020".into(),
             parameters: [32768, 131072, 524288],
             compression: "zstd-independent-frames".into(),

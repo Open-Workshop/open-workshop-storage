@@ -20,8 +20,6 @@ pub struct AppConfig {
     pub transfer_upload_timeout_seconds: Option<f64>,
     pub transfer_download_timeout_seconds: Option<f64>,
     pub transfer_callback_timeout_seconds: Option<f64>,
-    pub seven_zip_timeout_seconds: Option<f64>,
-    pub seven_zip_idle_timeout_seconds: Option<f64>,
     pub access_service_timeout_seconds: u64,
     pub blurhash_compute_concurrency: usize,
     pub blurhash_report_queue_capacity: usize,
@@ -73,9 +71,6 @@ impl AppConfig {
             read_env_optional_f64_positive("TRANSFER_DOWNLOAD_TIMEOUT_SECONDS");
         let transfer_callback_timeout_seconds =
             read_env_optional_f64_positive("TRANSFER_CALLBACK_TIMEOUT_SECONDS");
-        let seven_zip_timeout_seconds = read_env_optional_f64_positive("SEVEN_ZIP_TIMEOUT_SECONDS");
-        let seven_zip_idle_timeout_seconds =
-            read_env_optional_f64_positive("SEVEN_ZIP_IDLE_TIMEOUT_SECONDS");
         let access_service_timeout_seconds = read_env_u64("ACCESS_SERVICE_TIMEOUT_SECONDS")?;
         let blurhash_cache_size = read_env_usize("BLURHASH_CACHE_SIZE")?;
         let blurhash_cache_max_bytes = read_env_usize("BLURHASH_CACHE_MAX_BYTES")?;
@@ -103,8 +98,6 @@ impl AppConfig {
             transfer_upload_timeout_seconds,
             transfer_download_timeout_seconds,
             transfer_callback_timeout_seconds,
-            seven_zip_timeout_seconds,
-            seven_zip_idle_timeout_seconds,
             access_service_timeout_seconds,
             blurhash_compute_concurrency: read_env_usize("BLURHASH_COMPUTE_CONCURRENCY")?,
             blurhash_report_queue_capacity: read_env_usize("BLURHASH_REPORT_QUEUE_CAPACITY")?,
@@ -176,8 +169,6 @@ impl AppConfig {
             transfer_upload_timeout_seconds: Some(3600.0),
             transfer_download_timeout_seconds: Some(3600.0),
             transfer_callback_timeout_seconds: Some(30.0),
-            seven_zip_timeout_seconds: Some(3600.0),
-            seven_zip_idle_timeout_seconds: Some(60.0),
             access_service_timeout_seconds: 30,
             blurhash_compute_concurrency: 4,
             blurhash_report_queue_capacity: 1024,

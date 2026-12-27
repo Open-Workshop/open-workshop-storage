@@ -323,7 +323,7 @@ class LoaderEndToEnd(unittest.TestCase):
                         self.assertEqual(cur.fetchone()[0], "complete")
                     self.assertEqual(blob[:4], b"OWM1")
                     manifest = msgpack.unpackb(zstandard.ZstdDecompressor().decompress(blob[4:]), raw=False)
-                    self.assertEqual(manifest["version"], 3)
+                    self.assertEqual(manifest["version"], 4)
                     # The future reader can emit TAR metadata frames and the
                     # stored independent data frames without recompression.
                     tar_zstd = bytearray()

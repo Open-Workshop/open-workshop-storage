@@ -404,7 +404,7 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     use crate::loader::dedup::service::{worker, Settings};
     use object_store::{aws::AmazonS3Builder, prefix::PrefixStore, ObjectStore, ObjectStoreExt};
     use std::{
-        io::{Cursor, Read, Write},
+        io::{Cursor, Read},
         os::unix::fs::PermissionsExt,
         time::Duration,
     };
@@ -545,11 +545,8 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         },
         shutdown.clone(),
     ));
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let content = format!("unique roundtrip {}", uuid::Uuid::new_v4());
-    zip.start_file("file.txt", zip::write::SimpleFileOptions::default())?;
-    zip.write_all(content.as_bytes())?;
-    let bytes = zip.finish()?.into_inner();
+    let bytes = crate::loader::dedup::zip_fixture::zip_files(&[("file.txt", content.as_bytes())]);
     let id = uuid::Uuid::new_v4();
     let response = app
         .clone()
@@ -928,10 +925,10 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         .with_simple_exporter(StopAfterPreparation(shutdown.clone()))
         .build();
     opentelemetry::global::set_tracer_provider(trace_provider.clone());
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file("on-shutdown.txt", zip::write::SimpleFileOptions::default())?;
-    zip.write_all(b"persisted before shutdown")?;
-    let final_bytes = zip.finish()?.into_inner();
+    let final_bytes = crate::loader::dedup::zip_fixture::zip_files(&[(
+        "on-shutdown.txt",
+        b"persisted before shutdown",
+    )]);
     let final_id = uuid::Uuid::new_v4();
     let response = app
         .clone()
@@ -998,10 +995,10 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         },
         forced_shutdown,
     ));
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file("interrupted.txt", zip::write::SimpleFileOptions::default())?;
-    zip.write_all(format!("unique interrupted data {}", uuid::Uuid::new_v4()).as_bytes())?;
-    let interrupted_bytes = zip.finish()?.into_inner();
+    let interrupted_bytes = crate::loader::dedup::zip_fixture::zip_files(&[(
+        "interrupted.txt",
+        format!("unique interrupted data {}", uuid::Uuid::new_v4()).as_bytes(),
+    )]);
     let interrupted_id = uuid::Uuid::new_v4();
     let response = app
         .clone()

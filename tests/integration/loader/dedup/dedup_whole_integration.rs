@@ -125,7 +125,7 @@ async fn whole_file_versions_publish_atomically_and_retire_safely() -> anyhow::R
     std::fs::create_dir(&root)?;
     let mut spool = Staging::create(&root, 1024 * 1024)?;
     let empty_archive = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),

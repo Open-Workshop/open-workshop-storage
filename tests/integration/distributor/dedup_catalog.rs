@@ -139,7 +139,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 2,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -147,7 +147,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         files: vec![ArchiveFile {
             content: file,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],
@@ -156,7 +156,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
             path: "data/link.txt".into(),
             target: b"test.txt".to_vec(),
             unix_mode: 0o120777,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
         }],
     };
     let key = format!("archive/mods/42/{}.zip", uuid::Uuid::new_v4());

@@ -380,7 +380,7 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -388,7 +388,7 @@ async fn interrupted_archive_reuses_the_same_pack_after_restart() -> anyhow::Res
         files: vec![ArchiveFile {
             content,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 13, 0, 0, 0],
+            mtime: [2026, 12, 13, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],
@@ -733,7 +733,7 @@ async fn checksum_mode_samples_and_recovers_ambiguous_puts() {
 #[test]
 fn optional_sketch_cannot_reject_an_otherwise_valid_manifest() {
     let manifest = ArchiveManifest {
-        version: 3,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -748,12 +748,9 @@ fn optional_sketch_cannot_reject_an_otherwise_valid_manifest() {
                 }],
             },
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: Some(SourceFileMetrics {
                 sha256: [9; 32],
-                zip_compressed_bytes: 20,
-                zip_crc32: 1,
-                zip_method: 8,
                 text_sketch: Some(TextSketch {
                     version: 1,
                     windows: 1,

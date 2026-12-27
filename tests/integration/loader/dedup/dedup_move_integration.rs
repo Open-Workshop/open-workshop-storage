@@ -32,7 +32,7 @@ async fn put_archive(
         &mut spool,
     )?;
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -40,7 +40,7 @@ async fn put_archive(
         files: vec![ArchiveFile {
             content,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: None,
         }],
         directories: vec![],

@@ -56,8 +56,6 @@ pub struct ArchivePlan {
 pub enum PlanError {
     #[error("invalid archive manifest: {0}")]
     Manifest(#[from] crate::shared::dedup_format::ManifestCodecError),
-    #[error("unsupported archive chunk compression")]
-    UnsupportedCompression,
     #[error("missing chunk or mismatched chunk size")]
     MissingChunk,
     #[error("invalid physical chunk location: {0}")]
@@ -148,14 +146,6 @@ pub fn build(
     metadata_budget: usize,
 ) -> Result<ArchivePlan, PlanError> {
     manifest.validate()?;
-    let known_level = manifest
-        .compression
-        .strip_prefix("zstd-")
-        .and_then(|v| v.parse::<u8>().ok())
-        .is_some_and(|level| (1..=22).contains(&level));
-    if manifest.compression != "zstd-independent-frames" && !known_level {
-        return Err(PlanError::UnsupportedCompression);
-    }
     if max_range_bytes == 0 {
         return Err(crate::shared::dedup_format::RangeError::InvalidLimit.into());
     }
@@ -172,9 +162,7 @@ pub fn build(
         .collect();
     for directory in &manifest.directories {
         let info = directory_metadata.get(directory.as_str());
-        let (mode, time) = info.map_or((0o755, DEFAULT_DIRECTORY_TIME), |v| {
-            (v.unix_mode, v.zip_datetime)
-        });
+        let (mode, time) = info.map_or((0o755, DEFAULT_DIRECTORY_TIME), |v| (v.unix_mode, v.mtime));
         builder.push(Segment::Inline(tar_frames::directory(
             directory, mode, time,
         )?))?;
@@ -185,7 +173,7 @@ pub fn build(
             &file.content.path,
             file.content.plain_size,
             file.unix_mode,
-            file.zip_datetime,
+            file.mtime,
         )?))?;
         unpacked_bytes = unpacked_bytes
             .checked_add(file.content.plain_size)
@@ -283,7 +271,7 @@ pub fn build(
             &link.path,
             &link.target,
             link.unix_mode,
-            link.zip_datetime,
+            link.mtime,
         )?))?;
     }
     builder.push(Segment::Inline(tar_frames::end_of_archive()?))?;

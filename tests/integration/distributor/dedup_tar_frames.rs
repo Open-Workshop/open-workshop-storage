@@ -79,7 +79,7 @@ fn plans_archive_from_shared_frames_without_recompressing_content() {
     let first_id = ChunkId([1; 32]);
     let second_id = ChunkId([2; 32]);
     let manifest = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -103,7 +103,7 @@ fn plans_archive_from_shared_frames_without_recompressing_content() {
                 ],
             },
             unix_mode: 0o644,
-            zip_datetime: DATE,
+            mtime: DATE,
             source_metrics: None,
         }],
     };

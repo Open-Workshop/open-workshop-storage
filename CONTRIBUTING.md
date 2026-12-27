@@ -14,7 +14,7 @@
 
 ## Локальные проверки
 
-Нужны Rust с `rustfmt` и `clippy`, Python 3.11+ для проверки регистрации тестов, а для архивных сценариев — `7z` (`p7zip-full` на Ubuntu). Из корня репозитория:
+Нужны Rust с `rustfmt` и `clippy`, Python 3.11+ для проверки регистрации тестов, для сборки libarchive нужны системные пакеты (`cmake pkg-config libclang-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libssl-dev libxml2-dev libacl1-dev` на Ubuntu). Из корня репозитория:
 
 ```sh
 python3 scripts/check_test_targets.py

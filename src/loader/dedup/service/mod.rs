@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 
 use crate::{
-    loader::dedup::archive::{prepare_zip, ArchiveLimits},
+    loader::dedup::archive::{prepare_archive, ArchiveLimits},
     loader::dedup::commit::{
         cleanup_abandoned_packs, commit_archive, commit_archive_move, commit_batch, commit_delete,
         reconcile_interrupted_intents, BatchItem, IngestMetrics,

@@ -3,9 +3,12 @@
 use std::collections::HashMap;
 use std::io::{self, Cursor, Write};
 
-use open_workshop_storage::loader::dedup::archive::{prepare_zip, ArchiveError, ArchiveLimits};
+use open_workshop_storage::loader::dedup::archive::{prepare_archive, ArchiveError, ArchiveLimits};
 use open_workshop_storage::loader::dedup::experimental::{ChunkId, ChunkParams, ChunkSink};
-use zip::write::SimpleFileOptions;
+#[path = "../../../common/zip_fixture.rs"]
+mod fixture;
+use fixture::{entries, zip_files};
+use open_workshop_storage::loader::dedup::experimental::ArchiveManifest;
 
 #[derive(Default)]
 struct Store(HashMap<ChunkId, Vec<u8>>);
@@ -36,14 +39,16 @@ fn limits() -> ArchiveLimits {
     }
 }
 
-fn zip_files(names: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, content) in names {
-        w.start_file(*name, options).unwrap();
-        w.write_all(content).unwrap();
-    }
-    w.finish().unwrap().into_inner()
+fn ingest<T: AsRef<[u8]>>(
+    source: Cursor<T>,
+    params: ChunkParams,
+    level: i32,
+    limits: ArchiveLimits,
+    store: &mut Store,
+) -> Result<ArchiveManifest, ArchiveError> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(source.into_inner().as_ref())?;
+    prepare_archive(&file, None, params, level, limits, store)
 }
 
 #[test]
@@ -51,7 +56,7 @@ fn accepts_zip_with_zero_padding_after_directory() {
     let mut source = zip_files(&[("file.txt", b"padded archive")]);
     source.resize(source.len() + 7657, 0);
     let mut store = Store::default();
-    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    let manifest = ingest(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
     assert_eq!(manifest.files[0].content.path, "file.txt");
     let chunk = manifest.files[0].content.chunks[0].id;
     assert_eq!(
@@ -61,7 +66,7 @@ fn accepts_zip_with_zero_padding_after_directory() {
     let mut unexpected_trailing_data = zip_files(&[("file.txt", b"padded archive")]);
     unexpected_trailing_data.extend_from_slice(b"not padding");
     assert!(matches!(
-        prepare_zip(
+        ingest(
             Cursor::new(unexpected_trailing_data),
             params(),
             1,
@@ -74,17 +79,9 @@ fn accepts_zip_with_zero_padding_after_directory() {
 
 #[test]
 fn accepts_current_directory_prefix_without_permitting_escape() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_directory("./", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .start_file("./folder/file.txt", SimpleFileOptions::default())
-        .unwrap();
-    writer.write_all(b"contents").unwrap();
-    let source = writer.finish().unwrap().into_inner();
+    let source = zip_files(&[("./", b""), ("./folder/file.txt", b"contents")]);
     let mut store = Store::default();
-    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    let manifest = ingest(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
     assert_eq!(manifest.files[0].content.path, "folder/file.txt");
     let chunk = manifest.files[0].content.chunks[0].id;
     assert_eq!(
@@ -92,7 +89,7 @@ fn accepts_current_directory_prefix_without_permitting_escape() {
         b"contents"
     );
     let unsafe_path = zip_files(&[("./../escape", b"x")]);
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(unsafe_path),
         params(),
         1,
@@ -101,7 +98,7 @@ fn accepts_current_directory_prefix_without_permitting_escape() {
     )
     .is_err());
     let colliding = zip_files(&[("file", b"first"), ("./file", b"second")]);
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(colliding),
         params(),
         1,
@@ -113,24 +110,13 @@ fn accepts_current_directory_prefix_without_permitting_escape() {
 
 #[test]
 fn accepts_repeated_identical_empty_directory_entries() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_directory("a/", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .add_directory("b/", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .start_file("a/file.txt", SimpleFileOptions::default())
-        .unwrap();
-    writer.write_all(b"contents").unwrap();
-    let mut source = writer.finish().unwrap().into_inner();
+    let mut source = zip_files(&[("a/", b""), ("b/", b""), ("a/file.txt", b"contents")]);
     for i in 0..source.len() - 1 {
         if source[i..i + 2] == *b"b/" {
             source[i] = b'a';
         }
     }
-    let manifest = prepare_zip(
+    let manifest = ingest(
         Cursor::new(source),
         params(),
         1,
@@ -144,14 +130,7 @@ fn accepts_repeated_identical_empty_directory_entries() {
 
 #[test]
 fn rejects_repeated_directory_with_different_metadata() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_directory("a/", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .add_directory("b/", SimpleFileOptions::default())
-        .unwrap();
-    let mut source = writer.finish().unwrap().into_inner();
+    let mut source = zip_files(&[("a/", b""), ("b/", b"")]);
     for i in 0..source.len() - 1 {
         if source[i..i + 2] == *b"b/" {
             source[i] = b'a';
@@ -166,7 +145,7 @@ fn rejects_repeated_directory_with_different_metadata() {
         .0;
     source[second + 12] ^= 1;
     assert!(matches!(
-        prepare_zip(
+        ingest(
             Cursor::new(source),
             params(),
             1,
@@ -181,7 +160,7 @@ fn rejects_repeated_directory_with_different_metadata() {
 fn accepts_zip_lzma_member() {
     let source = include_bytes!("../../../fixtures/loader/dedup/zip_lzma.zip");
     let mut store = Store::default();
-    let manifest = prepare_zip(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
+    let manifest = ingest(Cursor::new(source), params(), 1, limits(), &mut store).unwrap();
     assert_eq!(manifest.files[0].content.path, "mod/content.txt");
     let chunk = manifest.files[0].content.chunks[0].id;
     assert_eq!(
@@ -196,21 +175,22 @@ fn rejects_lzma_dictionary_above_configured_memory_limit_before_decoding() {
     let bounded = ArchiveLimits {
         max_file_bytes: 100_000,
         max_unpacked_bytes: 100_000,
-        max_lzma_dictionary_bytes: 4096,
+        max_lzma_dictionary_bytes: 8 * 1024 * 1024 - 1,
         ..limits()
     };
     let mut store = Store::default();
     assert!(matches!(
-        prepare_zip(Cursor::new(source), params(), 1, bounded, &mut store),
+        ingest(Cursor::new(source), params(), 1, bounded, &mut store),
         Err(ArchiveError::LzmaDictionaryLimit)
     ));
     assert!(store.0.is_empty());
-    let manifest = prepare_zip(
+    let manifest = ingest(
         Cursor::new(source),
         params(),
         1,
         ArchiveLimits {
-            max_lzma_dictionary_bytes: 65536,
+            // libarchive allocates the declared dictionary even for a 64 KiB file.
+            max_lzma_dictionary_bytes: 8 * 1024 * 1024,
             ..bounded
         },
         &mut store,
@@ -225,15 +205,7 @@ fn rejects_lzma_dictionary_above_configured_memory_limit_before_decoding() {
 
 #[test]
 fn dos_directory_without_directory_attribute_is_preserved() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_directory("folder/", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .start_file("folder/file.txt", SimpleFileOptions::default())
-        .unwrap();
-    writer.write_all(b"contents").unwrap();
-    let mut source = writer.finish().unwrap().into_inner();
+    let mut source = zip_files(&[("folder/", b""), ("folder/file.txt", b"contents")]);
     let header = source
         .windows(4)
         .position(|bytes| bytes == b"PK\x01\x02")
@@ -243,7 +215,7 @@ fn dos_directory_without_directory_attribute_is_preserved() {
     source[header + 5] = 0;
     source[header + 38..header + 42].copy_from_slice(&0x20u32.to_le_bytes());
     let mut store = Store::default();
-    let manifest = prepare_zip(Cursor::new(&source), params(), 1, limits(), &mut store).unwrap();
+    let manifest = ingest(Cursor::new(&source), params(), 1, limits(), &mut store).unwrap();
     assert_eq!(manifest.directories, ["folder"]);
     assert_eq!(manifest.directory_metadata[0].unix_mode & 0o777, 0o775);
     assert_eq!(manifest.files.len(), 1);
@@ -258,7 +230,7 @@ fn dos_directory_without_directory_attribute_is_preserved() {
 #[test]
 fn slash_terminated_entry_with_data_is_not_silently_discarded() {
     let source = zip_files(&[("folder/", b"must-not-disappear")]);
-    let error = prepare_zip(
+    let error = ingest(
         Cursor::new(source),
         params(),
         1,
@@ -279,7 +251,7 @@ fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
     ]);
     let before = original.clone();
     let mut store = Store::default();
-    let manifest = prepare_zip(Cursor::new(&original), params(), 1, limits(), &mut store).unwrap();
+    let manifest = ingest(Cursor::new(&original), params(), 1, limits(), &mut store).unwrap();
     assert_eq!(before, original);
     assert_eq!(manifest.files.len(), 3);
     assert_eq!(store.0.len(), 1);
@@ -293,20 +265,13 @@ fn zip_members_are_recoverable_and_duplicate_contents_share_chunks() {
         b"hello"
     );
     assert!(manifest.files[2].content.chunks.is_empty());
-    assert_eq!(manifest.version, 3);
-    let zip = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
+    assert_eq!(manifest.version, 4);
     for (index, expected) in [b"hello".as_slice(), b"hello", b""].iter().enumerate() {
         let metrics = manifest.files[index].source_metrics.as_ref().unwrap();
         assert_eq!(
             metrics.sha256.as_slice(),
             Sha256::digest(expected).as_slice()
         );
-        let entry = zip.file_names().nth(index).unwrap().unwrap().into_owned();
-        let mut reader = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
-        let source = reader.by_name(&entry).unwrap();
-        assert_eq!(metrics.zip_compressed_bytes, source.compressed_size());
-        assert_eq!(metrics.zip_crc32, source.crc32());
-        assert_eq!(metrics.zip_method, 8);
     }
     let encoded = open_workshop_storage::loader::dedup::experimental::encode_archive_manifest(
         &manifest, 1_000_000,
@@ -336,7 +301,7 @@ fn text_sketch_is_bounded_stable_and_tracks_similar_xml() {
         ("changed.xml", changed.as_bytes()),
         ("already.webp", text.as_bytes()),
     ]);
-    let manifest = prepare_zip(
+    let manifest = ingest(
         Cursor::new(zip),
         params(),
         1,
@@ -403,17 +368,14 @@ fn text_sketch_is_bounded_stable_and_tracks_similar_xml() {
 
 #[test]
 fn text_sketch_budget_is_bounded_per_archive() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..8200 {
-        writer
-            .start_file(format!("{i:05}.xml"), SimpleFileOptions::default())
-            .unwrap();
-        writer
-            .write_all(b"01234567890123456789012345678901")
-            .unwrap();
-    }
-    let bytes = writer.finish().unwrap().into_inner();
-    let manifest = prepare_zip(
+    let names: Vec<_> = (0..8200).map(|i| format!("{i:05}.xml")).collect();
+    let bytes = zip_files(
+        &names
+            .iter()
+            .map(|s| (s.as_str(), b"01234567890123456789012345678901".as_slice()))
+            .collect::<Vec<_>>(),
+    );
+    let manifest = ingest(
         Cursor::new(bytes),
         params(),
         1,
@@ -461,7 +423,7 @@ fn benchmark_text_sketch_overhead() {
     let binary = zip_files(&[("data.bin", text.as_bytes())]);
     let xml = zip_files(&[("data.xml", text.as_bytes())]);
     let start = std::time::Instant::now();
-    let base = prepare_zip(
+    let base = ingest(
         Cursor::new(binary),
         params(),
         1,
@@ -471,8 +433,7 @@ fn benchmark_text_sketch_overhead() {
     .unwrap();
     let base_time = start.elapsed();
     let start = std::time::Instant::now();
-    let sketched =
-        prepare_zip(Cursor::new(xml), params(), 1, limits, &mut Store::default()).unwrap();
+    let sketched = ingest(Cursor::new(xml), params(), 1, limits, &mut Store::default()).unwrap();
     let sketch_time = start.elapsed();
     assert!(base.files[0]
         .source_metrics
@@ -497,7 +458,7 @@ fn benchmark_text_sketch_overhead() {
 #[test]
 fn unsafe_and_duplicate_paths_are_rejected() {
     let unsafe_path = zip_files(&[("../escape", b"x")]);
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(unsafe_path),
         params(),
         1,
@@ -513,7 +474,7 @@ fn unsafe_and_duplicate_paths_are_rejected() {
             duplicate[i + 3] = b'e';
         }
     }
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(duplicate),
         params(),
         1,
@@ -532,7 +493,7 @@ fn limits_are_checked_before_committing_a_manifest() {
         ..limits()
     };
     assert!(matches!(
-        prepare_zip(Cursor::new(data), params(), 1, too_small, &mut store),
+        ingest(Cursor::new(data), params(), 1, too_small, &mut store),
         Err(ArchiveError::Limit)
     ));
     assert!(store.0.is_empty());
@@ -542,7 +503,7 @@ fn limits_are_checked_before_committing_a_manifest() {
 fn truncated_zip_is_rejected() {
     let mut data = zip_files(&[("file", b"12345")]);
     data.truncate(data.len() / 2);
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(data),
         params(),
         1,
@@ -554,22 +515,17 @@ fn truncated_zip_is_rejected() {
 
 #[test]
 fn corrupt_member_is_rejected() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .start_file(
-            "file",
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-        )
-        .unwrap();
-    writer.write_all(b"unique-content-for-crc-check").unwrap();
-    let mut data = writer.finish().unwrap().into_inner();
+    let mut data = entries(
+        &[("file.txt", b"unique-content-for-crc-check", 0o100644)],
+        false,
+    );
     let needle = b"unique-content-for-crc-check";
     let pos = data
         .windows(needle.len())
         .position(|v| v == needle)
         .unwrap();
     data[pos] ^= 1;
-    assert!(prepare_zip(
+    assert!(ingest(
         Cursor::new(data),
         params(),
         1,
@@ -581,19 +537,11 @@ fn corrupt_member_is_rejected() {
 
 #[test]
 fn explicit_directory_metadata_is_preserved() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_directory(
-            "folder/",
-            SimpleFileOptions::default().unix_permissions(0o750),
-        )
-        .unwrap();
-    writer
-        .start_file("folder/x", SimpleFileOptions::default())
-        .unwrap();
-    writer.write_all(b"x").unwrap();
-    let archive = writer.finish().unwrap().into_inner();
-    let manifest = prepare_zip(
+    let archive = entries(
+        &[("folder/", b"", 0o040750), ("folder/x", b"x", 0o100644)],
+        false,
+    );
+    let manifest = ingest(
         Cursor::new(archive),
         params(),
         1,
@@ -612,16 +560,8 @@ fn symlink_target_is_preserved_without_following_it() {
     use open_workshop_storage::loader::dedup::experimental::{
         decode_archive_manifest, encode_archive_manifest,
     };
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .add_symlink(
-            "folder/global.lua",
-            "..\\global.lua",
-            SimpleFileOptions::default().unix_permissions(0o666),
-        )
-        .unwrap();
-    let archive = writer.finish().unwrap().into_inner();
-    let manifest = prepare_zip(
+    let archive = entries(&[("folder/global.lua", b"..\\global.lua", 0o120666)], false);
+    let manifest = ingest(
         Cursor::new(archive),
         params(),
         1,
@@ -629,7 +569,7 @@ fn symlink_target_is_preserved_without_following_it() {
         &mut Store::default(),
     )
     .unwrap();
-    assert_eq!(manifest.version, 3);
+    assert_eq!(manifest.version, 4);
     assert!(manifest.files.is_empty());
     assert_eq!(manifest.symlinks.len(), 1);
     assert_eq!(manifest.symlinks[0].path, "folder/global.lua");
@@ -639,4 +579,90 @@ fn symlink_target_is_preserved_without_following_it() {
         decode_archive_manifest(&stored, 1024 * 1024).unwrap(),
         manifest
     );
+}
+
+#[test]
+fn signed_formats_stream_the_same_content_into_one_store() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loader/dedup");
+    let mut store = Store::default();
+    for format in ["7z", "tar", "tar.gz", "tar.xz", "tar.zst"] {
+        let source = std::fs::File::open(root.join(format!("mod.{format}"))).unwrap();
+        let manifest = prepare_archive(&source, Some(format), params(), 1, limits(), &mut store)
+            .unwrap_or_else(|e| panic!("{format}: {e:?}"));
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].content.path, "mod.txt");
+        assert_eq!(manifest.files[0].mtime, [2021, 1, 1, 12, 0, 0]);
+        let chunk = manifest.files[0].content.chunks[0].id;
+        assert_eq!(
+            zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+            b"Open Workshop\n"
+        );
+        assert_eq!(store.0.len(), 1);
+        let mut too_small = limits();
+        too_small.max_unpacked_bytes = 13;
+        assert!(matches!(
+            prepare_archive(&source, Some(format), params(), 1, too_small, &mut store),
+            Err(ArchiveError::Limit)
+        ));
+        assert!(matches!(
+            prepare_archive(&source, Some("zip"), params(), 1, limits(), &mut store),
+            Err(ArchiveError::Format)
+        ));
+    }
+}
+
+#[test]
+fn rar_variants_are_read_without_extracting_links() {
+    for (name, expected) in [
+        ("rar4.rar", b"test text document\r\n".as_slice()),
+        ("rar5.rar", b"hello libarchive test suite!\n"),
+    ] {
+        let source = std::fs::File::open(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/loader/dedup")
+                .join(name),
+        )
+        .unwrap();
+        let mut store = Store::default();
+        let manifest =
+            prepare_archive(&source, Some("rar"), params(), 1, limits(), &mut store).unwrap();
+        let chunk = manifest.files[0].content.chunks[0].id;
+        assert_eq!(
+            zstd::stream::decode_all(Cursor::new(&store.0[&chunk])).unwrap(),
+            expected
+        );
+        if name == "rar4.rar" {
+            assert_eq!(manifest.symlinks[0].target, b"test.txt");
+            assert_eq!(manifest.files.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn encrypted_deflate64_unknown_and_special_entries_fail_closed() {
+    for (index, value) in [(8, 1), (10, 9)] {
+        let mut data = zip_files(&[("test", b"content")]);
+        let pos = data.windows(4).position(|s| s == b"PK\x01\x02").unwrap();
+        data[pos + index] = value;
+        let mut store = Store::default();
+        let err = ingest(Cursor::new(data), params(), 1, limits(), &mut store).unwrap_err();
+        assert!(matches!(
+            (value, err),
+            (1, ArchiveError::Encrypted) | (9, ArchiveError::Deflate64)
+        ));
+        assert!(store.0.is_empty());
+    }
+    for data in [
+        b"not an archive".to_vec(),
+        entries(&[("fifo", b"", 0o010644)], false),
+    ] {
+        assert!(ingest(
+            Cursor::new(data),
+            params(),
+            1,
+            limits(),
+            &mut Store::default()
+        )
+        .is_err());
+    }
 }

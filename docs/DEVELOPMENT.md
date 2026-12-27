@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Rust toolchain with `cargo`
-- `7z` available in `PATH`
+- CMake, libclang and the codec development packages listed in README.md
 
 ## Setup
 

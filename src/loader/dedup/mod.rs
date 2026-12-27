@@ -13,3 +13,7 @@ pub mod staging;
 pub mod whole;
 #[cfg(feature = "dedup-storage")]
 pub mod whole_transfer;
+
+#[cfg(all(test, feature = "dedup-storage", unix))]
+#[path = "../../../tests/common/zip_fixture.rs"]
+pub(crate) mod zip_fixture;

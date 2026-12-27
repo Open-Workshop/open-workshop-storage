@@ -1,5 +1,4 @@
 pub mod access_client;
-pub mod archive;
 pub mod auth;
 pub mod config;
 #[cfg(feature = "dedup-storage")]

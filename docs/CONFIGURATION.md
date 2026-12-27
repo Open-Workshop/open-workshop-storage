@@ -93,12 +93,12 @@ multi-worker loader deployment.
 
 ## Required External Dependency
 
-`7z` must be available in `PATH`.
+Loader links libarchive at build time. Install its build dependencies.
 
 Ubuntu / Debian:
 
 ```bash
-sudo apt install -y p7zip-full
+sudo apt install -y cmake pkg-config libclang-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libssl-dev libxml2-dev libacl1-dev
 ```
 
 ## Minimal Example
@@ -120,8 +120,6 @@ export TRANSFER_REPACK_CONCURRENCY=8
 export TRANSFER_UPLOAD_TIMEOUT_SECONDS=3600
 export TRANSFER_DOWNLOAD_TIMEOUT_SECONDS=3600
 export TRANSFER_CALLBACK_TIMEOUT_SECONDS=30
-export SEVEN_ZIP_TIMEOUT_SECONDS=3600
-export SEVEN_ZIP_IDLE_TIMEOUT_SECONDS=60
 export ACCESS_SERVICE_TIMEOUT_SECONDS=30
 export BLURHASH_CACHE_SIZE=4096
 export BLURHASH_CACHE_TTL_SECONDS=604800

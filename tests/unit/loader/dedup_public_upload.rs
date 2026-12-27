@@ -399,7 +399,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         + 300;
-    let payload = serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"create","pack_format":"zip"});
+    let payload = serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"create","pack_format":"7z"});
     let valid = token("test-only-secret", payload.clone());
     let send = |auth: &str, query: &str, content: &'static str| {
         Request::post(format!("/transfer/upload{query}"))
@@ -446,6 +446,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(job.object_key, format!("prepared/archive/{id}"));
     assert_eq!(job.attributes["upload"]["mod_id"], 42);
     assert_eq!(job.attributes["upload"]["mode"], "create");
+    assert_eq!(job.attributes["upload"]["pack_format"], "7z");
     let do_move = |authorized: bool, path: &str| {
         let grant = if authorized {
             management_token(
@@ -547,7 +548,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(registered, 1);
     let other_claims = token(
         "test-only-secret",
-        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":43,"mode":"create"}),
+        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","pack_format":"zip","mod_id":43,"mode":"create"}),
     );
     assert_eq!(
         app.clone()
@@ -562,7 +563,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     incoming.put(interrupted, 3, Body::from("old")).await?;
     let interrupted_token = token(
         "test-only-secret",
-        serde_json::json!({"job_id":interrupted.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"replace"}),
+        serde_json::json!({"job_id":interrupted.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"replace","pack_format":"zip"}),
     );
     assert_eq!(
         app.clone()

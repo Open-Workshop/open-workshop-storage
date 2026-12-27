@@ -58,7 +58,7 @@ fn fixture() -> (ArchiveManifest, HashMap<ChunkId, StoredChunk>, Vec<u8>) {
                 ],
             },
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: None,
         },
         ArchiveFile {
@@ -68,12 +68,12 @@ fn fixture() -> (ArchiveManifest, HashMap<ChunkId, StoredChunk>, Vec<u8>) {
                 chunks: vec![],
             },
             unix_mode: 0o100644,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
             source_metrics: None,
         },
     ];
     let manifest = ArchiveManifest {
-        version: 2,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -85,7 +85,7 @@ fn fixture() -> (ArchiveManifest, HashMap<ChunkId, StoredChunk>, Vec<u8>) {
             path: "data/link".into(),
             target: b"a.txt".to_vec(),
             unix_mode: 0o120777,
-            zip_datetime: [2026, 12, 3, 0, 0, 0],
+            mtime: [2026, 12, 3, 0, 0, 0],
         }],
     };
     (manifest, chunks, pack)

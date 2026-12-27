@@ -230,11 +230,11 @@ fn sample_archive_manifest() -> open_workshop_storage::loader::dedup::experiment
         ArchiveFile, ArchiveManifest, ChunkRef,
     };
     ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
-        compression: "zstd-3".into(),
-        new_chunks_compression_level: None,
+        compression: "zstd-independent-frames".into(),
+        new_chunks_compression_level: Some(3),
         files: vec![ArchiveFile {
             content: FileManifest {
                 path: "assets/иконка.bin".into(),
@@ -245,7 +245,7 @@ fn sample_archive_manifest() -> open_workshop_storage::loader::dedup::experiment
                 }],
             },
             unix_mode: 33188,
-            zip_datetime: [2026, 11, 29, 17, 30, 0],
+            mtime: [2026, 11, 29, 17, 30, 0],
             source_metrics: None,
         }],
         directories: vec!["assets".into()],
@@ -266,7 +266,9 @@ fn compact_metadata_round_trips_and_keeps_json_worker_compatible() {
         original
     );
     let mut mixed = original.clone();
-    mixed.compression = "zstd-independent-frames".into();
+    mixed.compression = "zstd-3".into();
+    assert!(mixed.validate().is_err());
+    mixed.compression = original.compression.clone();
     mixed.new_chunks_compression_level = Some(1);
     let encoded = encode_archive_manifest(&mixed, 1024 * 1024).unwrap();
     assert_eq!(
@@ -283,7 +285,9 @@ fn compact_metadata_round_trips_and_keeps_json_worker_compatible() {
 #[test]
 fn compact_metadata_reads_python_encoded_binary_digest_fixture() {
     use open_workshop_storage::loader::dedup::experimental::decode_archive_manifest;
-    let fixture = include_bytes!("../../../fixtures/dedup-manifest-v1.msgpack.zst");
+    let old = include_bytes!("../../../fixtures/dedup-manifest-v1.msgpack.zst");
+    assert!(decode_archive_manifest(old, 1024 * 1024).is_err());
+    let fixture = include_bytes!("../../../fixtures/dedup-manifest-v4.msgpack.zst");
     assert_eq!(
         decode_archive_manifest(fixture, 1024 * 1024).unwrap(),
         sample_archive_manifest()

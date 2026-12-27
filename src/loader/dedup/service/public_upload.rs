@@ -390,13 +390,12 @@ pub(super) fn claims(
         }
         return image_claims(&payload, id, external_id);
     }
-    if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("archive")
-        || payload
-            .get("pack_format")
-            .and_then(|v| v.as_str())
-            .unwrap_or("zip")
-            != "zip"
-    {
+    let format = payload
+        .get("pack_format")
+        .and_then(|v| v.as_str())
+        .filter(|f| crate::loader::dedup::archive::ARCHIVE_FORMATS.contains(f))
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("archive") {
         return Err(StatusCode::FORBIDDEN);
     }
     let mod_id = payload
@@ -415,7 +414,7 @@ pub(super) fn claims(
         external_id: external_id.to_owned(),
         object_key: format!("prepared/archive/{id}"),
         operation: "ingest",
-        attributes: serde_json::json!({"upload":{"job_id":external_id,"mod_id":mod_id,"mode":mode}}),
+        attributes: serde_json::json!({"upload":{"job_id":external_id,"mod_id":mod_id,"mode":mode,"pack_format":format}}),
     })
 }
 

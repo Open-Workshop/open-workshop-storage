@@ -35,7 +35,7 @@ SHA-256. A Jaccard estimate can be formed from the smallest 16 hashes in the
 union; duplicates and very small sets need separate handling. No text is
 stored in the sketch. Collection is capped at 8,192 eligible files per archive
 in archive order; optional sketches are omitted if they alone would exceed the
-manifest size limit. Old manifests have no sketch and remain readable. Thus
+manifest size limit. Migrating to v4 preserves all available sketches. Thus
 absence means "not measured", not "dissimilar"; earlier migrated archives
 would require an explicit future backfill to obtain this metric.
 

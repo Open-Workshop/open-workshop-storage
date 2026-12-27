@@ -164,7 +164,7 @@ Start a background transfer from a download URL embedded in a transfer JWT.
 - `download_url`: required
 - `filename`: optional
 - `mod_id`: optional
-- `pack_format`: optional, currently only `zip`
+- `pack_format`: required for archives, one of zip, 7z, rar, tar, tar.gz, tar.xz or tar.zst
 - `pack_level`: optional, defaults to `3`
 - `max_bytes`: optional
 - `mode`: optional archive mode from Manager, typically `create` or `replace`
@@ -225,7 +225,7 @@ Image-specific fields:
 
 - raw body is streamed to disk
 - progress is emitted to `/transfer/ws/{job_id}`
-- archive uploads are inspected and repacked to ZIP
+- archive uploads are decoded by libarchive and stored as deduplicated chunks for tar.zst delivery
 - image uploads are converted to WebP
 - Manager receives success or error callback
 
@@ -273,7 +273,7 @@ The JWT must be valid for audience `storage` and must contain the same `job_id` 
 ### Notes
 
 - clients receive a current snapshot immediately after connect
-- `percent` is primarily used during archive extraction and repack
+- `percent` is primarily used during archive preparation
 - clients can reconnect and replace local state from the latest snapshot
 
 ### `POST` `/transfer/repack`
@@ -283,7 +283,7 @@ Repack an existing uploaded source file for a job.
 ### Form fields
 
 - `job_id`
-- `format` currently only `zip`
+- `format` accepts zip, 7z, rar, tar, tar.gz, tar.xz and tar.zst
 - `compression_level`
 - `token`
 

@@ -1,12 +1,15 @@
-//! ZIP ingestion for the new storage format. This module never modifies the source.
+//! Archive ingestion for the new storage format. This module never modifies the source.
 //!
 //! It only prepares content and metadata; committing data to persistent storage
 //! must be handled separately and atomically by the storage adapter.
 
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BinaryHeap, HashMap},
-    io::{Read, Seek, SeekFrom},
+    collections::{BinaryHeap, HashSet},
+    fs::File,
+    io::{self, Read},
+    os::fd::AsRawFd,
+    os::unix::fs::FileExt,
 };
 
 use crate::loader::dedup::experimental::{
@@ -131,13 +134,19 @@ pub struct ArchiveLimits {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
-    #[error("cannot read ZIP: {0}")]
-    Zip(#[from] zip::result::ZipError),
+    #[error("cannot decode archive: {0}")]
+    Decode(#[from] libarchive::Error),
+    #[error("unsupported archive or declared format does not match its signature")]
+    Format,
+    #[error("encrypted archives are not supported")]
+    Encrypted,
+    #[error("ZIP Deflate64 is not supported")]
+    Deflate64,
     #[error("archive exceeds configured limits")]
     Limit,
-    #[error("ZIP entry has a non-UTF-8 name")]
+    #[error("archive entry has a non-UTF-8 name")]
     InvalidName,
-    #[error("ZIP entry has an unsupported file type")]
+    #[error("archive entry has an unsupported file type")]
     UnsupportedFileType,
     #[error("ZIP LZMA dictionary exceeds configured memory limit")]
     LzmaDictionaryLimit,
@@ -151,162 +160,88 @@ pub enum ArchiveError {
     CompressionLevel,
     #[error("malformed or unsupported ZIP central directory")]
     InvalidDirectory,
-    #[error("ZIP has duplicate or conflicting entry names")]
+    #[error("archive has duplicate or conflicting entry names")]
     DuplicateNames,
-    #[error("reading ZIP directory failed: {0}")]
+    #[error("reading archive failed: {0}")]
     Io(#[from] std::io::Error),
 }
 
-// zip's filename index can collapse duplicate entries. Compare its length to
-// the EOCD count so an archive is never silently imported without some files.
-fn declared_entries<R: Read + Seek>(source: &mut R) -> Result<u64, ArchiveError> {
-    let end = source.seek(SeekFrom::End(0))?;
-    let tail_len = end.min(65_557) as usize;
-    let mut tail = vec![0; tail_len];
-    source.seek(SeekFrom::End(-(tail_len as i64)))?;
-    source.read_exact(&mut tail)?;
-    if tail.len() < 22 {
-        return Err(ArchiveError::InvalidDirectory);
+mod zip_index;
+
+pub const ARCHIVE_FORMATS: &[&str] = &["zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"];
+
+fn signature(file: &File) -> Result<&'static str, ArchiveError> {
+    let mut block = [0; 512];
+    let len = file.read_at(&mut block, 0)?;
+    match &block[..len] {
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Ok("zip"),
+        [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, ..] => Ok("7z"),
+        [b'R', b'a', b'r', b'!', 0x1a, 7, 0..=1, ..] => Ok("rar"),
+        [0x1f, 0x8b, 8, ..] => Ok("tar.gz"),
+        [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0, ..] => Ok("tar.xz"),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => Ok("tar.zst"),
+        bytes if len == 512 && &bytes[257..262] == b"ustar" => Ok("tar"),
+        _ => Err(ArchiveError::Format),
     }
-    let pos = (0..=tail.len() - 22)
-        .rev()
-        .find(|&i| {
-            let comment_end = i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
-            tail[i..i + 4] == *b"PK\x05\x06"
-                && comment_end <= tail.len()
-                && tail[comment_end..].iter().all(|&byte| byte == 0)
-        })
-        .ok_or(ArchiveError::InvalidDirectory)?;
-    let u16at = |i: usize| u16::from_le_bytes([tail[pos + i], tail[pos + i + 1]]);
-    if u16at(4) != 0 || u16at(6) != 0 || u16at(8) != u16at(10) {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    let count = u16at(10);
-    if count != u16::MAX {
-        return Ok(u64::from(count));
-    }
-    let eocd_pos = end - tail_len as u64 + pos as u64;
-    if eocd_pos < 20 {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    source.seek(SeekFrom::Start(eocd_pos - 20))?;
-    let mut loc = [0u8; 20];
-    source.read_exact(&mut loc)?;
-    if &loc[..4] != b"PK\x06\x07" || loc[4..8] != [0; 4] || loc[16..20] != [1, 0, 0, 0] {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    let off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
-    if off >= eocd_pos - 20 {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    source.seek(SeekFrom::Start(off))?;
-    let mut zip64 = [0u8; 56];
-    source.read_exact(&mut zip64)?;
-    if &zip64[..4] != b"PK\x06\x06" || zip64[16..24] != [0; 8] {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    let per_disk = u64::from_le_bytes(zip64[24..32].try_into().unwrap());
-    let total = u64::from_le_bytes(zip64[32..40].try_into().unwrap());
-    if per_disk != total {
-        return Err(ArchiveError::InvalidDirectory);
-    }
-    Ok(total)
 }
 
-/// A ZIP index collapses duplicate names. Permit that only when every hidden
-/// entry is a byte-for-byte identical, empty directory record. File entries
-/// and differing directory metadata must never be silently discarded.
-fn validate_duplicate_directories<R: Read + Seek>(
-    source: &mut R,
-    start: u64,
-    count: u64,
-    canonical: &HashMap<[u8; 32], Vec<u64>>,
-) -> Result<(), ArchiveError> {
-    fn record<R: Read>(source: &mut R) -> Result<([u8; 46], Vec<u8>), ArchiveError> {
-        let mut header = [0u8; 46];
-        source.read_exact(&mut header)?;
-        if header[..4] != *b"PK\x01\x02" {
-            return Err(ArchiveError::InvalidDirectory);
-        }
-        let field = |at| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
-        let mut rest = vec![0; field(28) + field(30) + field(32)];
-        source.read_exact(&mut rest)?;
-        Ok((header, rest))
+struct EntryBody<'a>(&'a mut libarchive::ReadArchive);
+impl Read for EntryBody<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_data(buf).map_err(io::Error::other)
     }
-
-    source.seek(SeekFrom::Start(start))?;
-    for _ in 0..count {
-        let offset = source.stream_position()?;
-        let (header, payload) = record(source)?;
-        let next = source.stream_position()?;
-        let name_len = u16::from_le_bytes([header[28], header[29]]) as usize;
-        let name = &payload[..name_len];
-        let digest: [u8; 32] = Sha256::digest(name).into();
-        let candidates = canonical
-            .get(&digest)
-            .ok_or(ArchiveError::InvalidDirectory)?;
-        if candidates.contains(&offset) {
-            continue;
-        }
-        // Header bytes 20..28 are the compressed and uncompressed lengths.
-        if !name.ends_with(b"/") || header[20..28] != [0; 8] {
-            return Err(ArchiveError::DuplicateNames);
-        }
-        let mut identical = false;
-        for &original in candidates {
-            source.seek(SeekFrom::Start(original))?;
-            let (other_header, other_payload) = record(source)?;
-            // The final four header bytes are the distinct local-header offset.
-            if header[4..42] == other_header[4..42] && payload == other_payload {
-                identical = true;
-                break;
-            }
-        }
-        source.seek(SeekFrom::Start(next))?;
-        if !identical {
-            return Err(ArchiveError::DuplicateNames);
-        }
-    }
-    Ok(())
 }
 
-/// Read one ZIP sequentially into the provided sink. A failed call may have
-/// written unreferenced staging chunks: the sink must not publish them until
-/// the complete archive and its metadata have been committed successfully.
-pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
-    mut source: R,
+fn timestamp(entry: &libarchive::Entry) -> Result<[u16; 6], ArchiveError> {
+    let Some(value) = entry.mtime() else {
+        return Ok([1980, 1, 1, 0, 0, 0]);
+    };
+    let seconds = value
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let t = time::OffsetDateTime::from_unix_timestamp(
+        i64::try_from(seconds).map_err(|_| ArchiveError::Limit)?,
+    )
+    .map_err(|_| ArchiveError::Limit)?;
+    Ok([
+        t.year() as u16,
+        t.month() as u16,
+        t.day().into(),
+        t.hour().into(),
+        t.minute().into(),
+        t.second().into(),
+    ])
+}
+
+/// Stream a verified file into staging. Reopen the same inode, even if an
+/// incoming path is renamed or replaced while the job is running.
+pub fn prepare_archive<S: ChunkSink>(
+    mut source: &File,
+    expected_format: Option<&str>,
     params: ChunkParams,
     compression_level: i32,
     limits: ArchiveLimits,
     sink: &mut S,
 ) -> Result<ArchiveManifest, ArchiveError> {
+    use libarchive::FileType;
     if !(1..=3).contains(&compression_level) {
         return Err(ArchiveError::CompressionLevel);
     }
     params.validate()?;
-    let expected = declared_entries(&mut source)?;
-    if expected > limits.max_entries as u64 {
-        return Err(ArchiveError::Limit);
+    let format = signature(source)?;
+    if expected_format.is_some_and(|expected| expected != format) {
+        return Err(ArchiveError::Format);
     }
-    source.seek(SeekFrom::Start(0))?;
-    let mut zip = zip::ZipArchive::new(source)?;
-    if zip.len() as u64 != expected {
-        let start = zip.central_directory_start();
-        let mut canonical = HashMap::<[u8; 32], Vec<u64>>::with_capacity(zip.len());
-        for index in 0..zip.len() {
-            let entry = zip.by_index_data(index)?;
-            canonical
-                .entry(Sha256::digest(entry.name_raw()).into())
-                .or_default()
-                .push(entry.central_header_start());
-        }
-        let mut source = zip.into_inner();
-        validate_duplicate_directories(&mut source, start, expected, &canonical)?;
-        source.seek(SeekFrom::Start(0))?;
-        zip = zip::ZipArchive::new(source)?;
-    }
+    let expected_entries = if format == "zip" {
+        Some(zip_index::check(&mut source, limits)?)
+    } else {
+        None
+    };
+    let mut archive =
+        libarchive::ReadArchive::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
     let mut manifest = ArchiveManifest {
-        version: 3,
+        version: super::experimental::MANIFEST_VERSION,
         chunker: "fastcdc-2020".into(),
         parameters: [params.min as u32, params.average as u32, params.max as u32],
         compression: "zstd-independent-frames".into(),
@@ -317,122 +252,73 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         symlinks: Vec::new(),
     };
     let mut total = 0u64;
-    let mut sketches = 0usize;
-    for index in 0..zip.len() {
-        // Check before constructing the decoder: its dictionary is allocated
-        // from the untrusted ZIP header when by_index opens an LZMA entry.
-        let metadata = zip.by_index_data(index)?;
-        if !metadata.is_dir() && metadata.size() > limits.max_file_bytes {
+    let mut sketches = 0;
+    let mut count = 0usize;
+    let mut zip_dirs = HashSet::new();
+    while let Some(entry) = archive.next_entry()? {
+        count += 1;
+        if count > limits.max_entries {
             return Err(ArchiveError::Limit);
         }
-        if metadata.compression() == zip::CompressionMethod::Lzma && !metadata.encrypted() {
-            let mut raw = zip.by_index_raw(index)?;
-            let mut header = [0u8; 9];
-            raw.read_exact(&mut header)?;
-            if u16::from_le_bytes([header[2], header[3]]) != 5 {
-                return Err(ArchiveError::InvalidLzmaProperties);
-            }
-            let dictionary = u64::from(u32::from_le_bytes([
-                header[5], header[6], header[7], header[8],
-            ]));
-            // The decoder rounds its effective dictionary up to 4096 bytes
-            // and caps it to the uncompressed size before allocating.
-            let effective = (dictionary.max(4096).min(raw.size().max(4096)) + 15) & !15;
-            if effective > limits.max_lzma_dictionary_bytes {
-                return Err(ArchiveError::LzmaDictionaryLimit);
-            }
+        if entry.is_data_encrypted() || entry.is_metadata_encrypted() {
+            return Err(ArchiveError::Encrypted);
         }
-        let mut entry = zip.by_index(index)?;
-        // Refuse legacy or malformed names rather than silently changing a path.
-        let raw_name =
-            std::str::from_utf8(entry.name_raw()).map_err(|_| ArchiveError::InvalidName)?;
-        let directory = entry.is_dir();
-        // A leading current-directory component does not change the path;
-        // later path validation still rejects parent components and collisions.
-        let mut relative_name = raw_name;
-        while let Some(rest) = relative_name.strip_prefix("./") {
-            relative_name = rest;
-        }
-        if directory && relative_name.is_empty() {
-            if entry.size() != 0 {
-                return Err(ArchiveError::UnsupportedFileType);
-            }
-            continue;
-        }
-        let path = if directory {
-            relative_name.strip_suffix('/').unwrap_or(relative_name)
-        } else {
-            relative_name
-        }
-        .to_owned();
-        let mut mode = entry
-            .unix_mode()
-            .unwrap_or(if directory { 0o755 } else { 0o644 });
-        // Some DOS ZIPs mark an empty directory only by the trailing slash;
-        // zip's synthesized Unix mode then incorrectly says regular file.
-        // Preserve the permissions and add directory search bits wherever
-        // their corresponding read bits were present.
-        if directory && entry.size() == 0 && mode & 0o170000 == 0o100000 {
-            let permissions = mode & 0o7777;
-            mode = 0o040000 | permissions | ((permissions & 0o444) >> 2);
-        }
-        let kind = mode & 0o170000;
-        let symlink = !directory && kind == 0o120000;
-        if !symlink && kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {
+        if entry.hardlink().is_some() {
             return Err(ArchiveError::UnsupportedFileType);
         }
-        let timestamp = entry
-            .last_modified()
-            .map(|dt| {
-                [
-                    dt.year(),
-                    u16::from(dt.month()),
-                    u16::from(dt.day()),
-                    u16::from(dt.hour()),
-                    u16::from(dt.minute()),
-                    u16::from(dt.second()),
-                ]
-            })
-            .unwrap_or([1980, 1, 1, 0, 0, 0]);
-        if directory {
-            if entry.size() != 0 {
+        let raw = entry
+            .pathname()
+            .filter(|s| !s.contains('\u{fffd}'))
+            .ok_or(ArchiveError::InvalidName)?;
+        let name = raw.trim_start_matches("./");
+        let mode = entry.mode();
+        let mtime = timestamp(&entry)?;
+        let size = u64::try_from(entry.size()).map_err(|_| ArchiveError::Limit)?;
+        if entry.file_type() == FileType::Directory {
+            if size != 0 {
                 return Err(ArchiveError::UnsupportedFileType);
             }
+            if name.is_empty() || name == "." {
+                continue;
+            }
+            if format == "zip" && !zip_dirs.insert(raw.clone()) {
+                continue;
+            }
+            let path = name.strip_suffix('/').unwrap_or(name).to_owned();
             manifest.directory_metadata.push(ArchiveDirectoryMetadata {
                 path: path.clone(),
                 unix_mode: mode,
-                zip_datetime: timestamp,
+                mtime,
             });
             manifest.directories.push(path);
             continue;
         }
-        let declared = entry.size();
+        let path = name.to_owned();
+        let target = match entry.file_type() {
+            FileType::SymbolicLink if size == 0 => Some(
+                entry
+                    .symlink()
+                    .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains('\u{fffd}'))
+                    .ok_or(ArchiveError::UnsupportedFileType)?,
+            ),
+            FileType::RegularFile if entry.symlink().is_none() => None,
+            _ => return Err(ArchiveError::UnsupportedFileType),
+        };
+        let declared = target.as_ref().map_or(size, |s| s.len() as u64);
         total = total.checked_add(declared).ok_or(ArchiveError::Limit)?;
         if declared > limits.max_file_bytes || total > limits.max_unpacked_bytes {
             return Err(ArchiveError::Limit);
         }
-        if symlink {
-            if declared == 0 || declared > 4096 {
-                return Err(ArchiveError::UnsupportedFileType);
-            }
-            let mut target = Vec::with_capacity(declared as usize);
-            (&mut entry).take(declared + 1).read_to_end(&mut target)?;
-            if target.len() as u64 != declared || target.contains(&0) {
-                return Err(ArchiveError::UnsupportedFileType);
-            }
+        if let Some(target) = target {
             manifest.symlinks.push(ArchiveSymlink {
                 path,
-                target,
+                target: target.into_bytes(),
                 unix_mode: mode,
-                zip_datetime: timestamp,
+                mtime,
             });
             continue;
         }
         let max_read = declared.checked_add(1).ok_or(ArchiveError::Limit)?;
-        let compressed_bytes = entry.compressed_size();
-        let crc32 = entry.crc32();
-        #[allow(deprecated)]
-        let method = entry.compression().to_u16();
         let collect_sketch = declared >= SKETCH_WINDOW as u64
             && sketches < MAX_SKETCHES_PER_ARCHIVE
             && is_text_candidate(&path);
@@ -440,7 +326,7 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
             sketches += 1;
         }
         let mut hashing = HashingReader {
-            inner: (&mut entry).take(max_read),
+            inner: EntryBody(&mut archive).take(max_read),
             sha256: Sha256::new(),
             sketch: collect_sketch.then(Sketcher::new),
         };
@@ -451,19 +337,17 @@ pub fn prepare_zip<R: Read + Seek, S: ChunkSink>(
         manifest.files.push(ArchiveFile {
             content,
             unix_mode: mode,
-            zip_datetime: timestamp,
+            mtime,
             source_metrics: Some(SourceFileMetrics {
                 sha256: hashing.sha256.finalize().into(),
-                zip_compressed_bytes: compressed_bytes,
-                zip_crc32: crc32,
-                zip_method: method,
                 text_sketch: hashing.sketch.and_then(Sketcher::finish),
             }),
         });
     }
-    // Nothing buffered by a sink may remain unpublished when preparation
-    // succeeds; on any error the entire temporary spool is discarded.
-    sink.finish()?;
+    if expected_entries.is_some_and(|n| n != count as u64) {
+        return Err(ArchiveError::InvalidDirectory);
+    }
     manifest.validate()?;
+    sink.finish()?;
     Ok(manifest)
 }

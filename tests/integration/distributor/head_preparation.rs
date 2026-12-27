@@ -117,12 +117,12 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
                     chunks,
                 },
                 unix_mode: 0o100644,
-                zip_datetime: [2026, 12, 12, 0, 0, 0],
+                mtime: [2026, 12, 12, 0, 0, 0],
                 source_metrics: None,
             });
         }
         let manifest = ArchiveManifest {
-            version: 2,
+            version: 4,
             chunker: "fastcdc".into(),
             parameters: [32768, 131072, 524288],
             compression: "zstd-independent-frames".into(),

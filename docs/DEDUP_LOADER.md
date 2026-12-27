@@ -48,7 +48,7 @@ queue serializes promotion with other operations. One MySQL transaction moves
 the manifest and analysis metadata, updates references for a replaced archive,
 and records the result. It never rewrites or removes S3 packs; previously
 resolved readers can continue. A failed operation leaves both mappings intact.
-The result reports original ZIP and uncompressed sizes, not the generated
+The result reports original archive and uncompressed sizes, not the generated
 `.tar.zst` download size. Manager requests promotion through an authenticated
 transfer endpoint and acknowledges the result after committing its own state.
 
@@ -233,7 +233,7 @@ one assembling pack per worker and an upload and readback buffer per slot.
 This limits these buffers, not the process's total memory consumption.
 LZMA dictionary memory is separately limited per decoding archive; with multiple
 archive workers the maximum aggregate allocation can be the configured limit
-times the worker count. ZIP files with a larger effective dictionary are
+times the worker count. ZIP files with a larger declared dictionary are
 rejected before the decoder is constructed.
 Archive and whole-file lanes claim independent jobs concurrently, but overlapping
 logical keys (including move sources and destinations) must wait for one another.
@@ -324,10 +324,16 @@ reader pins while holding the appropriate pack lock. A resumable one-time scan
 finds orphaned packs that predate this queue, in batches configured by
 `OW_DEDUP_GC_SCAN_BATCH_SIZE`; it yields between batches to normal work.
 
-ZIP symbolic links are stored as raw link-target bytes and metadata, without
-following them. Such archives use manifest version 2; a future reader must
-explicitly support version 2 and preserve the link rather than treating it as
-an ordinary file. The experimental version-1 exporter refuses version 2.
+The Linux Loader reads ZIP, 7z, RAR, TAR and gzip/XZ/Zstd compressed TAR
+through libarchive using the verified source descriptor via /proc/self/fd.
+Use UTC for timezone-less input. Only single, unencrypted archives and codecs
+supported by the bundled library are accepted. ZIP Deflate64 is unsupported.
+The dictionary setting applies specifically to ZIP LZMA. Native decoding is
+accounted as one full input pass for the average per-job read budget.
+The device cgroup still enforces the shared I/O ceiling.
+Regular files, directories and UTF-8 symlinks are stored without following
+links. Hard links and device nodes are rejected. Manifests use v4 exclusively.
+Run migration/manifest_v4.py before switching the Loader and Distributor.
 
 The dedup service must not run under the legacy Loader unit. Use a dedicated
 systemd unit, private runtime directory, read-only access to the source files,

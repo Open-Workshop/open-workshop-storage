@@ -91,7 +91,7 @@ impl<'a> Sequence<'a> {
                         (0o755, DEFAULT_DIRECTORY_TIME),
                         |i| {
                             let v = &self.manifest.directory_metadata[*i];
-                            (v.unix_mode, v.zip_datetime)
+                            (v.unix_mode, v.mtime)
                         },
                     );
                     self.cursor = Cursor::Directory(i + 1);
@@ -110,7 +110,7 @@ impl<'a> Sequence<'a> {
                         &f.content.path,
                         f.content.plain_size,
                         f.unix_mode,
-                        f.zip_datetime,
+                        f.mtime,
                     )?)));
                 }
                 Cursor::FileHeader(i) if i == self.manifest.files.len() => {
@@ -148,7 +148,7 @@ impl<'a> Sequence<'a> {
                         &link.path,
                         &link.target,
                         link.unix_mode,
-                        link.zip_datetime,
+                        link.mtime,
                     )?)));
                 }
                 Cursor::Symlink(i) if i == self.manifest.symlinks.len() => {
@@ -380,15 +380,6 @@ pub fn build(
         "invalid layout limits"
     );
     manifest.validate()?;
-    let known_level = manifest
-        .compression
-        .strip_prefix("zstd-")
-        .and_then(|v| v.parse::<u8>().ok())
-        .is_some_and(|level| (1..=22).contains(&level));
-    ensure!(
-        manifest.compression == "zstd-independent-frames" || known_level,
-        "unsupported archive compression"
-    );
     let mut sequence = Sequence::new(manifest, Cursor::Directory(0));
     let mut checkpoints = Vec::new();
     let mut total = 0u64;

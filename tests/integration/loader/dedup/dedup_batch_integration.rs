@@ -18,7 +18,7 @@ fn manifest(spool: &mut Staging, files: &[(&str, &[u8])]) -> anyhow::Result<Arch
         max: 524288,
     };
     let mut result = ArchiveManifest {
-        version: 1,
+        version: 4,
         chunker: "fastcdc-2020".into(),
         parameters: [32768, 131072, 524288],
         compression: "zstd-independent-frames".into(),
@@ -32,7 +32,7 @@ fn manifest(spool: &mut Staging, files: &[(&str, &[u8])]) -> anyhow::Result<Arch
         result.files.push(ArchiveFile {
             content: prepare_file((*name).into(), *data, params, 1, spool)?,
             unix_mode: 0o100644,
-            zip_datetime: [2026, 1, 1, 0, 0, 0],
+            mtime: [2026, 1, 1, 0, 0, 0],
             source_metrics: None,
         });
     }

@@ -237,8 +237,9 @@ pub enum RangeError {
     Overflow,
 }
 
-/// Versioned archive metadata stored in the database. Readers must retain
-/// compatibility with earlier manifest versions already present in storage.
+/// Upgrade stored manifests with migration/manifest_v4.py before switching readers.
+pub const MANIFEST_VERSION: u32 = 4;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveManifest {
     pub version: u32,
@@ -262,14 +263,14 @@ pub struct ArchiveSymlink {
     #[serde(with = "serde_bytes")]
     pub target: Vec<u8>,
     pub unix_mode: u32,
-    pub zip_datetime: [u16; 6],
+    pub mtime: [u16; 6],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveDirectoryMetadata {
     pub path: String,
     pub unix_mode: u32,
-    pub zip_datetime: [u16; 6],
+    pub mtime: [u16; 6],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -277,9 +278,9 @@ pub struct ArchiveFile {
     #[serde(flatten)]
     pub content: FileManifest,
     pub unix_mode: u32,
-    pub zip_datetime: [u16; 6],
+    pub mtime: [u16; 6],
     /// Captured while reading the source, without a second pass over its data.
-    /// Old manifests do not contain this information.
+    /// Absent when the original data was ingested without per-file hashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_metrics: Option<SourceFileMetrics>,
 }
@@ -289,9 +290,6 @@ pub struct ArchiveFile {
 pub struct SourceFileMetrics {
     #[serde(with = "serde_bytes")]
     pub sha256: [u8; 32],
-    pub zip_compressed_bytes: u64,
-    pub zip_crc32: u32,
-    pub zip_method: u16,
     /// Optional bottom-k sketch of hashed 32-byte text shingles. The algorithm
     /// is versioned; this is a similarity hint, never a content identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,10 +307,9 @@ pub struct TextSketch {
 
 impl ArchiveManifest {
     pub fn validate(&self) -> Result<(), ManifestCodecError> {
-        if !matches!(self.version, 1..=3)
-            || (self.version == 1 && !self.symlinks.is_empty())
+        if self.version != MANIFEST_VERSION
             || self.chunker.is_empty()
-            || self.compression.is_empty()
+            || self.compression != "zstd-independent-frames"
             || self
                 .new_chunks_compression_level
                 .is_some_and(|level| !(1..=22).contains(&level))
@@ -336,9 +333,6 @@ impl ArchiveManifest {
         }
         for file in &self.files {
             file.content.validate()?;
-            if (self.version >= 3) != file.source_metrics.is_some() {
-                return Err(ManifestCodecError::InvalidManifest);
-            }
             if let Some(sketch) = file
                 .source_metrics
                 .as_ref()

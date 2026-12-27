@@ -175,7 +175,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .put_registered(&queue, id, 3, Body::from("abc"))
         .await?;
     let key = format!("prepared/archive/{id}");
-    let attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42,"mode":"create"}});
+    let attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42,"mode":"create","pack_format":"7z"}});
     queue
         .enqueue_with_id(&key, &receipt.source, &attributes, id)
         .await?;
@@ -216,6 +216,11 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
                         .and_then(|p| p.get("mod_id"))
                         .and_then(|v| v.as_u64())
                         != Some(42)
+                    || claims
+                        .as_ref()
+                        .and_then(|p| p.get("pack_format"))
+                        .and_then(|v| v.as_str())
+                        != Some("7z")
                 {
                     return StatusCode::FORBIDDEN;
                 }
@@ -269,7 +274,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .put_registered(&queue, failed, 3, Body::from("bad"))
         .await?;
     let failed_key = format!("prepared/archive/{failed}");
-    let failed_attrs = serde_json::json!({"upload":{"job_id":failed.simple().to_string(),"mod_id":42,"mode":"create"}});
+    let failed_attrs = serde_json::json!({"upload":{"job_id":failed.simple().to_string(),"mod_id":42,"mode":"create","pack_format":"7z"}});
     queue
         .enqueue_with_id(&failed_key, &failed_receipt.source, &failed_attrs, failed)
         .await?;

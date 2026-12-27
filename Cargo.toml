@@ -8,8 +8,8 @@ license = "MPL-2.0"
 unsafe_code = "forbid"
 
 [features]
-dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:zip"]
-dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:quick-xml", "dep:tar", "dep:time", "dep:async-nats"]
+dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:libarchive", "dep:time"]
+dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:quick-xml", "dep:tar", "dep:async-nats"]
 
 [dependencies]
 async-trait = "0.1"
@@ -18,7 +18,7 @@ tar = { version = "0.4", default-features = false, optional = true }
 time = { version = "0.3", optional = true }
 rmp-serde = { version = "1.3.1", optional = true }
 serde_bytes = { version = "0.11.19", optional = true }
-zip = { version = "9.8.2", default-features = false, features = ["deflate", "bzip2", "deflate64", "lzma", "zstd"], optional = true }
+libarchive = { package = "zmanager-libarchive", version = "2.0.1", optional = true }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "mysql"], optional = true }
 object_store = { version = "0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"], optional = true }
 s3 = { package = "rust-s3", version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"], optional = true }
@@ -63,6 +63,9 @@ utoipa = { version = "6.0.0", features = ["axum_extras", "openapi_extensions"] }
 utoipa-swagger-ui = "10.0.2"
 
 [dev-dependencies]
+flate2 = "1"
+crc32fast = "1"
+tempfile = "3"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
 prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
@@ -135,10 +138,6 @@ required-features = ["dedup-storage"]
 name = "manifest_readers"
 path = "tests/integration/shared/manifest_readers.rs"
 required-features = ["dedup-storage"]
-
-[[test]]
-name = "archive"
-path = "tests/integration/shared/archive.rs"
 
 [[test]]
 name = "auth"

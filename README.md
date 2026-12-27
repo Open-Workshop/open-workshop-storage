@@ -14,14 +14,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture and checks and [AGEN
 ## Requirements
 
 - Rust toolchain with `cargo`
-- `7z` from `p7zip-full` or an equivalent package
+- CMake, Clang and development packages for the bundled libarchive
 - Environment variables documented in `docs/CONFIGURATION.md`
 
 Ubuntu / Debian:
 
 ```bash
 sudo apt update
-sudo apt install -y cargo rustc p7zip-full
+sudo apt install -y cargo rustc cmake pkg-config libclang-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libssl-dev libxml2-dev libacl1-dev
 ```
 
 ## Setup
@@ -88,7 +88,7 @@ Main routes:
 
 ## Notes
 
-- Archive handling still uses `7z`
+- Loader streams ZIP, 7z, RAR, TAR, TAR.GZ, TAR.XZ and TAR.ZST through libarchive.
 - Image uploads are normalized to WebP
 - Transfer downloads still validate access through the access service
 - Configuration is provided through environment variables; see `docs/CONFIGURATION.md`

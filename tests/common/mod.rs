@@ -101,8 +101,6 @@ pub fn test_config(root: &Path) -> AppConfig {
         transfer_upload_timeout_seconds: Some(3600.0),
         transfer_download_timeout_seconds: Some(3600.0),
         transfer_callback_timeout_seconds: Some(30.0),
-        seven_zip_timeout_seconds: Some(3600.0),
-        seven_zip_idle_timeout_seconds: Some(60.0),
         access_service_timeout_seconds: 30,
         blurhash_compute_concurrency: 4,
         blurhash_report_queue_capacity: 1024,

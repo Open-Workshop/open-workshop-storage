@@ -13,10 +13,9 @@ use time::{Date, Month, PrimitiveDateTime, Time};
 const TAR_BLOCK: usize = 512;
 const COMPRESSION_LEVEL: i32 = 1;
 
-/// TAR uses UTC seconds; ZIP timestamps do not include a timezone. Treat them
-/// as UTC consistently, rather than depending on the host's local timezone.
+/// Manifest calendar components are UTC regardless of the archive format.
 fn timestamp(parts: [u16; 6]) -> io::Result<u64> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ZIP timestamp");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid archive timestamp");
     let month = u8::try_from(parts[1])
         .ok()
         .and_then(|v| Month::try_from(v).ok())
