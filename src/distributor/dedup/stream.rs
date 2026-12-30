@@ -1,5 +1,6 @@
 //! Bounded, ordered streaming of compressed archive segments from S3.
 
+use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::Arc;
 
@@ -128,40 +129,38 @@ pub(super) async fn read_range_progress(
         .checked_add(length)
         .ok_or_else(|| io::Error::other("S3 range overflow"))?;
     if let Some((hot_store, index, events, timeout)) = hot {
-        if let Some(entries) = index.by_object.get(key) {
+        if let Some(entries) = index.range(key, start, end) {
             let mut result = progress.is_none().then(BytesMut::new);
             let mut cursor = start;
-            let mut candidates = entries
-                .range(start..end)
-                .take(index.max_hits_per_range)
-                .peekable();
-            while let Some((&offset, hit)) = candidates.next() {
-                let Some(hit_end) = offset.checked_add(hit.entry.length) else {
+            let mut candidates = entries.iter().enumerate().peekable();
+            while let Some((first, hit)) = candidates.next() {
+                let offset = hit.source_offset;
+                let Some(hit_end) = offset.checked_add(hit.length) else {
                     continue;
                 };
                 if offset < cursor || hit_end > end {
                     continue;
                 }
-                let Some(mut pack_end) = hit.entry.offset.checked_add(hit.entry.length) else {
+                let Some(mut pack_end) = hit.offset.checked_add(hit.length) else {
                     continue;
                 };
                 let mut group_end = hit_end;
                 let mut group_count = 1;
                 // Merge only exact neighbours in both the source and hot pack.
                 // This reads no extra bytes and never exceeds the source range.
-                while let Some((&next_offset, next)) = candidates.peek().copied() {
+                while let Some((_, next)) = candidates.peek().copied() {
+                    let next_offset = next.source_offset;
                     if next_offset != group_end
-                        || next.pack_id != hit.pack_id
-                        || next.pack_key != hit.pack_key
-                        || next.entry.offset != pack_end
+                        || next.pack.id != hit.pack.id
+                        || next.pack.key != hit.pack.key
+                        || next.offset != pack_end
                     {
                         break;
                     }
-                    let Some(next_end) = next_offset.checked_add(next.entry.length) else {
+                    let Some(next_end) = next_offset.checked_add(next.length) else {
                         break;
                     };
-                    let Some(next_pack_end) = next.entry.offset.checked_add(next.entry.length)
-                    else {
+                    let Some(next_pack_end) = next.offset.checked_add(next.length) else {
                         break;
                     };
                     if next_end > end {
@@ -172,14 +171,23 @@ pub(super) async fn read_range_progress(
                     group_count += 1;
                     candidates.next();
                 }
+                let group = &entries[first..first + group_count];
                 let started = std::time::Instant::now();
+                // All contiguous entries in this read refer to one pack.
+                let invalidate_pack = || {
+                    if let Some(events) = events {
+                        if events.try_send(Event::Invalid(hit.pack.id)).is_err() {
+                            super::observability::dropped("invalid");
+                        }
+                    }
+                };
                 let bytes = match tokio::time::timeout(
                     timeout,
-                    hot_store.get_range(&hit.pack_key, hit.entry.offset..pack_end),
+                    hot_store.get_range(&hit.pack.key, hit.offset..pack_end),
                 )
                 .await
                 {
-                    Ok(Ok(bytes)) if bytes.len() as u64 == pack_end - hit.entry.offset => bytes,
+                    Ok(Ok(bytes)) if bytes.len() as u64 == pack_end - hit.offset => bytes,
                     Ok(Ok(bytes)) => {
                         super::observability::read(
                             "archive",
@@ -188,13 +196,7 @@ pub(super) async fn read_range_progress(
                             bytes.len() as u64,
                             started.elapsed(),
                         );
-                        for (_, invalid) in entries.range(offset..).take(group_count) {
-                            if let Some(events) = events {
-                                if events.try_send(Event::Invalid(invalid.pack_id)).is_err() {
-                                    super::observability::dropped("invalid");
-                                }
-                            }
-                        }
+                        invalidate_pack();
                         continue;
                     }
                     Ok(Err(object_store::Error::NotFound { .. })) => {
@@ -205,13 +207,7 @@ pub(super) async fn read_range_progress(
                             0,
                             started.elapsed(),
                         );
-                        for (_, invalid) in entries.range(offset..).take(group_count) {
-                            if let Some(events) = events {
-                                if events.try_send(Event::Invalid(invalid.pack_id)).is_err() {
-                                    super::observability::dropped("invalid");
-                                }
-                            }
-                        }
+                        invalidate_pack();
                         continue;
                     }
                     // A store-wide failure should cost at most one timeout per
@@ -221,39 +217,30 @@ pub(super) async fn read_range_progress(
                         break;
                     }
                 };
-                let validity: Vec<bool> = entries
-                    .range(offset..)
-                    .take(group_count)
-                    .map(|(_, item)| {
-                        let begin = (item.entry.offset - hit.entry.offset) as usize;
-                        let finish = begin + item.entry.length as usize;
-                        item.entry.matches(&bytes[begin..finish])
+                let validity: Vec<bool> = group
+                    .iter()
+                    .map(|item| {
+                        let begin = (item.offset - hit.offset) as usize;
+                        let finish = begin + item.length as usize;
+                        Sha256::digest(&bytes[begin..finish]).as_slice() == item.sha256
                     })
                     .collect();
+                let complete = validity.iter().all(|valid| *valid);
                 super::observability::read(
                     "archive",
                     "hot",
-                    if validity.iter().all(|valid| *valid) {
-                        "success"
-                    } else {
-                        "invalid"
-                    },
+                    if complete { "success" } else { "invalid" },
                     bytes.len() as u64,
                     started.elapsed(),
                 );
-                for ((&source_offset, item), valid) in
-                    entries.range(offset..).take(group_count).zip(validity)
-                {
+                for (item, valid) in group.iter().zip(validity) {
+                    let source_offset = item.source_offset;
                     if !valid {
-                        if let Some(events) = events {
-                            if events.try_send(Event::Invalid(item.pack_id)).is_err() {
-                                super::observability::dropped("invalid");
-                            }
-                        }
+                        invalidate_pack();
                         continue;
                     }
                     if let Some(events) = events {
-                        if events.try_send(Event::Hit(item.pack_id)).is_err() {
+                        if events.try_send(Event::Hit(item.pack.id)).is_err() {
                             super::observability::dropped("hit");
                         }
                     }
@@ -266,15 +253,15 @@ pub(super) async fn read_range_progress(
                                 })?);
                         }
                     }
-                    let begin = (item.entry.offset - hit.entry.offset) as usize;
-                    let finish = begin + item.entry.length as usize;
+                    let begin = (item.offset - hit.offset) as usize;
+                    let finish = begin + item.length as usize;
                     if let Some(progress) = progress {
                         progress.append(&bytes[begin..finish])?;
                     }
                     if let Some(result) = &mut result {
                         result.extend_from_slice(&bytes[begin..finish]);
                     }
-                    cursor = source_offset + item.entry.length;
+                    cursor = source_offset + item.length;
                 }
             }
             if cursor != start {

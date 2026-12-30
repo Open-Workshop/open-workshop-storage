@@ -2,13 +2,16 @@
 //!
 //! Pending, published and deleting objects all consume capacity until deletion
 //! is confirmed. This ledger never mutates the authoritative storage catalog.
+use super::hot_index::Location;
+use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::{pool::PoolConnection, MySql, MySqlPool, QueryBuilder, Row};
-use std::collections::HashSet;
-
-use crate::distributor::dedup::hot_pack::{
-    CacheHit, CachedRange, Index, NewPackKey, Pack, SourceRange,
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
 };
+
+use crate::distributor::dedup::hot_pack::{CachedRange, Index, NewPackKey, Pack, SourceRange};
 
 #[derive(Clone)]
 pub struct Ledger {
@@ -353,18 +356,27 @@ impl Ledger {
             .ok_or(LedgerError::InvalidConfiguration)?;
         let mut index = Index::new(max_hits_per_range, max_entries)
             .map_err(|_| LedgerError::InvalidConfiguration)?;
-        let rows = sqlx::query("SELECT e.source_key,e.source_offset,e.source_length,e.pack_offset,e.content_sha,p.object_key,p.pack_id FROM ow_hot_cache_entries e JOIN ow_hot_cache_packs p ON p.cache_id=e.cache_id AND p.pack_id=e.pack_id WHERE e.cache_id=? AND p.state='live' ORDER BY e.source_hash,e.source_offset,e.source_length LIMIT ?")
-            .bind(self.cache_id.as_bytes().as_slice()).bind(limit).fetch_all(&self.pool).await?;
-        if rows.len() > max_entries {
-            return Err(LedgerError::Capacity);
-        }
-        for row in rows {
+        let mut rows = sqlx::query("SELECT e.source_key,e.source_offset,e.source_length,e.pack_offset,e.content_sha,p.object_key,p.pack_id FROM ow_hot_cache_entries e JOIN ow_hot_cache_packs p ON p.cache_id=e.cache_id AND p.pack_id=e.pack_id WHERE e.cache_id=? AND p.state='live' ORDER BY e.source_hash,e.source_offset,e.source_length LIMIT ?")
+            .bind(self.cache_id.as_bytes().as_slice()).bind(limit).fetch(&self.pool);
+        let mut packs: HashMap<_, Arc<Location>> = HashMap::new();
+        while let Some(row) = rows.try_next().await? {
+            if index.len() >= max_entries {
+                return Err(LedgerError::Capacity);
+            }
             let source_key: Vec<u8> = row.try_get("source_key")?;
-            let object_key: Vec<u8> = row.try_get("object_key")?;
-            let sha: Vec<u8> = row.try_get("content_sha")?;
-            let raw_id: Vec<u8> = row.try_get("pack_id")?;
-            let pack_id =
-                uuid::Uuid::from_slice(&raw_id).map_err(|_| LedgerError::CorruptMetadata)?;
+            let sha: &[u8] = row.try_get("content_sha")?;
+            let pack_id = uuid::Uuid::from_slice(row.try_get("pack_id")?)
+                .map_err(|_| LedgerError::CorruptMetadata)?;
+            let location = match packs.entry(pack_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let key = std::str::from_utf8(row.try_get("object_key")?)
+                        .map_err(|_| LedgerError::CorruptMetadata)?;
+                    let key = object_store::path::Path::parse(key)
+                        .map_err(|_| LedgerError::CorruptMetadata)?;
+                    e.insert(Arc::new(Location { id: pack_id, key })).clone()
+                }
+            };
             let source = SourceRange {
                 object_key: String::from_utf8(source_key)
                     .map_err(|_| LedgerError::CorruptMetadata)?,
@@ -377,18 +389,45 @@ impl Ledger {
                 offset: row.try_get("pack_offset")?,
                 sha256: sha.try_into().map_err(|_| LedgerError::CorruptMetadata)?,
             };
-            let key = std::str::from_utf8(&object_key).map_err(|_| LedgerError::CorruptMetadata)?;
-            let pack_key =
-                object_store::path::Path::parse(key).map_err(|_| LedgerError::CorruptMetadata)?;
             index
-                .insert(CacheHit {
-                    pack_id,
-                    pack_key,
-                    entry,
-                })
+                .insert_entry(&entry, location)
                 .map_err(|_| LedgerError::CorruptMetadata)?;
         }
         Ok(index)
+    }
+
+    /// The secondary key (cache_id,pack_id) keeps this bounded to the retired
+    /// pack. Read after the deleting transition but before the cascading delete.
+    pub(super) async fn pack_sources(
+        &self,
+        id: uuid::Uuid,
+        limit: usize,
+    ) -> Result<Vec<SourceRange>, LedgerError> {
+        let limit = u64::try_from(limit)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or(LedgerError::InvalidConfiguration)?;
+        let mut rows = sqlx::query(
+            "SELECT source_key, source_offset, source_length FROM ow_hot_cache_entries
+             WHERE cache_id=? AND pack_id=? LIMIT ?",
+        )
+        .bind(self.cache_id.as_bytes().as_slice())
+        .bind(id.as_bytes().as_slice())
+        .bind(limit)
+        .fetch(&self.pool);
+        let mut sources = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            if sources.len() as u64 >= limit - 1 {
+                return Err(LedgerError::Capacity);
+            }
+            sources.push(SourceRange {
+                object_key: String::from_utf8(row.try_get("source_key")?)
+                    .map_err(|_| LedgerError::CorruptMetadata)?,
+                offset: row.try_get("source_offset")?,
+                length: row.try_get("source_length")?,
+            });
+        }
+        Ok(sources)
     }
 
     /// Stop advertising a pack before removing it from S3. The reservation

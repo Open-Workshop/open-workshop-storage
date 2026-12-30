@@ -18,6 +18,20 @@ pub(super) fn error(status: StatusCode, message: &'static str) -> Response {
     (status, message).into_response()
 }
 
+pub(super) fn unavailable(reason: &'static str, message: &'static str) -> Response {
+    super::observability::unavailable(reason);
+    error(StatusCode::SERVICE_UNAVAILABLE, message)
+}
+
+pub(super) fn access_error(err: access_client::AccessServiceError) -> Response {
+    let status = StatusCode::from_u16(err.status_code.unwrap_or(503))
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        super::observability::unavailable("access");
+    }
+    (status, err.message).into_response()
+}
+
 /// Preserve a user-facing Unicode name without allowing response-header or
 /// path injection. ASCII fallback keeps older download clients usable.
 pub(super) fn archive_disposition(requested: Option<&str>) -> String {
@@ -136,18 +150,11 @@ pub async fn download(
         {
             Ok(result) if result.allowed => {}
             Ok(result) => return (StatusCode::FORBIDDEN, result.reason).into_response(),
-            Err(err) => {
-                return (
-                    StatusCode::from_u16(err.status_code.unwrap_or(503))
-                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    err.message,
-                )
-                    .into_response()
-            }
+            Err(err) => return access_error(err),
         }
     }
     let Ok(permit) = reader.requests.clone().try_acquire_owned() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Archive reader busy");
+        return unavailable("reader_limit", "Archive reader busy");
     };
     let object_key = format!("archive/{}", path.path);
     super::sparse_http::download(reader, object_key, query.filename, method, headers, permit).await

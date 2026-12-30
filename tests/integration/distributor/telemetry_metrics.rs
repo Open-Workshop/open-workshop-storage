@@ -29,6 +29,11 @@ impl PushMetricExporter for Capture {
         let mut captured = self.0.lock().unwrap();
         for scope in resource.scope_metrics() {
             for metric in scope.metrics() {
+                if let AggregatedMetrics::U64(MetricData::Gauge(gauge)) = metric.data() {
+                    for point in gauge.data_points() {
+                        captured.insert((metric.name().to_owned(), String::new()), point.value());
+                    }
+                }
                 if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
                     for point in sum.data_points() {
                         let source = point
@@ -235,8 +240,28 @@ async fn mixed_archive_read_reports_actual_hot_and_primary_bytes() {
         limits,
     );
     assert!(body.frame().await.unwrap().is_ok());
-    drop(body);
     provider.force_flush().unwrap();
+    assert_eq!(
+        captured
+            .lock()
+            .unwrap()
+            .get(&("ow.storage.read_ahead.resident".into(), String::new())),
+        Some(&8)
+    );
+    drop(body);
+    // Cancellation may race successful completion on the fetch task.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::task::yield_now().await;
+            provider.force_flush().unwrap();
+            let values = captured.lock().unwrap();
+            if values.get(&("ow.storage.read_ahead.resident".into(), String::new())) == Some(&0) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cancelled read retained resident bytes");
     {
         let values = captured.lock().unwrap();
         assert_eq!(

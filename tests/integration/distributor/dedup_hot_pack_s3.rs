@@ -344,6 +344,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
         offset: 0,
         length: 6,
     };
+    let existing_reader = cache.read_context().await;
     cache.observe(a.clone());
     cache.observe(a.clone());
     serve_for_promotion(&cache, cold.clone(), shared.clone(), &a).await?;
@@ -356,6 +357,7 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
         }
     })
     .await?;
+    assert!(existing_reader.index.get(&a).is_some());
     cache.observe(b.clone());
     cache.observe(b.clone());
     serve_for_promotion(&cache, cold.clone(), shared.clone(), &b).await?;
@@ -369,6 +371,9 @@ async fn repeated_requests_promote_a_chunk_and_capacity_evicts_old_pack() -> any
     })
     .await?;
     assert!(cache.read_context().await.index.get(&a).is_none());
+    assert!(existing_reader.index.get(&a).is_none());
+    assert!(existing_reader.index.get(&b).is_some());
+    drop(existing_reader);
     drop(cache);
 
     // The index bound must also trigger eviction, even with free S3 space.

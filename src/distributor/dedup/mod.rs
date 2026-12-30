@@ -5,6 +5,7 @@ pub mod chunk_window;
 mod delivery_observation;
 pub mod hot_cache;
 pub mod hot_events;
+mod hot_index;
 pub mod hot_ledger;
 pub mod hot_pack;
 pub mod hot_popularity;
@@ -18,6 +19,7 @@ pub use observability::{blurhash_metrics_snapshot_interval, register_blurhash_ca
 pub mod plan;
 pub mod prefetch_cache;
 pub mod prefetch_settings;
+mod range_cache;
 pub mod reader;
 pub use crate::shared::dedup_response_layout as response_layout;
 mod s3_idle;

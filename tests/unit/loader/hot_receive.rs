@@ -213,6 +213,51 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         admission.status(id, [1; 32]).await?,
         Some(AdmissionStatus::Released)
     );
+    // A final part ending exactly on the boundary must not be followed by
+    // an empty part. Use uneven frames to verify the bytes at the join.
+    let exact = uuid::Uuid::new_v4();
+    assert!(receiver
+        .receive(exact, [7; 32], 0, Body::empty())
+        .await
+        .is_err());
+    assert!(uploads.get(exact).await?.is_none());
+    let part = config.part_bytes;
+    admission
+        .register(exact, part as u64, [7; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    let frames = [
+        bytes::Bytes::from(vec![1; part - 3]),
+        bytes::Bytes::new(),
+        bytes::Bytes::from_static(b"xyz"),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::io::Error>),
+    ));
+    let stored = receiver.receive(exact, [7; 32], part as u64, body).await?;
+    let saved = store
+        .get(&Path::from(stored.object_key))
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(saved.len(), part);
+    assert!(saved[..part - 3].iter().all(|&b| b == 1));
+    assert_eq!(&saved[part - 3..], b"xyz");
+    assert_eq!(stored.sha256, Some(Sha256::digest(&saved).into()));
+    receiver.release_stored(exact).await?;
+
+    let oversized = uuid::Uuid::new_v4();
+    admission
+        .register(oversized, 3, [8; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    assert!(receiver
+        .receive(oversized, [8; 32], 3, Body::from("abcd"))
+        .await
+        .is_err());
+    receiver.recover_pending(oversized).await?;
+    admission.release_after_cleanup(oversized).await?;
+
     // S3 completed but the Loader lost the response before publishing the
     // receipt. A fresh reader must verify the object before committing it.
     let ambiguous = uuid::Uuid::new_v4();

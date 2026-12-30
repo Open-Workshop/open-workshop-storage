@@ -182,11 +182,7 @@ pub async fn blurhashes(
         Ok(rights) => rights,
         Err(_) => {
             context.span().end();
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Access service unavailable",
-            )
-                .into_response();
+            return super::http::unavailable("access", "Access service unavailable");
         }
     };
     let authorized: Vec<_> = parsed
@@ -218,7 +214,7 @@ pub async fn blurhashes(
         Err(err) => {
             tracing::error!(error = %err, "blurhash catalog read failed");
             context.span().end();
-            return (StatusCode::SERVICE_UNAVAILABLE, "Image catalog unavailable").into_response();
+            return super::http::unavailable("image_catalog", "Image catalog unavailable");
         }
     };
     let prepare_us = prepare_started
@@ -233,7 +229,7 @@ pub async fn blurhashes(
         {
             tracing::error!("whole-file catalog has inconsistent sizes for one digest");
             context.span().end();
-            return (StatusCode::SERVICE_UNAVAILABLE, "Image catalog unavailable").into_response();
+            return super::http::unavailable("image_size", "Image catalog unavailable");
         }
         unique
             .entry(object.sha256)

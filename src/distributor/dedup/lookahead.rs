@@ -2,7 +2,7 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -66,13 +66,14 @@ impl Settings {
         {
             anyhow::bail!("invalid read-ahead limits");
         }
+        let shared = super::shared_ranges::SharedRanges::new(shared_bytes, shared_idle)?;
         Ok(Self {
             chunks,
             window_bytes,
             concurrency,
             max_range_bytes,
             budget: Arc::new(Semaphore::new(total_bytes)),
-            shared: super::shared_ranges::SharedRanges::new(shared_bytes, shared_idle)?,
+            shared,
         })
     }
 }
@@ -117,7 +118,17 @@ struct Promotion {
     events: Option<tokio::sync::mpsc::Sender<super::hot_events::Event>>,
     received: AtomicBool,
     consumed: AtomicBool,
+    unused: AtomicU64,
     published: AtomicBool,
+}
+// Both the response and fetch task own this object. Only a successful fetch
+// charges resident bytes, even if it completes after the response was dropped.
+impl Drop for Promotion {
+    fn drop(&mut self) {
+        if *self.received.get_mut() {
+            super::observability::lookahead_released(self.key.length, *self.unused.get_mut());
+        }
+    }
 }
 impl Promotion {
     fn publish_if_ready(&self) {
@@ -168,9 +179,9 @@ impl Drop for BufferedRange {
             // All bytes were consumed: finish the bounded read and cache it.
             self._fetch.0.take();
         }
-        super::observability::lookahead_released(
-            self.key.length,
+        self.promotion.unused.store(
             self.key.length.saturating_sub(covered as u64),
+            Ordering::Relaxed,
         );
     }
 }
@@ -392,6 +403,7 @@ fn make_window(
                 events: hot.as_ref().and_then(|context| context.events.clone()),
                 received: AtomicBool::new(false),
                 consumed: AtomicBool::new(false),
+                unused: AtomicU64::new(0),
                 published: AtomicBool::new(false),
             });
             let fetch_promotion = promotion.clone();

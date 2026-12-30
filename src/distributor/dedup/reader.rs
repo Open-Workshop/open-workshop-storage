@@ -109,6 +109,7 @@ impl Reader {
             )? as u64),
         )?;
         super::observability::lookahead_capacity(lookahead_budget as u64);
+        super::observability::range_cache_gauges(&lookahead.shared_ranges());
         let plan_budget_bytes =
             required_bounded_setting("OW_DISTRIBUTOR_PLAN_BYTES", 128 * 1024 * 1024)?;
         let layout_max_bytes =

@@ -118,6 +118,11 @@ struct Instruments {
     hot_bytes: Gauge<u64>,
     hot_packs: Gauge<u64>,
     hot_capacity: Gauge<u64>,
+    hot_queue: Gauge<u64>,
+    hot_entries: Gauge<u64>,
+    hot_update: Histogram<f64>,
+    promotion_reads: Counter<u64>,
+    unavailable: Counter<u64>,
 }
 
 fn instruments() -> &'static Instruments {
@@ -125,7 +130,7 @@ fn instruments() -> &'static Instruments {
     INSTRUMENTS.get_or_init(|| {
         let meter = global::meter("open-workshop-storage.distributor");
         meter.u64_observable_gauge("ow.storage.read_ahead.resident").with_description("Range bytes held by active responses; shared payloads may be counted multiple times, excludes the shared cache").with_unit("By").with_callback(|observer| {
-            if LOOKAHEAD_CAPACITY.load(Ordering::Relaxed) != 0 { observer.observe(LOOKAHEAD_RESIDENT.load(Ordering::Relaxed), &[]); }
+            observer.observe(LOOKAHEAD_RESIDENT.load(Ordering::Relaxed), &[]);
         }).build();
         meter.u64_observable_gauge("ow.storage.read_ahead.capacity").with_description("Process-wide read-ahead reservation budget").with_unit("By").with_callback(|observer| {
             let capacity = LOOKAHEAD_CAPACITY.load(Ordering::Relaxed);
@@ -150,6 +155,11 @@ fn instruments() -> &'static Instruments {
             hot_bytes: meter.u64_gauge("ow.storage.hot_cache.bytes").with_description("Reserved hot-cache pack bytes by state").with_unit("By").build(),
             hot_packs: meter.u64_gauge("ow.storage.hot_cache.packs").with_description("Hot-cache packs by state").build(),
             hot_capacity: meter.u64_gauge("ow.storage.hot_cache.capacity").with_description("Configured hot-cache capacity").with_unit("By").build(),
+            hot_queue: meter.u64_gauge("ow.storage.hot_cache.queue").with_description("Events awaiting processing by the hot cache writer").build(),
+            hot_entries: meter.u64_gauge("ow.storage.hot_cache.index.entries").with_description("Live hot range placements in this process").build(),
+            hot_update: meter.f64_histogram("ow.storage.hot_cache.index.duration").with_description("Time to load or apply hot range placements").with_unit("ms").build(),
+            promotion_reads: meter.u64_counter("ow.storage.hot_cache.promotion_reads").with_description("Completed range availability when processing promotion events").build(),
+            unavailable: meter.u64_counter("ow.storage.distributor.unavailable").with_description("Distributor HTTP 503 responses by failure stage").build(),
         }
     })
 }
@@ -203,6 +213,51 @@ pub(super) fn lookahead_released(bytes: u64, unused: u64) {
     m.lookahead_bytes
         .add(unused, &[KeyValue::new("kind", "unused")]);
     LOOKAHEAD_RESIDENT.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+pub(super) fn range_cache_gauges(cache: &std::sync::Arc<super::shared_ranges::SharedRanges>) {
+    let cache = std::sync::Arc::downgrade(cache);
+    global::meter("open-workshop-storage.distributor")
+        .u64_observable_gauge("ow.storage.shared_ranges.bytes")
+        .with_description("Completed range payload bytes held in the local cache")
+        .with_unit("By")
+        .with_callback(move |observer| {
+            if let Some(cache) = cache.upgrade() {
+                let (used, limit) = cache.usage();
+                observer.observe(used as u64, &[KeyValue::new("kind", "cached")]);
+                observer.observe(limit as u64, &[KeyValue::new("kind", "capacity")]);
+            }
+        })
+        .build();
+}
+
+pub(super) fn index_update(kind: &'static str, elapsed: Duration, success: bool) {
+    instruments().hot_update.record(
+        elapsed.as_secs_f64() * 1000.0,
+        &[
+            KeyValue::new("kind", kind),
+            KeyValue::new("outcome", if success { "ok" } else { "error" }),
+        ],
+    );
+}
+
+pub(super) fn hot_writer(entries: usize, queued: usize) {
+    let m = instruments();
+    m.hot_entries.record(entries as u64, &[]);
+    m.hot_queue.record(queued as u64, &[]);
+}
+
+pub(super) fn promotion_read(found: bool) {
+    instruments().promotion_reads.add(
+        1,
+        &[KeyValue::new("kind", if found { "hit" } else { "miss" })],
+    );
+}
+
+pub(super) fn unavailable(reason: &'static str) {
+    instruments()
+        .unavailable
+        .add(1, &[KeyValue::new("reason", reason)]);
 }
 
 pub(super) fn hot_usage(limit: u64, states: &[(String, u64, u64)]) {

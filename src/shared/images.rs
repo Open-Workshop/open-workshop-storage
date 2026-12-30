@@ -7,7 +7,7 @@ use image::{ColorType, DynamicImage, GenericImageView, ImageError};
 
 pub fn image_bytes_to_webp(data: &[u8], _quality: u8) -> Result<Vec<u8>, ImageError> {
     let img = image::load_from_memory(data)?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let mut out = Vec::new();
     let encoder = WebPEncoder::new_lossless(&mut out);
     encoder.encode(
@@ -52,7 +52,7 @@ pub fn image_bytes_to_webp_bounded(
             image::error::LimitErrorKind::DimensionError,
         )));
     }
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let mut out = LimitedImageOutput {
         bytes: Vec::new(),
         limit: max_output_bytes,
@@ -144,19 +144,17 @@ fn blurhash_from_image(
     max_dimension: u32,
 ) -> Result<(String, u32, u32), ImageError> {
     let (width, height) = img.dimensions();
-    let mut rgba = img.to_rgba8();
+    let mut rgba = img.into_rgba8();
     if width.max(height) > max_dimension {
         let dyn_img = DynamicImage::ImageRgba8(rgba);
         let resized = dyn_img.thumbnail(max_dimension, max_dimension);
-        rgba = resized.to_rgba8();
+        rgba = resized.into_rgba8();
     }
     let (encode_width, encode_height) = rgba.dimensions();
 
-    let mut flattened = Vec::with_capacity((rgba.width() * rgba.height() * 4) as usize);
-    for pixel in rgba.pixels() {
+    for pixel in rgba.pixels_mut() {
         let [r, g, b, a] = pixel.0;
         if a == 255 {
-            flattened.extend_from_slice(&[r, g, b, 255]);
             continue;
         }
         let alpha = a as u16;
@@ -164,7 +162,7 @@ fn blurhash_from_image(
         let rr = ((r as u16 * alpha + 255u16 * inv_alpha) / 255) as u8;
         let gg = ((g as u16 * alpha + 255u16 * inv_alpha) / 255) as u8;
         let bb = ((b as u16 * alpha + 255u16 * inv_alpha) / 255) as u8;
-        flattened.extend_from_slice(&[rr, gg, bb, 255]);
+        pixel.0 = [rr, gg, bb, 255];
     }
 
     let blurhash = encode(
@@ -172,7 +170,7 @@ fn blurhash_from_image(
         components_y,
         encode_width,
         encode_height,
-        &flattened,
+        rgba.as_raw(),
     )
     .map_err(|err| ImageError::IoError(std::io::Error::other(err.to_string())))?;
     Ok((blurhash, width, height))

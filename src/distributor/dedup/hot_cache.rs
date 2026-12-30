@@ -1,5 +1,8 @@
 //! Bounded background promotion and eviction for the hot S3 cache.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use object_store::{aws::AmazonS3Builder, ClientOptions, ObjectStore, ObjectStoreExt};
 use sqlx::{mysql::MySqlPoolOptions, MySqlPool, Row};
@@ -16,7 +19,7 @@ use super::{
 
 pub struct HotCache {
     store: Arc<dyn ObjectStore>,
-    index: Arc<RwLock<Arc<Index>>>,
+    index: Arc<Index>,
     events: mpsc::Sender<Event>,
     timeout: Duration,
     prefetch: Arc<RwLock<Option<Arc<super::prefetch_cache::PrefetchCache>>>>,
@@ -143,12 +146,9 @@ impl HotCache {
             settings.max_bytes,
         )
         .await?;
-        let lease = ledger.acquire_writer().await?;
-        let index = Arc::new(RwLock::new(Arc::new(
-            ledger
-                .load_index(settings.max_hits_per_range, settings.max_index_entries)
-                .await?,
-        )));
+        let mut lease = ledger.acquire_writer().await?;
+        let index = Arc::new(load_index(&ledger, &settings).await?);
+        lease.assert_held().await?;
         let promotion_shared = shared.clone();
         let prefetch = Arc::new(RwLock::new(None));
         if let Some(config) = settings.prefetch.clone() {
@@ -227,7 +227,7 @@ impl HotCache {
     pub async fn read_context(&self) -> HotRead {
         HotRead {
             store: self.store.clone(),
-            index: self.index.read().await.clone(),
+            index: self.index.clone(),
             events: Some(self.events.clone()),
             timeout: self.timeout,
             prefetch: self.prefetch.read().await.clone(),
@@ -255,11 +255,20 @@ struct Worker {
     hot: Arc<dyn ObjectStore>,
     ledger: Ledger,
     lease: Option<WriterLease>,
-    index: Arc<RwLock<Arc<Index>>>,
+    index: Arc<Index>,
     receiver: mpsc::Receiver<Event>,
     popularity: Option<Popularity>,
     builder: Option<Builder>,
     pending: usize,
+}
+
+async fn load_index(ledger: &Ledger, settings: &HotSettings) -> Result<Index, LedgerError> {
+    let start = Instant::now();
+    let result = ledger
+        .load_index(settings.max_hits_per_range, settings.max_index_entries)
+        .await;
+    super::observability::index_update("load", start.elapsed(), result.is_ok());
+    result
 }
 
 impl Worker {
@@ -269,22 +278,40 @@ impl Worker {
                 return Ok(());
             }
         }
-        self.lease = None;
-        self.lease = Some(self.ledger.acquire_writer().await?);
-        self.refresh().await?;
+        self.invalidate_index();
+        let mut lease = self.ledger.acquire_writer().await?;
+        let index = load_index(&self.ledger, &self.settings).await?;
+        lease.assert_held().await?;
+        self.index.restore(index);
+        self.lease = Some(lease);
         Ok(())
     }
 
-    async fn refresh(&self) -> anyhow::Result<()> {
-        let index = self
+    /// The transaction may have committed even if its acknowledgement was lost.
+    /// Readers fall through to primary storage until a validated reload succeeds.
+    fn invalidate_index(&mut self) {
+        self.lease = None;
+        self.index.reset();
+    }
+
+    fn committed<T, E: Into<anyhow::Error>>(&mut self, result: Result<T, E>) -> anyhow::Result<T> {
+        result.map_err(|error| {
+            self.invalidate_index();
+            error.into()
+        })
+    }
+
+    async fn retire(&mut self, id: uuid::Uuid) -> anyhow::Result<Vec<SourceRange>> {
+        let start = Instant::now();
+        let sources = self
             .ledger
-            .load_index(
-                self.settings.max_hits_per_range,
-                self.settings.max_index_entries,
-            )
-            .await?;
-        *self.index.write().await = Arc::new(index);
-        Ok(())
+            .pack_sources(id, self.settings.max_index_entries)
+            .await;
+        let result = self
+            .committed(sources)
+            .inspect(|sources| self.index.remove_pack(id, sources));
+        super::observability::index_update("retire", start.elapsed(), result.is_ok());
+        result
     }
 
     async fn delete_claimed(
@@ -308,10 +335,11 @@ impl Worker {
 
     async fn evict_one(&mut self) -> anyhow::Result<bool> {
         self.ensure_lease().await?;
-        let Some(pack) = self.ledger.claim_lru().await? else {
+        let claim = self.ledger.claim_lru().await;
+        let Some(pack) = self.committed(claim)? else {
             return Ok(false);
         };
-        self.refresh().await?;
+        self.retire(pack.id).await?;
         self.delete_claimed(pack).await?;
         Ok(true)
     }
@@ -342,13 +370,7 @@ impl Worker {
 
     async fn persist_pack(&mut self, pack: &Pack) -> anyhow::Result<bool> {
         self.ensure_lease().await?;
-        while self
-            .index
-            .read()
-            .await
-            .len()
-            .saturating_add(pack.entries.len())
-            > self.settings.max_index_entries
+        while self.index.len().saturating_add(pack.entries.len()) > self.settings.max_index_entries
         {
             if !self.evict_one().await? {
                 return Ok(false);
@@ -370,16 +392,20 @@ impl Worker {
         // An error leaves a pending reservation for safe recovery; never
         // release space while a possibly successful PUT has not been reconciled.
         self.ensure_lease().await?;
-        tokio::time::timeout(
+        let path = tokio::time::timeout(
             Duration::from_secs(self.settings.request_timeout_seconds),
             hot_pack::upload_new(self.hot.as_ref(), key, pack),
         )
         .await??;
         self.ensure_lease().await?;
-        if !self.ledger.publish(id, pack).await? {
+        let published = self.ledger.publish(id, pack).await;
+        if !self.committed(published)? {
             anyhow::bail!("hot pack reservation disappeared before publication");
         }
-        self.refresh().await?;
+        let start = Instant::now();
+        let applied = self.index.publish(id, path, pack);
+        super::observability::index_update("publish", start.elapsed(), applied.is_ok());
+        self.committed(applied)?;
         Ok(true)
     }
 
@@ -390,7 +416,7 @@ impl Worker {
         {
             return Ok(());
         }
-        if self.index.read().await.get(&source).is_some() {
+        if self.index.contains(&source) {
             return Ok(());
         }
         if self
@@ -471,7 +497,7 @@ impl Worker {
             .observe_many(&demand)
             .await?;
         for source in ready.into_iter().filter(|s| direct.contains(s)) {
-            if self.index.read().await.get(&source).is_some() {
+            if self.index.contains(&source) {
                 continue;
             }
             let Ok(path) = object_store::path::Path::parse(&source.object_key) else {
@@ -501,7 +527,9 @@ impl Worker {
             start: range.offset,
             length: range.length,
         };
-        let Some(bytes) = self.shared.get_cached(&key).await else {
+        let cached = self.shared.get_cached(&key).await;
+        super::observability::promotion_read(cached.is_some());
+        let Some(bytes) = cached else {
             return Ok(());
         };
         let mut after = None;
@@ -533,9 +561,9 @@ impl Worker {
 
     async fn discard_invalid(&mut self, id: uuid::Uuid) -> anyhow::Result<()> {
         self.ensure_lease().await?;
-        let affected = self.index.read().await.sources_for_pack(id);
-        if self.ledger.mark_deleting(id).await? {
-            self.refresh().await?;
+        let marked = self.ledger.mark_deleting(id).await;
+        if self.committed(marked)? {
+            let affected = self.retire(id).await?;
             if let Some(popularity) = &self.popularity {
                 for source in affected {
                     popularity.forget(&source).await?;
@@ -557,9 +585,8 @@ impl Worker {
                 self.settings.recovery_batch_size,
             )
             .await?;
-        if !packs.is_empty() {
-            self.refresh().await?;
-        }
+        // Pending and deleting packs were never visible at startup. Live
+        // transitions already retired their placements before S3 deletion.
         for pack in packs {
             self.delete_claimed(pack).await?;
         }
@@ -591,8 +618,8 @@ impl Worker {
                     None => { self.flush().await?; Ok(true) }
                 },
                 _ = timer.tick() => async {
-                    self.ensure_lease().await?;
-                                self.recover().await?;
+                    super::observability::hot_writer(self.index.len(), self.receiver.len());
+                    self.recover().await?;
                     self.flush().await?;
                     if std::env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some() {
                         match tokio::time::timeout(Duration::from_secs(self.settings.request_timeout_seconds), self.ledger.usage()).await {

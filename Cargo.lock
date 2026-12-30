@@ -1943,6 +1943,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures-util",
+ "hashlink",
  "hmac 0.13.0",
  "http-body",
  "http-body-util",

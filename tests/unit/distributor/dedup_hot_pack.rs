@@ -166,3 +166,47 @@ async fn upload_publishes_an_immutable_pack_without_overwriting_a_live_one() {
         &b"first"[..]
     );
 }
+#[test]
+fn hot_catalogue_updates_are_atomic_and_retire_only_the_matching_pack() {
+    let index = Index::new(1, 2).unwrap();
+    let a = range("cold/a", 1, 2);
+    let b = range("cold/a", 1, 3);
+    let old = NewPackKey::allocate(&Path::from("cache"));
+    let new = NewPackKey::allocate(&Path::from("cache"));
+    let mut builder = Builder::new(8, 2).unwrap();
+    builder.add(b.clone(), b"abc").unwrap();
+    builder.add(a.clone(), b"ab").unwrap();
+    let pack = builder.seal().unwrap();
+    index.publish(old.id(), old.path().clone(), &pack).unwrap();
+    let captured = index.range("cold/a", 1, 4).unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].length, 2);
+    assert!(index.range("cold/a", 0, 1).is_none());
+    let mut replacement = Builder::new(8, 2).unwrap();
+    replacement.add(a.clone(), b"ab").unwrap();
+    replacement.add(range("cold/b", 1, 3), b"xyz").unwrap();
+    let replacement = replacement.seal().unwrap();
+    assert!(matches!(
+        index.publish(new.id(), new.path().clone(), &replacement),
+        Err(PackError::Capacity)
+    ));
+    assert_eq!(index.get(&a).unwrap().pack_id, old.id());
+    assert_eq!(index.len(), 2);
+    index.remove_pack(old.id(), std::slice::from_ref(&b));
+    index
+        .publish(new.id(), new.path().clone(), &replacement)
+        .unwrap();
+    index.remove_pack(old.id(), &[a.clone(), b.clone()]);
+    assert_eq!(index.len(), 2);
+    assert!(!index.contains(&b));
+    assert_eq!(index.get(&a).unwrap().pack_id, new.id());
+    assert_eq!(captured[0].pack.id, old.id());
+    index.reset();
+    assert!(index.is_empty());
+    let restored = Index::new(1, 2).unwrap();
+    restored
+        .publish(new.id(), new.path().clone(), &replacement)
+        .unwrap();
+    index.restore(restored);
+    assert_eq!(index.get(&a).unwrap().pack_id, new.id());
+}

@@ -88,6 +88,15 @@ def metric_sample():
     m = resource("open-workshop-storage-distributor", "distributor-a")
     gauge(m, "ow.storage.hot_cache.bytes", [({"state": "live"}, 60 * 2**20), ({"state": "pending"}, 10 * 2**20), ({"state": "deleting"}, 5 * 2**20)])
     gauge(m, "ow.storage.hot_cache.capacity", [({}, 150 * 2**20)])
+    gauge(m, "ow.storage.read_ahead.resident", [({}, 8 * 2**20)])
+    gauge(m, "ow.storage.read_ahead.capacity", [({}, 64 * 2**20)])
+    gauge(m, "ow.storage.shared_ranges.bytes", [({"kind":"cached"}, 12 * 2**20), ({"kind":"capacity"}, 32 * 2**20)])
+    gauge(m, "ow.storage.hot_cache.index.entries", [({}, 101)])
+    gauge(m, "ow.storage.hot_cache.queue", [({}, 7)])
+    counter(m, "ow.storage.distributor.unavailable", [({"reason":"reader_limit"}, 3)])
+    counter(m, "ow.storage.hot_cache.promotion_reads", [({"kind":"hit"}, 8), ({"kind":"miss"}, 2)])
+    counter(m, "ow.storage.read_ahead.ranges", [({"kind":"fetched"}, 10), ({"kind":"served"}, 9)])
+    counter(m, "ow.storage.read_ahead.bytes", [({"kind":"fetched"}, 1000), ({"kind":"emitted"}, 950)])
     counter(m, "ow.storage.s3.read.bytes", [({"source": "hot", "outcome": "success", "operation": "archive"}, 3000), ({"source": "primary", "outcome": "success", "operation": "archive"}, 1000)])
     counter(m, "ow.storage.s3.reads", [({"source": "hot", "outcome": "error", "operation": "archive"}, 3), ({"source": "primary", "outcome": "invalid", "operation": "archive"}, 2)])
     histogram = m.add(name="ow.storage.s3.read.duration", unit="ms")
@@ -97,6 +106,11 @@ def metric_sample():
         p.attributes.extend(attrs(source=source, outcome="success", operation="archive"))
         p.explicit_bounds.extend([10, 100, 1000])
         p.bucket_counts.extend([1, 8, 1, 0])
+    updates = m.add(name="ow.storage.hot_cache.index.duration", unit="ms")
+    updates.histogram.CopyFrom(histogram.histogram)
+    for point, kind in zip(updates.histogram.data_points, ("publish", "retire")):
+        del point.attributes[:]
+        point.attributes.extend(attrs(kind=kind, outcome="ok"))
     return result.SerializeToString()
 
 
@@ -133,6 +147,9 @@ def main():
         if config["title"] == "Очередь Loader · задания":
             assert next(row["value"] for row in named if row["series"] == "В очереди") == 5, named
         expected = {
+            "Кэш диапазонов · память, МиБ": {"В кэше": 12, "Лимит": 32},
+            "Горячий кэш · записи в памяти": {"Диапазоны": 101},
+            "Горячий кэш · очередь событий": {"В очереди": 7},
             "Очередь загрузок · файлы": {"Ждут приёма": 3, "Зарезервировано": 2, "Принято": 4},
             "Очередь загрузок · ГиБ": {"Ждут приёма": 3, "Зарезервировано": 2, "Принято": 4},
             "Горячий кэш S3 · ГиБ": {"Доступно": 60 / 1024, "Записывается": 10 / 1024, "Удаляется": 5 / 1024},
@@ -166,12 +183,13 @@ def main():
     metrics.add().CopyFrom(saved_queue)
     request(es + "/_otlp/v1/metrics", boot.SerializeToString(), {"Content-Type": "application/x-protobuf"})
     request(es + "/_refresh", b"", {"Content-Type": "application/json"})
-    for index, panel in enumerate(panels):
+    for panel in panels:
         query = panel["embeddableConfig"]["attributes"]["state"]["query"]["esql"]
         query = query.replace("metrics-ow_storage.otel-*", "metrics-ow_storage_boot.otel-*")
         query = query.replace("?_tstart", f'TO_DATETIME("{start}")').replace("?_tend", f'TO_DATETIME("{end}")')
         result = request(es + "/_query", json.dumps({"query": query}).encode(), {"Content-Type": "application/json"})
-        assert bool(result["values"]) == (index == 0), (index, result["values"])
+        title = panel["embeddableConfig"]["title"]
+        assert bool(result["values"]) == (title == "Очередь Loader · задания"), (title, result["values"])
     print("Fresh installation: missing metrics return empty panels")
     boundary = "----ow-storage-dashboard-" + uuid.uuid4().hex
     content = dashboard.read_bytes()

@@ -9,9 +9,10 @@ unsafe_code = "forbid"
 
 [features]
 dedup-experimental = ["dep:fastcdc", "dep:zstd", "dep:rmp-serde", "dep:serde_bytes", "dep:libarchive", "dep:time"]
-dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:quick-xml", "dep:tar", "dep:async-nats"]
+dedup-storage = ["dedup-experimental", "dep:sqlx", "dep:object_store", "dep:fs2", "dep:s3", "dep:quick-xml", "dep:tar", "dep:async-nats", "dep:hashlink"]
 
 [dependencies]
+hashlink = { version = "0.10", optional = true }
 async-trait = "0.1"
 async-nats = { version = "0.53", optional = true }
 tar = { version = "0.4", default-features = false, optional = true }

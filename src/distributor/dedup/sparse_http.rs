@@ -12,7 +12,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
     catalog::{MAX_CHUNK_OCCURRENCES, MAX_MANIFEST_BYTES},
-    http::{archive_disposition, byte_range, error},
+    http::{archive_disposition, byte_range, error, unavailable},
     manifest_lease::ManifestLease,
     reader::Reader,
 };
@@ -44,7 +44,7 @@ pub async fn download(
         }
         Err(cause) => {
             tracing::error!(%cause, "manifest reader acquisition failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("manifest_acquire", "Archive unavailable");
         }
     };
     let guard = match ManifestLease::start(
@@ -57,7 +57,7 @@ pub async fn download(
         Ok(guard) => guard,
         Err(cause) => {
             tracing::error!(%cause, "manifest lease failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("lease_start", "Archive unavailable");
         }
     };
     let loaded = guard
@@ -77,26 +77,23 @@ pub async fn download(
         Ok(Ok(Some(layout))) => layout,
         Ok(Ok(None)) => {
             tracing::warn!("archive sparse metadata not ready");
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Archive metadata not ready",
-            );
+            return unavailable("layout_missing", "Archive metadata not ready");
         }
         Ok(Err(cause)) | Err(cause) => {
             tracing::error!(%cause, "archive sparse metadata unavailable");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("layout_read", "Archive unavailable");
         }
     };
     if u64::from(stored.layout.max_chunk_bytes) > reader.max_range_bytes {
         tracing::error!("archive chunk exceeds the configured read range");
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+        return unavailable("range_limit", "Archive unavailable");
     }
     let slot = match guard
         .while_valid(reader.planning_slots.clone().acquire_owned())
         .await
     {
         Ok(Ok(slot)) => slot,
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, "Archive reader busy"),
+        _ => return unavailable("planning_slot", "Archive reader busy"),
     };
     let blob = acquired.manifest;
     let expected_hash = stored.manifest_sha256;
@@ -148,15 +145,15 @@ pub async fn download(
         Ok(Ok(Ok(manifest))) => manifest,
         Ok(Ok(Err(cause))) => {
             tracing::error!(%cause, "archive manifest invalid");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("manifest_invalid", "Archive unavailable");
         }
         Ok(Err(cause)) => {
             tracing::error!(%cause, "archive decoder failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("manifest_decode", "Archive unavailable");
         }
         Err(cause) => {
             tracing::error!(%cause, "archive reader lease lost");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+            return unavailable("lease_lost", "Archive unavailable");
         }
     };
     let total = stored.layout.total;
@@ -222,7 +219,7 @@ pub async fn download(
             Ok(value) => value,
             Err(cause) => {
                 tracing::error!(%cause, "invalid archive checkpoint");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "Archive unavailable");
+                return unavailable("checkpoint", "Archive unavailable");
             }
         };
         let hot_cache = match &reader.hot {

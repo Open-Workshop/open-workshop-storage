@@ -15,6 +15,7 @@ use object_store::{path::Path, ObjectStoreExt};
 use crate::distributor::dedup::{
     hot_events::Event,
     hot_pack::{self, ReadResult, SourceRange},
+    http::{access_error, error, unavailable},
 };
 use crate::distributor::{
     dedup::reader::Reader,
@@ -24,10 +25,6 @@ use crate::shared::{
     access_client::{self, ResourceOwner},
     runtime::AppState,
 };
-
-fn error(status: StatusCode, message: &'static str) -> Response {
-    (status, message).into_response()
-}
 
 /// Validate a logical key and identify the visibility check required for it.
 /// Games and account avatars follow Manager's existing public model.
@@ -93,14 +90,7 @@ pub(super) async fn download(
         {
             Ok(result) if result.allowed => {}
             Ok(result) => return (StatusCode::FORBIDDEN, result.reason).into_response(),
-            Err(err) => {
-                return (
-                    StatusCode::from_u16(err.status_code.unwrap_or(503))
-                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    err.message,
-                )
-                    .into_response()
-            }
+            Err(err) => return access_error(err),
         }
     }
     let object = match crate::shared::telemetry::operation(
@@ -114,7 +104,7 @@ pub(super) async fn download(
         Ok(None) => return error(StatusCode::NOT_FOUND, "File not found"),
         Err(err) => {
             tracing::error!(error = %err, "whole-file catalog read failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable");
+            return unavailable("resource_catalog", "File unavailable");
         }
     };
     if method == Method::HEAD {
@@ -126,7 +116,7 @@ pub(super) async fn download(
         .await
         {
             Ok(metadata) if metadata.size == object.size => metadata,
-            Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable"),
+            Ok(_) | Err(_) => return unavailable("resource_head", "File unavailable"),
         };
         let mut response = Response::builder()
             .status(StatusCode::OK)
@@ -253,13 +243,13 @@ pub(super) async fn download(
         }
     }
     let Some(signer) = &reader.signed else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable");
+        return unavailable("signer_missing", "File unavailable");
     };
     let url = match signer.get(&object.key).await {
         Ok(url) => url,
         Err(_) => {
             tracing::error!("whole-file URL signing failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "File unavailable");
+            return unavailable("sign_url", "File unavailable");
         }
     };
     super::observability::delivery("redirect_s3");

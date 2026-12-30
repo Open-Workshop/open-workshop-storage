@@ -71,3 +71,22 @@ fn bounded_webp_conversion_accepts_png_and_jpeg() {
         );
     }
 }
+
+#[test]
+fn blurhash_matches_pixels_composited_onto_white() {
+    let source =
+        image::RgbaImage::from_raw(3, 1, vec![42, 21, 10, 0, 0, 255, 0, 128, 9, 8, 7, 255])
+            .unwrap();
+    let expected = encode(
+        3,
+        1,
+        3,
+        1,
+        &[255, 255, 255, 255, 127, 255, 127, 255, 9, 8, 7, 255],
+    )
+    .unwrap();
+    assert_eq!(
+        blurhash_from_image(DynamicImage::ImageRgba8(source), 3, 1, 64).unwrap(),
+        (expected, 3, 1)
+    );
+}

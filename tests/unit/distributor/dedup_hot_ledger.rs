@@ -72,8 +72,19 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     let mut lease = a.acquire_writer().await?;
     lease.assert_held().await?;
     assert!(matches!(b.acquire_writer().await, Err(LedgerError::Busy)));
-    lease.release().await?;
-    b.acquire_writer().await?.release().await?;
+    // Simulate losing the session lock while the old handle is still alive.
+    let released: i64 = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lease.lock_name)
+        .fetch_one(&mut *lease.connection)
+        .await?;
+    assert_eq!(released, 1);
+    let next = b.acquire_writer().await?;
+    assert!(matches!(
+        lease.assert_held().await,
+        Err(LedgerError::LostLease)
+    ));
+    drop(lease);
+    next.release().await?;
     assert!(matches!(
         Ledger::open(pool.clone(), id, "http://127.0.0.1:3900/bucket-b/cache", 10).await,
         Err(LedgerError::InvalidConfiguration)
@@ -122,7 +133,7 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     assert_eq!(a.usage().await?, vec![("live".to_owned(), 6, 1)]);
     assert!(a.publish(winner.id(), &pack).await?);
     let index = a.load_index(1, 1).await?;
-    let restored = &index.by_object["cold/pack"][&10];
+    let restored = index.get(&pack.entries[0].source).unwrap();
     assert_eq!(restored.pack_key, *winner.path());
     assert_eq!(restored.entry.length, 6);
     let mut altered = pack.clone();
@@ -136,7 +147,7 @@ async fn reservations_remain_bounded_across_concurrency_restarts_and_deletion() 
     assert_eq!(a.usage().await?, vec![("deleting".to_owned(), 6, 1)]);
     assert!(a.mark_deleting(winner.id()).await?);
     assert_eq!(a.recovery_ready(3600, 10).await?[0].id, winner.id());
-    assert!(a.load_index(1, 1).await?.by_object.is_empty());
+    assert!(a.load_index(1, 1).await?.is_empty());
     assert!(matches!(
         b.reserve(loser, 6).await,
         Err(LedgerError::Capacity)
@@ -188,7 +199,7 @@ async fn eviction_withdraws_least_recently_used_pack_before_freeing_capacity() -
         .await?;
     anyhow::ensure!(actual.as_deref() == Some(name.as_str()));
     let cache_id = uuid::Uuid::new_v4();
-    let ledger = Ledger::open(pool.clone(), cache_id, "local/dedicated-bucket", 12).await?;
+    let ledger = Ledger::open(pool.clone(), cache_id, &format!("local/{cache_id}"), 12).await?;
     let prefix = Path::from("hot");
     let first = NewPackKey::allocate(&prefix);
     let second = NewPackKey::allocate(&prefix);
@@ -223,8 +234,8 @@ async fn eviction_withdraws_least_recently_used_pack_before_freeing_capacity() -
     assert_eq!(evicted.id, second.id());
     assert_eq!(evicted.state, RecoveryState::Deleting);
     let index = ledger.load_index(1, 10).await?;
-    assert!(index.by_object.contains_key("cold/a"));
-    assert!(!index.by_object.contains_key("cold/b"));
+    assert!(index.range("cold/a", 0, 4).is_some());
+    assert!(index.range("cold/b", 0, 4).is_none());
     let new = NewPackKey::allocate(&prefix);
     assert!(matches!(
         ledger.reserve(&new, 5).await,
@@ -259,7 +270,7 @@ async fn republishing_a_chunk_survives_deletion_of_its_old_pack() -> anyhow::Res
         .await?;
     anyhow::ensure!(actual.as_deref() == Some(name.as_str()));
     let cache_id = uuid::Uuid::new_v4();
-    let ledger = Ledger::open(pool.clone(), cache_id, "local/dedicated-bucket", 8).await?;
+    let ledger = Ledger::open(pool.clone(), cache_id, &format!("local/{cache_id}"), 8).await?;
     let prefix = Path::from("hot");
     let old = NewPackKey::allocate(&prefix);
     let new = NewPackKey::allocate(&prefix);
@@ -275,12 +286,22 @@ async fn republishing_a_chunk_survives_deletion_of_its_old_pack() -> anyhow::Res
     let pack = builder.seal()?;
     ledger.reserve(&old, 4).await?;
     assert!(ledger.publish(old.id(), &pack).await?);
+    let live = ledger.load_index(1, 1).await?;
     assert!(ledger.mark_deleting(old.id()).await?);
+    let retired = ledger.pack_sources(old.id(), 1).await?;
+    assert_eq!(retired, vec![pack.entries[0].source.clone()]);
     ledger.reserve(&new, 4).await?;
     assert!(ledger.publish(new.id(), &pack).await?);
+    live.publish(new.id(), new.path().clone(), &pack)?;
+    live.remove_pack(old.id(), &retired);
+    assert!(ledger.pack_sources(old.id(), 1).await?.is_empty());
+    assert_eq!(live.get(&pack.entries[0].source).unwrap().pack_id, new.id());
     assert!(ledger.release_after_delete(old.id()).await?);
     let index = ledger.load_index(1, 1).await?;
-    assert_eq!(index.by_object["cold/a"][&0].pack_key, *new.path());
+    assert_eq!(
+        index.get(&pack.entries[0].source).unwrap().pack_key,
+        *new.path()
+    );
     assert!(ledger.mark_deleting(new.id()).await?);
     assert!(ledger.release_after_delete(new.id()).await?);
     sqlx::query("DELETE FROM ow_hot_cache_control WHERE cache_id=?")

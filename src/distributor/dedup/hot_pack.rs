@@ -3,7 +3,8 @@
 //! Range identity includes the original immutable object and byte positions:
 //! a hash of decompressed data alone cannot identify the compressed bytes that
 //! an existing tar.zst response and its Range/ETag contract must reproduce.
-use std::collections::{BTreeMap, HashMap};
+pub use super::hot_index::Index;
+use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};
 use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -29,81 +30,6 @@ pub struct CacheHit {
     pub pack_id: uuid::Uuid,
     pub pack_key: Path,
     pub entry: CachedRange,
-}
-
-/// Snapshot of placements consulted by one response. The explicit limit
-/// bounds work and allocations when a cold range contains many small chunks.
-pub struct Index {
-    pub(crate) by_object: HashMap<String, BTreeMap<u64, CacheHit>>,
-    pub(crate) max_hits_per_range: usize,
-    max_entries: usize,
-    entries: usize,
-}
-
-impl Index {
-    pub fn new(max_hits_per_range: usize, max_entries: usize) -> Result<Self, PackError> {
-        if max_hits_per_range == 0 || max_entries == 0 {
-            return Err(PackError::InvalidLimit);
-        }
-        Ok(Self {
-            by_object: HashMap::new(),
-            max_hits_per_range,
-            max_entries,
-            entries: 0,
-        })
-    }
-
-    pub fn insert(&mut self, hit: CacheHit) -> Result<(), PackError> {
-        let source = &hit.entry.source;
-        if source.object_key.is_empty()
-            || source.object_key.len() > 1024
-            || hit.pack_key.as_ref().len() > 1024
-            || source.length == 0
-            || hit.entry.length != source.length
-            || source.offset.checked_add(source.length).is_none()
-            || hit.entry.offset.checked_add(hit.entry.length).is_none()
-        {
-            return Err(PackError::InvalidRange);
-        }
-        let exists = self
-            .by_object
-            .get(&source.object_key)
-            .is_some_and(|entries| entries.contains_key(&source.offset));
-        if !exists && self.entries == self.max_entries {
-            return Err(PackError::Capacity);
-        }
-        self.by_object
-            .entry(source.object_key.clone())
-            .or_default()
-            .insert(source.offset, hit);
-        if !exists {
-            self.entries += 1;
-        }
-        Ok(())
-    }
-
-    pub fn get(&self, source: &SourceRange) -> Option<&CacheHit> {
-        self.by_object
-            .get(&source.object_key)?
-            .get(&source.offset)
-            .filter(|hit| hit.entry.source == *source)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries
-    }
-    pub fn is_empty(&self) -> bool {
-        self.entries == 0
-    }
-
-    pub fn sources_for_pack(&self, pack_id: uuid::Uuid) -> Vec<SourceRange> {
-        self.by_object
-            .values()
-            .flat_map(|items| items.values())
-            .filter(|hit| hit.pack_id == pack_id)
-            .map(|hit| hit.entry.source.clone())
-            .collect()
-    }
 }
 
 impl CachedRange {

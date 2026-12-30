@@ -10,7 +10,7 @@ use std::{
 
 use crate::shared::s3_telemetry;
 use axum::body::Body;
-use bytes::{Buf, BytesMut};
+use bytes::Buf;
 use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
 use object_store::{aws::AmazonS3Builder, path::Path, ClientOptions, ObjectStore, ObjectStoreExt};
@@ -160,7 +160,7 @@ impl HotReceiver {
         .await?;
         let multipart = initiated.upload_id;
         self.uploads.set_multipart(&attempt, &multipart).await?;
-        let mut bytes = BytesMut::with_capacity(self.part_bytes);
+        let mut bytes = Vec::new();
         let mut parts = Vec::new();
         let mut size = 0u64;
         let mut sha = Sha256::new();
@@ -180,15 +180,20 @@ impl HotReceiver {
             }
             sha.update(&data);
             while data.has_remaining() {
+                if bytes.is_empty() {
+                    let remaining = expected - size + data.remaining() as u64;
+                    bytes.reserve_exact(remaining.min(self.part_bytes as u64) as usize);
+                }
                 let count = (self.part_bytes - bytes.len()).min(data.remaining());
-                bytes.extend_from_slice(&data.copy_to_bytes(count));
+                bytes.extend_from_slice(&data[..count]);
+                data.advance(count);
                 if bytes.len() == self.part_bytes {
                     let part = s3_telemetry::multipart(
                         &self.bucket,
                         "staging",
                         s3_telemetry::MultipartOperation::UploadPart,
                         self.bucket.put_multipart_chunk(
-                            bytes.split().to_vec(),
+                            std::mem::take(&mut bytes),
                             &attempt.object_key,
                             u32::try_from(parts.len() + 1)?,
                             &multipart,
@@ -209,7 +214,7 @@ impl HotReceiver {
                 "staging",
                 s3_telemetry::MultipartOperation::UploadPart,
                 self.bucket.put_multipart_chunk(
-                    bytes.to_vec(),
+                    bytes,
                     &attempt.object_key,
                     u32::try_from(parts.len() + 1)?,
                     &multipart,

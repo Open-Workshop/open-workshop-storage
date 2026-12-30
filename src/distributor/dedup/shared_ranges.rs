@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
+use super::range_cache::RangeCache;
 use bytes::{Bytes, BytesMut};
-use moka::future::Cache;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Key {
@@ -21,7 +21,7 @@ pub(super) struct Key {
 
 #[derive(Debug)]
 pub struct SharedRanges {
-    cache: Cache<Key, Bytes>,
+    cache: Mutex<RangeCache>,
     prefetch: RwLock<Weak<super::prefetch_cache::PrefetchCache>>,
     flights: Mutex<HashMap<Key, Weak<Progress>>>,
 }
@@ -38,6 +38,7 @@ struct ProgressState {
 /// one shared upstream request is still receiving the rest of the range.
 #[derive(Debug)]
 pub(super) struct Progress {
+    result: tokio::sync::OnceCell<Result<Bytes, Arc<io::Error>>>,
     state: Mutex<ProgressState>,
     changed: tokio::sync::watch::Sender<u64>,
     expected: usize,
@@ -48,6 +49,7 @@ impl Progress {
     fn new(expected: usize) -> Self {
         let (changed, _) = tokio::sync::watch::channel(0);
         Self {
+            result: tokio::sync::OnceCell::new(),
             state: Mutex::new(ProgressState::default()),
             changed,
             expected,
@@ -108,10 +110,10 @@ impl Progress {
         self.notify();
         Ok(bytes)
     }
-    fn finish(&self, result: &Result<(Bytes, bool), Arc<io::Error>>) {
+    fn finish(&self, result: &Result<Bytes, Arc<io::Error>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
-            Ok((bytes, _)) if bytes.len() == self.expected => {
+            Ok(bytes) if bytes.len() == self.expected => {
                 state.bytes = BytesMut::new();
                 state.completed = Some(bytes.clone());
                 state.error = None;
@@ -162,19 +164,18 @@ impl SharedRanges {
             anyhow::bail!("invalid shared range cache limits");
         }
         Ok(Arc::new(Self {
-            cache: Cache::builder()
-                .max_capacity(max_bytes)
-                .weigher(|_: &Key, value: &Bytes| u32::try_from(value.len()).unwrap_or(u32::MAX))
-                .time_to_idle(idle)
-                .build(),
+            cache: Mutex::new(RangeCache::new(max_bytes as usize, idle)),
             prefetch: RwLock::new(Weak::new()),
             flights: Mutex::new(HashMap::new()),
         }))
     }
 
+    pub(super) fn usage(&self) -> (usize, usize) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).usage()
+    }
+
     pub async fn clear(&self) {
-        self.cache.invalidate_all();
-        self.cache.run_pending_tasks().await;
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub(super) fn attach_prefetch(&self, prefetch: Weak<super::prefetch_cache::PrefetchCache>) {
@@ -185,17 +186,19 @@ impl SharedRanges {
     }
 
     pub(super) async fn invalidate(&self, key: &Key) {
-        let flight = self
-            .flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .and_then(Weak::upgrade);
-        if let Some(flight) = flight {
-            flight.invalidated.store(true, Ordering::Release);
-            flight.notify();
+        {
+            // Detach first. A retry may start while the rejected reader is
+            // still alive, but cannot take its cached value or join its flight.
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(flight) = flights.remove(key).and_then(|f| f.upgrade()) {
+                flight.invalidated.store(true, Ordering::Release);
+                flight.notify();
+            }
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate(key);
         }
-        self.cache.invalidate(key).await;
         let prefetch = self
             .prefetch
             .read()
@@ -207,13 +210,18 @@ impl SharedRanges {
     }
 
     pub(super) async fn get_cached(&self, key: &Key) -> Option<Bytes> {
-        self.cache.get(key).await
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key, false)
     }
 
     pub(super) fn flight(&self, key: &Key) -> io::Result<Arc<Progress>> {
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = flights.get(key).and_then(Weak::upgrade) {
-            return Ok(existing);
+            if existing.result.get().is_none() {
+                return Ok(existing);
+            }
         }
         flights.retain(|_, flight| flight.strong_count() != 0);
         let flight = Arc::new(Progress::new(
@@ -233,23 +241,49 @@ impl SharedRanges {
         F: FnOnce(Arc<Progress>) -> Fut,
         Fut: std::future::Future<Output = Result<Bytes, io::Error>>,
     {
-        let loaded = AtomicBool::new(false);
-        let cache_key = key.clone();
-        let mut result = self
-            .cache
-            .try_get_with(key, async {
-                loaded.store(true, Ordering::Relaxed);
-                flight.reset();
-                read(flight.clone()).await
+        let mut loaded = false;
+        // A cancelled initializer releases the cell so another subscriber can
+        // finish the read. No global cache lock is held across an await.
+        let result = flight
+            .result
+            .get_or_init(|| async {
+                let cached = {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.get(&key, true)
+                };
+                let result = if flight.invalidated.load(Ordering::Acquire) {
+                    Err(Arc::new(io::Error::other("invalidated S3 range")))
+                } else if let Some(bytes) = cached {
+                    Ok(bytes)
+                } else {
+                    loaded = true;
+                    flight.reset();
+                    read(flight.clone())
+                        .await
+                        .and_then(|bytes| {
+                            if bytes.len() != flight.expected {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "incomplete S3 range",
+                                ));
+                            }
+                            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if flight.invalidated.load(Ordering::Acquire) {
+                                return Err(io::Error::other("invalidated S3 range"));
+                            }
+                            cache.insert(key, bytes.clone());
+                            Ok(bytes)
+                        })
+                        .map_err(Arc::new)
+                };
+                flight.finish(&result);
+                result
             })
-            .await
-            .map(|bytes| (bytes, loaded.load(Ordering::Relaxed)));
+            .await;
         if flight.invalidated.load(Ordering::Acquire) {
-            self.cache.invalidate(&cache_key).await;
-            result = Err(Arc::new(io::Error::other("invalidated S3 range")));
+            return Err(Arc::new(io::Error::other("invalidated S3 range")));
         }
-        flight.finish(&result);
-        result
+        result.clone().map(|bytes| (bytes, loaded))
     }
 }
 
