@@ -144,6 +144,15 @@ impl Queue {
     ) -> anyhow::Result<String> {
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;
+        // HTTP and crash recovery may submit the same stored receipt. Under
+        // READ COMMITTED a missing job row cannot serialize those inserts.
+        // Lock the receipt first, then check for an identical committed job.
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT CAST(state AS CHAR) FROM ow_dedup_incoming WHERE id=? FOR UPDATE",
+        )
+        .bind(incoming_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
         let old = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
             .bind(&id).fetch_optional(&mut *tx).await?;
         if let Some(row) = old {
@@ -161,12 +170,6 @@ impl Queue {
             tx.commit().await?;
             return Ok(id);
         }
-        let state: Option<String> = sqlx::query_scalar(
-            "SELECT CAST(state AS CHAR) FROM ow_dedup_incoming WHERE id=? FOR UPDATE",
-        )
-        .bind(incoming_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
         match state.as_deref() {
             Some("ready") => {}
             Some(_) => return Err(IncomingRegistryError::Retired.into()),
@@ -187,6 +190,7 @@ impl Queue {
                 .await?;
         }
         tx.commit().await?;
+        self.signals.queued(operation);
         Ok(id)
     }
 }

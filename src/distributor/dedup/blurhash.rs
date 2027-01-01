@@ -20,7 +20,7 @@ use opentelemetry::{
 use sha2::{Digest, Sha256};
 
 use crate::distributor::{
-    blurhash_cache::build_blurhash_cache_key,
+    blurhash_cache::{build_blurhash_cache_key, CoverMetadata},
     blurhash_service::{lookup_cache, store_cache, BlurhashOutcome},
     dedup::{catalog::WholeObject, reader::Reader, whole},
     requests::{
@@ -122,6 +122,15 @@ async fn compute(
                 max_decoded_pixels,
             )
             .ok()
+            .and_then(|(blurhash, width, height)| {
+                let reader = image_webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).ok()?;
+                Some(CoverMetadata {
+                    blurhash,
+                    width,
+                    height,
+                    animated: reader.is_animated(),
+                })
+            })
         } else {
             None
         };
@@ -407,15 +416,12 @@ pub async fn blurhashes(
                 .and_then(|key| objects.get(&key))
                 .and_then(|object| results.get(&object.sha256))
                 .and_then(|v| v.clone());
-            let (blurhash, width, height) = value
-                .map_or((None, None, None), |(hash, width, height)| {
-                    (Some(hash), Some(width), Some(height))
-                });
             BlurhashItemRead {
                 path,
-                blurhash,
-                width,
-                height,
+                width: value.as_ref().map(|v| v.width),
+                height: value.as_ref().map(|v| v.height),
+                animated: value.as_ref().map(|v| v.animated),
+                blurhash: value.map(|v| v.blurhash),
             }
         })
         .collect();

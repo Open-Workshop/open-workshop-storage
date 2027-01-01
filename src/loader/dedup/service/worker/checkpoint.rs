@@ -1,9 +1,55 @@
 use super::*;
 use crate::loader::dedup::experimental::{decode_archive_manifest, ChunkId};
 use crate::loader::dedup::staging::{LookupMetrics, StagedChunk, StagingSnapshot};
-use sqlx::{MySql, QueryBuilder, Row};
+use sqlx::{Acquire, MySql, QueryBuilder, Row};
 
 const INSERT_BATCH: usize = 300;
+
+/// Discard only an unreserved checkpoint from this attempt. Persist the
+/// source identity in the same transaction so a restart cannot substitute
+/// another file, even for private queue jobs without an upload receipt.
+pub(super) async fn invalidate_reclaimed(
+    worker: &mut Worker,
+    item: &mut StagedJob,
+) -> anyhow::Result<bool> {
+    worker.assert_lock().await?;
+    let mut tx = worker.connection.begin().await?;
+    let job = &item.job;
+    let active: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM ow_dedup_jobs WHERE id=? AND status='running' AND attempts=? FOR UPDATE",
+    )
+    .bind(&job.id)
+    .bind(job.attempts)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if active.is_none() {
+        return Err(crate::loader::dedup::commit::AttemptSuperseded.into());
+    }
+    let saved = sqlx::query(
+        "INSERT INTO ow_dedup_restage_sources (job_id,source_sha256,source_bytes) \
+         SELECT job_id,source_sha256,source_bytes FROM ow_dedup_prepared_archives \
+         WHERE job_id=? AND source_sha256=? AND source_bytes=? \
+         AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_jobs WHERE job_id=?)",
+    )
+    .bind(&job.id)
+    .bind(item.prepared.source_sha.to_vec())
+    .bind(item.prepared.source_bytes)
+    .bind(&job.id)
+    .execute(&mut *tx)
+    .await?;
+    if saved.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let removed = sqlx::query("DELETE FROM ow_dedup_prepared_archives WHERE job_id=?")
+        .bind(&job.id)
+        .execute(&mut *tx)
+        .await?;
+    anyhow::ensure!(removed.rows_affected() == 1, "archive checkpoint changed");
+    tx.commit().await?;
+    item.prepared.spool.release_checkpoint();
+    Ok(true)
+}
 
 /// Called from the archive preparation thread, after the source has been
 /// validated. The spool is fsynced before its metadata is committed to MySQL.
@@ -46,6 +92,10 @@ pub(super) fn save(
             .bind(stored_metrics.to_string()).bind(&job.id).bind(job.attempts)
             .execute(&mut *tx).await?.rows_affected();
         if inserted != 1 { return Err(crate::loader::dedup::commit::AttemptSuperseded.into()); }
+        if job.attempts > 1 {
+            sqlx::query("DELETE FROM ow_dedup_restage_sources WHERE job_id=?")
+                .bind(&job.id).execute(&mut *tx).await?;
+        }
         for batch in snapshot.chunks.chunks(INSERT_BATCH) {
             let mut query: QueryBuilder<MySql> = QueryBuilder::new("INSERT INTO ow_dedup_prepared_chunks (job_id,digest,spool_offset,plain_bytes,stored_bytes) ");
             query.push_values(batch, |mut row, (digest, chunk)| {
@@ -134,6 +184,7 @@ pub(super) async fn load(
         source_sha,
         source_bytes: row.try_get("source_bytes")?,
         metrics: IngestMetrics {
+            writes: Default::default(),
             hash_ms: number("hash_ms")?,
             prepare_ms: number("prepare_ms")?,
             source_read_bytes: number("source_read_bytes")?,

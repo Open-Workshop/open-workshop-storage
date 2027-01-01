@@ -78,7 +78,7 @@ async fn put_archive(
 }
 
 #[tokio::test]
-async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Result<()> {
+async fn move_rejects_an_existing_destination_and_preserves_shared_chunks() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");
         return Ok(());
@@ -133,7 +133,7 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
 
     let rejected = uuid::Uuid::new_v4();
     queue
-        .enqueue_archive_move(&prepared, &destination, false, rejected)
+        .enqueue_archive_move(&prepared, &destination, rejected)
         .await?;
     let job = worker.next().await?.unwrap();
     assert!(commit_archive_move(&mut worker, &job).await.is_err());
@@ -151,75 +151,17 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
             .await?;
     assert_eq!(objects, 2);
 
+    let occupied = destination;
+    let destination = format!("archive/mods/{}/main.zip", uuid::Uuid::new_v4().as_u128());
     let request_id = uuid::Uuid::new_v4();
     queue
-        .enqueue_archive_move(&prepared, &destination, true, request_id)
+        .enqueue_archive_move(&prepared, &destination, request_id)
         .await?;
     let job = worker.next().await?.unwrap();
-    let pack_id: Vec<u8> = sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
-        .bind(&digest)
-        .fetch_one(&db)
-        .await?;
-    let pack = uuid::Uuid::from_slice(&pack_id)?;
-    let competing = uuid::Uuid::new_v4();
-    assert!(
-        operation_locks::try_reserve(
-            &db,
-            competing,
-            &[operation_locks::Resource::Pack(*pack.as_bytes())]
-        )
-        .await?
-    );
-    assert!(
-        commit_archive_move(&mut worker, &job).await.is_err(),
-        "move must wait for an operation using the same pack"
-    );
-    assert_eq!(count(digest.clone()).await?, 2);
-    operation_locks::cancel(&db, competing).await?;
-    // Fail after the source and destination mappings have been modified inside
-    // the transaction, before commit, to exercise rollback of every change.
-    let delete_request = uuid::Uuid::new_v4();
-    let guarded_delete = queue
-        .enqueue_guarded_archive_delete(&destination, delete_request)
-        .await?;
-    let old_generation =
-        queue.get(&guarded_delete).await?.unwrap().attributes["expected_generation"].clone();
-    assert!(old_generation.is_string());
-    sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,JSON_OBJECT())")
-        .bind(&job.id)
-        .execute(&db)
-        .await?;
-    assert!(commit_archive_move(&mut worker, &job).await.is_err());
-    assert_eq!(count(digest.clone()).await?, 2);
-    let intact: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key IN (?,?)")
-            .bind(prepared.as_bytes())
-            .bind(destination.as_bytes())
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(intact, 2);
-    sqlx::query("DELETE FROM ow_dedup_job_results WHERE job_id=?")
-        .bind(&job.id)
-        .execute(&db)
-        .await?;
     commit_archive_move(&mut worker, &job).await?;
-    assert_eq!(
-        queue
-            .enqueue_guarded_archive_delete(&destination, delete_request)
-            .await?,
-        guarded_delete
-    );
-    assert_eq!(
-        queue.get(&guarded_delete).await?.unwrap().attributes["expected_generation"],
-        old_generation
-    );
-    let stale = worker.next().await?.unwrap();
-    assert_eq!(stale.id, guarded_delete);
-    assert!(
-        commit_delete(&mut worker, &stale).await.is_err(),
-        "queued delete must not remove a replacement"
-    );
-    worker.finish(&stale.id, Some("generation changed")).await?;
+    assert_eq!(count(digest.clone()).await?, 2);
+    open_workshop_storage::loader::dedup::commit::delete_archive_metadata(&mut worker, &occupied)
+        .await?;
     assert_eq!(count(digest.clone()).await?, 1);
     let source_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key=?")
@@ -231,15 +173,15 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
     assert_eq!(result["source_object_key"], prepared);
     assert_eq!(result["object_key"], destination);
     assert_eq!(result["logical_bytes"], content.len());
-    assert_eq!(result["replaced"], true);
+    assert!(result.get("replaced").is_none());
     assert_eq!(
         queue
-            .enqueue_archive_move(&prepared, &destination, true, request_id)
+            .enqueue_archive_move(&prepared, &destination, request_id)
             .await?,
         request_id.to_string()
     );
     assert!(queue
-        .enqueue_archive_move(&prepared, &destination, false, request_id)
+        .enqueue_archive_move(&prepared, &occupied, request_id)
         .await
         .is_err());
     let metric_count: i64 =
@@ -269,7 +211,7 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
     .await?;
     let new_id = uuid::Uuid::new_v4();
     queue
-        .enqueue_archive_move(&prepared_new, &destination_new, false, new_id)
+        .enqueue_archive_move(&prepared_new, &destination_new, new_id)
         .await?;
     let job = worker.next().await?.unwrap();
     let absent_guard = queue
@@ -287,22 +229,21 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
         .finish(&stale.id, Some("archive created after request"))
         .await?;
     assert_eq!(
-        queue.result(&new_id.to_string()).await?.unwrap()["replaced"],
-        false
+        queue.result(&new_id.to_string()).await?.unwrap()["object_key"],
+        destination_new
     );
     assert_eq!(count(digest.clone()).await?, 2);
     assert!(queue
         .enqueue_archive_move(
             "archive/mods/1/main.zip",
             &destination_new,
-            true,
             uuid::Uuid::new_v4()
         )
         .await
         .is_err());
     let missing = format!("prepared/archive/{}", uuid::Uuid::new_v4());
     queue
-        .enqueue_archive_move(&missing, &destination_new, true, uuid::Uuid::new_v4())
+        .enqueue_archive_move(&missing, &destination_new, uuid::Uuid::new_v4())
         .await?;
     let job = worker.next().await?.unwrap();
     assert!(commit_archive_move(&mut worker, &job).await.is_err());
@@ -332,7 +273,7 @@ async fn move_replaces_atomically_and_preserves_shared_chunks() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Result<()> {
+async fn move_waits_for_source_pack_but_not_an_unrelated_pack() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
@@ -353,22 +294,13 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
     let destination = format!("archive/mods/{}/main.zip", uuid::Uuid::new_v4().as_u128());
     let other = format!("archive/mods/{}/main.zip", uuid::Uuid::new_v4().as_u128());
     let nonce = uuid::Uuid::new_v4();
-    put_archive(
+    let prepared = put_archive(
         &queue,
         &mut worker,
         &store,
         &root,
         &source,
         format!("source-{nonce}").as_bytes(),
-    )
-    .await?;
-    let old = put_archive(
-        &queue,
-        &mut worker,
-        &store,
-        &root,
-        &destination,
-        format!("old-{nonce}").as_bytes(),
     )
     .await?;
     let unrelated = put_archive(
@@ -380,9 +312,9 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         format!("unrelated-{nonce}").as_bytes(),
     )
     .await?;
-    let old_pack: Vec<u8> =
+    let source_pack: Vec<u8> =
         sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
-            .bind(old.files[0].content.chunks[0].id.0.to_vec())
+            .bind(prepared.files[0].content.chunks[0].id.0.to_vec())
             .fetch_one(&db)
             .await?;
     let other_pack: Vec<u8> =
@@ -390,22 +322,22 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
             .bind(unrelated.files[0].content.chunks[0].id.0.to_vec())
             .fetch_one(&db)
             .await?;
-    assert_ne!(old_pack, other_pack);
+    assert_ne!(source_pack, other_pack);
     let request = uuid::Uuid::new_v4();
     queue
-        .enqueue_archive_move(&source, &destination, true, request)
+        .enqueue_archive_move(&source, &destination, request)
         .await?;
     let job = worker.next().await?.unwrap();
     let active = open_workshop_storage::shared::manifest_readers::acquire(
         &db,
-        &destination,
+        &source,
         std::time::Duration::from_secs(30),
         64 * 1024 * 1024,
     )
     .await?;
     let open_workshop_storage::shared::manifest_readers::Acquisition::Active(active) = active
     else {
-        anyhow::bail!("destination reader was not admitted")
+        anyhow::bail!("source reader was not admitted")
     };
     let mut stale_move = job.clone();
     stale_move.attempts = job.attempts.saturating_sub(1);
@@ -414,24 +346,24 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
         "a superseded move must not run"
     );
     let conflict = uuid::Uuid::new_v4();
-    let old_pack = uuid::Uuid::from_slice(&old_pack)?;
+    let source_pack = uuid::Uuid::from_slice(&source_pack)?;
     assert!(
         operation_locks::try_reserve(
             &db,
             conflict,
-            &[operation_locks::Resource::Pack(*old_pack.as_bytes())]
+            &[operation_locks::Resource::Pack(*source_pack.as_bytes())]
         )
         .await?
     );
     assert!(
         commit_archive_move(&mut worker, &job).await.is_err(),
-        "replacement must wait for the old destination pack"
+        "move must wait for the source pack"
     );
     operation_locks::cancel(&db, conflict).await?;
     assert!(matches!(
         open_workshop_storage::shared::manifest_readers::acquire(
             &db,
-            &destination,
+            &source,
             std::time::Duration::from_secs(30),
             64 * 1024 * 1024,
         )
@@ -440,7 +372,7 @@ async fn move_waits_for_replaced_pack_but_not_an_unrelated_pack() -> anyhow::Res
     ));
     assert!(
         commit_archive_move(&mut worker, &job).await.is_err(),
-        "replacement must wait for active destination readers"
+        "move must wait for active source readers"
     );
     open_workshop_storage::shared::manifest_readers::release(&db, active.lease).await?;
     let other_intent = uuid::Uuid::new_v4();

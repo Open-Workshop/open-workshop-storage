@@ -48,6 +48,7 @@ pub struct BlurhashBatchRequestDoc {
 pub struct BlurhashItemDoc {
     pub path: String,
     pub blurhash: Option<String>,
+    pub animated: Option<bool>,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -95,8 +96,7 @@ async fn blurhashes_doc() {}
     path = "/download/{storage_type}/{path}",
     params(
         ("storage_type" = String, Path, description = "Storage root to read from"),
-        ("path" = String, Path, description = "Relative path inside the selected storage root"),
-        ("filename" = Option<String>, Query, description = "Optional safe filename prefix for the download name")
+        ("path" = String, Path, description = "Relative path inside the selected storage root")
     ),
     responses(
         (status = 200, description = "File streamed successfully", body = Vec<u8>),
@@ -115,8 +115,7 @@ async fn download_doc() {}
     path = "/download/{storage_type}/{path}",
     params(
         ("storage_type" = String, Path, description = "Storage root to read from"),
-        ("path" = String, Path, description = "Relative path inside the selected storage root"),
-        ("filename" = Option<String>, Query, description = "Optional safe filename prefix for the download name")
+        ("path" = String, Path, description = "Relative path inside the selected storage root")
     ),
     responses(
         (status = 200, description = "File metadata returned for HEAD requests"),
@@ -186,6 +185,36 @@ async fn transfer_move_doc() {}
 async fn transfer_delete_doc() {}
 
 #[utoipa::path(
+    post, path = "/transfer/cancel",
+    responses((status = 204, description = "Temporary upload discarded"),
+        (status = 403, description = "Invalid Manager grant"), (status = 409, description = "Active or already accepted"),
+        (status = 503, description = "Cleanup could not be confirmed"))
+)]
+async fn transfer_cancel_doc() {}
+
+#[utoipa::path(
+    post, path = "/transfer/sizes",
+    params(("Authorization" = String, Header, description = "Manager grant bound to the SHA-256 of the JSON body")),
+    request_body(content = Vec<String>, content_type = "application/json"),
+    responses((status = 200, description = "Unique compressed bytes for committed object keys", body = TransferSizesDoc),
+        (status = 400, description = "Invalid object keys"), (status = 403, description = "Invalid Manager grant"),
+        (status = 413, description = "Selection exceeds 32 MiB"), (status = 503, description = "Incomplete selection or busy"))
+)]
+async fn transfer_sizes_doc() {}
+
+#[derive(ToSchema)]
+struct TransferSizesDoc {
+    torrent_bytes: u64,
+}
+
+#[utoipa::path(
+    post, path = "/transfer/progress",
+    responses((status = 200, description = "Confirmed upload bytes plus per-attempt work phase, elapsed seconds, processed bytes, completed files and verified storage bytes when known"),
+        (status = 403, description = "Invalid Manager grant"), (status = 503, description = "Queue unavailable"))
+)]
+async fn transfer_progress_doc() {}
+
+#[utoipa::path(
     post, path = "/transfer/abandon",
     responses((status = 204, description = "Expired upload retired"), (status = 409, description = "Upload still active"))
 )]
@@ -212,7 +241,10 @@ struct DistributorApiDoc;
         transfer_ws_doc,
         transfer_move_doc,
         transfer_delete_doc,
-        transfer_abandon_doc
+        transfer_abandon_doc,
+        transfer_cancel_doc,
+        transfer_sizes_doc,
+        transfer_progress_doc
     ),
     modifiers(&LoaderModifier)
 )]

@@ -2,9 +2,45 @@
 
 use sqlx::{mysql::MySqlPoolOptions, pool::PoolConnection, Acquire, MySql, MySqlPool, Row};
 
+// Only hints after commit. MySQL remains authoritative across lost wakeups,
+// restarts and submissions from a different process.
+#[derive(Default)]
+struct QueueSignals {
+    archives: tokio::sync::Notify,
+    files: tokio::sync::Notify,
+    callbacks: tokio::sync::Notify,
+}
+
+impl QueueSignals {
+    fn queued(&self, operation: &str) {
+        match operation {
+            "put_file" | "replace_file" | "move_file" | "delete_file" => self.files.notify_one(),
+            _ => self.archives.notify_one(),
+        }
+    }
+}
+
+impl Worker {
+    pub(crate) async fn wait_for_work(&self) {
+        match self.lane {
+            WorkerLane::Resources => self.signals.files.notified().await,
+            WorkerLane::Archives => self.signals.archives.notified().await,
+            WorkerLane::Combined => tokio::select! {
+                _ = self.signals.files.notified() => {},
+                _ = self.signals.archives.notified() => {},
+            },
+        }
+    }
+
+    pub(crate) fn wake_callbacks(&self) {
+        self.signals.callbacks.notify_one();
+    }
+}
+
 #[derive(Clone)]
 pub struct Queue {
     pool: MySqlPool,
+    signals: std::sync::Arc<QueueSignals>,
     lock_name: String,
 }
 
@@ -26,6 +62,7 @@ pub struct Job {
 pub struct Worker {
     pub(crate) connection: PoolConnection<MySql>,
     pub(crate) pool: MySqlPool,
+    signals: std::sync::Arc<QueueSignals>,
     lock_name: String,
     secondary_lock: Option<String>,
     lane: WorkerLane,
@@ -118,7 +155,7 @@ pub use notifications::{JobNotification, NotificationAck};
 pub(crate) fn valid_move_keys(operation: &str, source: &str, destination: &str) -> bool {
     let (source_prefix, destination_prefixes): (&str, &[&str]) = match operation {
         "move_archive" => ("prepared/archive/", &["archive/"]),
-        "move_file" => ("prepared/file/", &["resource/", "avatar/"]),
+        "move_file" => ("prepared/file/", &["resource/", "avatar/", "jar/mods/"]),
         _ => return false,
     };
     let prepared = source

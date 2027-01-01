@@ -216,30 +216,30 @@ async fn queue_is_durable_and_only_one_worker_can_claim() -> anyhow::Result<()> 
     assert_eq!(attempts, ["interrupted", "failed", "complete"]);
     assert!(queue.retry_failed("missing").await?.is_none());
 
-    let replace_id = uuid::Uuid::new_v4();
-    let replace_key = format!("test/{token}-replace");
+    let archive_id = uuid::Uuid::new_v4();
+    let archive_key = format!("test/{token}-immutable");
     let attrs = serde_json::json!({"game": 3});
     let id = queue
-        .enqueue_replace(&replace_key, "updated.zip", &attrs, replace_id)
+        .enqueue_with_id(&archive_key, "updated.zip", &attrs, archive_id)
         .await?;
     assert_eq!(
         queue
-            .enqueue_replace(&replace_key, "updated.zip", &attrs, replace_id)
+            .enqueue_with_id(&archive_key, "updated.zip", &attrs, archive_id)
             .await?,
         id
     );
     assert!(queue
-        .enqueue_replace(&replace_key, "another.zip", &attrs, replace_id)
+        .enqueue_with_id(&archive_key, "another.zip", &attrs, archive_id)
         .await
         .is_err());
     assert!(queue
-        .enqueue_delete(&replace_key, replace_id)
+        .enqueue_delete(&archive_key, archive_id)
         .await
         .is_err());
     let mut worker = queue.worker().await?;
     let job = worker.next().await?.unwrap();
     assert_eq!(job.id, id);
-    assert_eq!(job.operation, "replace");
+    assert_eq!(job.operation, "ingest");
     worker.finish(&id, Some("queue test only")).await?;
     worker.shutdown().await?;
 

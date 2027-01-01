@@ -403,6 +403,13 @@ fn file_attributes(path: &str, expected: Option<u64>, content_type: Option<&str>
         result.push(KeyValue::new("http.response.mime_type", mime.to_owned()));
     }
     let filename = parts.last().copied().unwrap_or("");
+    if let ["download", "jar" | "archive", "mods", owner, "builds", file] = parts.as_slice() {
+        if owner.parse::<u64>().is_ok_and(|v| v > 0) && uuid::Uuid::parse_str(file).is_ok() {
+            result.push(KeyValue::new("ow.owner.type", "mod"));
+            result.push(KeyValue::new("ow.owner.id", (*owner).to_owned()));
+            result.push(KeyValue::new("ow.resource.id", (*file).to_owned()));
+        }
+    }
     if let Some((stem, ext)) = filename.rsplit_once('.') {
         if parts[1] == "archive" && content_type == Some("application/zstd") {
             // Legacy logical keys can end in .zip although the response is tar.zst.
@@ -450,7 +457,7 @@ fn file_attributes(path: &str, expected: Option<u64>, content_type: Option<&str>
 /// Extract only business identifiers from an accepted logical storage key.
 /// Prepared uploads and physical S3 keys do not identify their eventual owner.
 pub(crate) fn logical_storage_attributes(key: &str) -> Vec<KeyValue> {
-    if !["archive/", "resource/", "avatar/"]
+    if !["archive/", "jar/", "resource/", "avatar/"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
     {

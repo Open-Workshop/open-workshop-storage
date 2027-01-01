@@ -1,5 +1,5 @@
 //! Real S3 test; run only with an isolated local Garage bucket.
-//! OW_HOT_TEST_ENDPOINT must be http://127.0.0.1:3900 and
+//! OW_HOT_TEST_ENDPOINT must be on 127.0.0.1:3900 or 127.0.0.1:13900 and
 //! OW_HOT_TEST_BUCKET must start with ow-hot-cache-test-.
 #![cfg(feature = "dedup-storage")]
 
@@ -57,7 +57,10 @@ fn validate_test_database(url: &str, name: &str) -> anyhow::Result<()> {
 fn isolated_store() -> anyhow::Result<object_store::aws::AmazonS3> {
     let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
     let bucket = std::env::var("OW_HOT_TEST_BUCKET")?;
-    anyhow::ensure!(endpoint == "http://127.0.0.1:3900");
+    anyhow::ensure!(matches!(
+        endpoint.as_str(),
+        "http://127.0.0.1:3900" | "http://127.0.0.1:13900"
+    ));
     anyhow::ensure!(bucket.starts_with("ow-hot-cache-test-"));
     Ok(AmazonS3Builder::new()
         .with_endpoint(endpoint)

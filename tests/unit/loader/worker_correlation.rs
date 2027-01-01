@@ -70,10 +70,13 @@ fn prepared_upload_uses_only_its_matching_intended_target() {
     let id = uuid::Uuid::new_v4();
     let mut job = test_job("ingest", &id.to_string(), ".ow-incoming/upload");
     job.object_key = format!("prepared/archive/{id}");
-    job.attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42}});
+    job.attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42,"target_path":format!("mods/42/builds/{}",id.simple())}});
     let attributes = job_attributes(&job);
     assert_eq!(attribute(&attributes, "ow.owner.id"), "42");
-    assert_eq!(attribute(&attributes, "ow.resource.id"), "main");
+    assert_eq!(
+        attribute(&attributes, "ow.resource.id"),
+        id.simple().to_string()
+    );
     assert_eq!(
         attribute(&attributes, "ow.storage.identity.source"),
         "upload_target"

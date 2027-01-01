@@ -14,10 +14,7 @@ pub async fn commit_batch(
         item.metrics.validate_s3_confirmation()?;
     }
     worker.assert_lock().await?;
-    let archives: Vec<_> = items
-        .iter()
-        .map(|item| (item.job.object_key.as_str(), item.manifest, false))
-        .collect();
+    let archives: Vec<_> = items.iter().map(|item| item.manifest).collect();
     let jobs: Vec<_> = items.iter().map(|item| item.job.id.as_str()).collect();
     let checkpoints: Vec<_> = items
         .iter()
@@ -157,6 +154,12 @@ async fn commit_reserved_batch(
                         if info.plain != chunk.plain_size {
                             anyhow::bail!("duplicate chunk size mismatch");
                         }
+                        // A later job may already have restaged a reclaimed frame.
+                        if !items[info.owner].spool.chunks().contains_key(&chunk.id)
+                            && item.spool.chunks().contains_key(&chunk.id)
+                        {
+                            info.owner = index;
+                        }
                         info.references = info
                             .references
                             .checked_add(1)
@@ -205,17 +208,11 @@ async fn commit_reserved_batch(
             if size.plain != info.plain {
                 anyhow::bail!("existing chunk size mismatch");
             }
-        } else if items[info.owner]
-            .spool
-            .chunks()
-            .get(id)
-            .map(|v| v.plain_bytes)
-            != Some(info.plain)
-        {
-            anyhow::bail!("missing or mismatched staged chunk");
+        } else {
+            check_staged_chunk(items[info.owner].spool, id, info.plain)?;
         }
     }
-    // Attribute within-batch reuse to each later archive, not to repeated
+    // Attribute within-batch reuse to each non-owner archive, not to repeated
     // occurrences of a chunk inside the same archive.
     for (index, item) in items.iter().enumerate() {
         let mut seen = HashSet::new();
@@ -266,7 +263,37 @@ async fn commit_reserved_batch(
                 .ok_or_else(|| anyhow::anyhow!("checkpoint stored size overflow"))?;
         }
     }
-    let mut uploads = FuturesUnordered::new();
+    // Use the same owner as new_stored_bytes. Other jobs referencing the
+    // same frame must never see it (or the rest of the pack) in their totals.
+    let mut remaining = vec![0u64; items.len()];
+    for id in ordered
+        .iter()
+        .filter(|id| !existing.contains_key(id) && !already_packed.contains(id))
+    {
+        let owner = chunks[id].owner;
+        remaining[owner] += u64::from(items[owner].spool.chunks()[id].stored_bytes);
+    }
+    let writes: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.metrics
+                .writes
+                .begin(archives[i].new_stored, remaining[i]);
+            item.metrics.writes.clone()
+        })
+        .collect();
+    let mut uploads = PendingPacks::new(|pack| {
+        let mut amounts = [0u64; 64];
+        for chunk in &pack.chunks {
+            amounts[chunks[&chunk.id].owner] += u64::from(chunk.stored);
+        }
+        for (writer, bytes) in writes.iter().zip(amounts) {
+            if bytes > 0 {
+                writer.confirm(bytes);
+            }
+        }
+    });
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     let mut timings = UploadTimings::default();
@@ -338,7 +365,8 @@ async fn commit_reserved_batch(
         )
         .await?;
     }
-    drain_packs(&worker.pool, intent, &mut uploads, &mut packs, &mut timings).await?;
+    drain_packs(&mut uploads, &mut packs, &mut timings).await?;
+    drop(uploads);
     if !packs.is_empty() {
         crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
             .await?;
@@ -484,5 +512,6 @@ async fn commit_reserved_batch(
     }
     crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
     tx.commit().await?;
+    worker.wake_callbacks();
     Ok(())
 }

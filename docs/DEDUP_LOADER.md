@@ -23,6 +23,24 @@ neither is the size of the generated download. Older jobs may have no result,
 and a missing result must not be interpreted as a successful publication.
 Manager upload callbacks build on this outcome.
 
+### Size of a selection
+
+Manager authorizes the caller and signs the ordered list of current object keys
+for the internal [sizes operation](API.md). The Loader MySQL account needs
+`CREATE TEMPORARY TABLES`. Both InnoDB work tables are connection-local and
+the connection closes after use. No permanent schema changes or S3 reads are
+needed. The result measures unique payload bytes, excluding pack padding,
+manifests, replicas and indexes.
+
+Within one repeatable-read snapshot, sum whole JARs once per digest and size.
+For archives use the union of compressed chunk IDs. When more than 64 archives
+make up a majority, scan excluded manifests instead. Count each digest once per
+excluded manifest and include the chunk if its total reference count exceeds
+that number. This retains chunks shared with a selected archive. A new upload
+or replacement has a new object key. Identical selections share a calculation
+and successful results are cached for five minutes. Two calculations may run
+concurrently per Loader.
+
 For a trusted integration client, `POST /jobs/{id}/notification` idempotently
 subscribes an existing job, even if it already finished. `GET /notifications`
 returns at most 50 pending terminal outcomes by default (limit 1–100). Reads do
@@ -39,25 +57,21 @@ idempotent and only acknowledge after its own durable commit.
 This opt-in feed is for one trusted consumer on the private socket. When
 Manager callbacks are enabled, Loader registers and delivers outcomes.
 
-For a future two-step Manager upload, a prepared archive can be ingested under
-`prepared/archive/{uuid}` and then promoted with `POST /jobs/archive/move` on
-the private socket. The JSON body contains `source`, `object_key`, `replace`
-and an optional stable `request_id`. The destination must be an `archive/`
-key; create refuses an existing destination, and replace requires one. The
-queue serializes promotion with other operations. One MySQL transaction moves
-the manifest and analysis metadata, updates references for a replaced archive,
-and records the result. It never rewrites or removes S3 packs; previously
-resolved readers can continue. A failed operation leaves both mappings intact.
-The result reports original archive and uncompressed sizes, not the generated
-`.tar.zst` download size. Manager requests promotion through an authenticated
-transfer endpoint and acknowledges the result after committing its own state.
+An archive is prepared under `prepared/archive/{uuid}`. Private clients publish
+it with `POST /jobs/archive/move` on the Unix socket. Send `source`,
+`object_key` and an optional stable `request_id`. The destination must be
+a new `archive/` key. Loader serializes writes to overlapping keys, locks
+the source chunks and packs, and moves the manifest and analysis metadata
+in one transaction. A collision leaves both mappings intact. Manager
+publishes each upload to its own key and switches the build reference only
+after checking the prior reference and the successful move result.
+A JAR retains its original bytes at a new `jar/mods/` key.
 
 Whole resources use the same two-step flow under `prepared/file/{uuid}` and
 `POST /jobs/files/move`, with `resource/` or `avatar/` as destination. Promotion
 switches the verified immutable S3 version in MySQL without uploading it again.
 On replacement the old S3 version is retired, not deleted, so already-issued
-download links remain usable until they expire. Create and replace have the
-same explicit destination preconditions as archive promotion.
+download links remain usable until they expire. Only image resources and avatars can update an occupied destination.
 
 ## Incoming files (experimental)
 
@@ -70,7 +84,71 @@ The prepare response includes `retry_interval_ms`, derived from the required
 queue notification interval; clients use it when reconnecting the WebSocket or
 retrying a temporarily unavailable credential renewal. Reconnection uses the
 same signed job and does not itself reserve a second place.
-The Manager-signed token binds the upload to its operation and target. A queued
+For build archives and JARs, a WebSocket queue event with status `ready`
+includes `parts`, ordered by part number. Each item contains an exclusive
+byte offset `end` and the lowercase hex `sha256` of just that part. Verify
+the corresponding slices of the selected file before sending a suffix.
+Send `POST /transfer/upload?offset=N` with the signed query parameters and
+a body of exactly `original_size - N` bytes. Start at offset 0. Only
+the latest saved offset for this job and binding is accepted. A stale
+offset returns HTTP 409. Refresh the queue status before retrying. A client
+without an offset uses the single-request protocol. Avatars and images
+do not participate in archive resumption.
+
+Loader may read one part ahead while waiting for the current staging PUT
+and checkpoint (up to 8 MiB extra per active receiver, disabled for larger
+part sizes). Writes remain sequential. Only acknowledged parts count toward
+the resume offset, even if the next read fails or the client disconnects.
+
+Each non-final full part is recorded in `ow_hot_parts` after the incoming
+bucket acknowledges it. The multipart ID, ETags and incremental digest
+state stay within Loader. The primary bucket receives no partial writes.
+The queue can issue a receipt and enqueue work only after the declared
+length, multipart completion and final object size have been verified.
+An active transfer holds its reservation. An interrupted transfer retains
+confirmed parts for 24 hours after the last checkpoint. The usual recovery
+loop aborts stale multipart uploads, then removes the attempt and its
+checkpoint rows. `POST /transfer/progress` requires a job-specific Manager
+grant with operation `progress`. It returns confirmed bytes, total size,
+state, and the remaining retention time in seconds for paused uploads.
+The optional work object reports the phase, attempt, and elapsed seconds
+since the accepted job entered the queue, including retries. Restoring and
+checking count source bytes. Unpacking and JAR inspection count decoded bytes
+and completed regular files, which have no compressed-size denominator.
+For deduplicated archives, storing reports verified_bytes / write_bytes
+after the final chunk lookup. The total counts new compressed frames once,
+including recovered packs. Shared packs charge each frame to the same job
+as new_stored_bytes. Fully reused archives have no write phase. The meter
+advances only after pack verification, before the final metadata commit.
+Queued retries may report verified bytes without a total for a single job.
+Live counters exist only for the active attempt. Polling does not walk
+manifests, persist counters, or expose another upload's metrics.
+Reading progress does not extend retention. Loader alone applies the
+resume window (RESUME_SECONDS) using the queue database clock, including
+the final check before accepting a suffix. Neither the admission ticket
+lifetime nor the Manager credential lifetime defines this deadline.
+
+`POST /transfer/cancel` requires a separate `cancel` grant for the same
+`job_id`. The receiver excludes concurrent writes before aborting the
+incoming multipart upload and retiring its ticket permanently. A repeated
+cancellation is safe. Active transfers and accepted jobs return HTTP 409.
+An uncertain result returns HTTP 503. Keep the Manager row for retry.
+
+Progress distinguishes `queued`, `processing` and `finalizing` after
+receipt. Confirmed bytes measure transfer only. Only Manager can confirm
+that the file was attached to the build. An older reservation that has no
+job blocks work only on its own key. Admission limits on temporary space
+and the chunk and pack locks acquired during commit are independent.
+
+On first startup Loader creates the empty checkpoint table in the queue DB.
+Verify the foreign key to `ow_hot_uploads` and run the isolated
+`hot_receive` test against an empty queue and temporary bucket. To roll
+back, stop new admissions, drain completed work and let paused transfers
+finish or expire before restoring the previous binaries. Confirm
+`SELECT COUNT(*) FROM ow_hot_parts` is zero before dropping that table.
+Never drop the table while a multipart transfer is outstanding.
+
+The Manager-signed token binds the upload to a job and its target. A queued
 promotion retains the original upload's position, allowing it to complete and
 free incoming capacity while later uploads wait. `POST /transfer/move` is a
 Manager-authenticated endpoint. `POST /transfer/abandon` is also restricted to
@@ -83,7 +161,7 @@ returns `202` with `Retry-After` until finished and replays the durable result.
 The job binds the current file version or archive generation; a replacement
 or creation after admission causes a conflict instead of deleting newer data.
 Archive generations are assigned lazily in a separate MySQL table and cascade
-away when the archive mapping is replaced or deleted. Packs remain untouched.
+away when the archive mapping is deleted. Packs remain untouched.
 For a whole resource the worker first records its immutable version and S3
 key as an intent, then deletes that key from S3, and only after S3 confirms
 commits the mapping removal and completed job. A lost response or failed
@@ -135,23 +213,62 @@ through the browser. The Loader image switch, callback and private
 Authorization header and waits for Loader's callback before marking the avatar
 as available. An accepted `202` means queued, not published. Browser progress
 and full end-to-end behaviour are still being tested; do not deploy yet.
+
 The provider-avatar ticket carries a signed service-priority claim. Manager's
 queued publication and deletion operations also receive priority in the worker.
 Admitted uploads keep their reservations, while a later operation cannot pass
 an earlier operation for the same object.
 
+### Animated images
+
+Loader detects GIF and WebP by content and publishes one lossless WebP at
+the existing signed destination. The built-in libwebp encoder uses the
+equivalent of `gif2webp -min_size -m 4 -q 75`. Quality controls compression
+effort in this mode. The server needs no external converter. A lossless
+WebP can be larger than its GIF source.
+
+The worker composites each GIF frame using its offset, palette, transparency
+and disposal method. Browser-compatible playback maps 0 and 10 ms GIF delays
+to 100 ms. GIF repeats count extra plays, capped at 65,535 total plays in
+WebP. Zero in the loop extension means infinite playback. Consecutive identical
+frames may merge. A still GIF becomes a still WebP. Embedded application
+metadata is not retained.
+
+GIF and animated WebP must fit both the configured image limits and a canvas
+of at most 2,097,152 pixels, 512 frames and 200,000,000 full-canvas pixels
+across all frames. These bounds apply before pixel decoding. A rejected
+animation is never published as a partial sequence. The output byte limit
+is checked after libwebp assembles the file, before staging. Allow memory
+for encoded data as well as canvas buffers per resource worker.
+
+Run `cargo test --locked --all-features --lib worker::images -- --include-ignored`
+for all 4,096 generated animations, including a second pass through WebP.
+The regular suite uses 32 cases. The queue tests matching `image_preparation_`
+also need an isolated MySQL database as described in the
+[integration instructions](../tests/integration/loader/dedup/README.md).
+
+### Manager callbacks and publication
+
 `OW_DEDUP_MANAGER_CALLBACKS=1` separately enables a retrying sender for
-subscribed archive upload outcomes. It signs each notification for Manager,
-keeps it pending on timeout or non-2xx response, and only releases the source
-and acknowledges after Manager accepts the result. Failed source files remain
-available for review until explicitly abandoned and released. The callback
-address must use HTTPS or loopback HTTP. A future complete integration must
-handle progress and images before enabling this in use.
+subscribed archive and image upload outcomes over HTTPS or loopback HTTP.
+Completion wakes the sender after commit. The sender reads outstanding rows
+through `pending_delivery`, with periodic polling as a recovery path.
+
+* HTTP 200 confirms a durable result, including a recorded failure. Loader
+  can acknowledge this attempt and release the successful upload source.
+* HTTP 202 with a positive `Retry-After` in seconds means a move is pending.
+  Loader retains the source and records the next delivery time in MySQL
+  using UTC. The deadline survives restarts. Unrelated jobs can continue.
+* Transport errors, malformed replies and other HTTP statuses leave the
+  event pending. A valid retry delay overrides the fallback poll interval.
+
+Metrics distinguish `pending`, `success` and `error` for callback deliveries.
+Follow the [coordinated upgrade procedure](../migration/README.md#loader-queue-and-manager-callbacks)
+before changing either service.
 
 When enabled, `POST /transfer/move` also accepts the existing Manager form and
 checks a Manager-signed bearer grant bound to the operation, job and destination.
-For archives it also verifies the destination and replacement mode against the
-signed upload's saved claims and queues one stable move ID. It returns 202 while that move is queued/running, 200 with the recorded
+For archives it verifies the destination against the saved signed claims and queues one stable move ID. It returns 202 while that move is queued/running, 200 with the recorded
 result after commit, and 409 on conflict. Manager must retry 202 and ambiguous
 transport failures without marking the upload failed. Archive responses contain
 `direct_bytes` (exact tar.zst HTTP body length), `torrent_bytes` (sum of stored
@@ -225,9 +342,9 @@ memory limits. Reserve checks operate on the staging filesystem, so local S3
 data and staging should be on that same filesystem for the reserve to apply.
 Archive worker count may not exceed pack-upload concurrency. Each worker gets
 `floor(concurrency / archive_workers)` upload slots and the source read rate is
-divided between workers. The database pool must have at least the number of
-archive workers plus four connections for the supervisor, resource lane and
-shared database operations. The pack-upload memory budget must cover
+divided between workers. Set `OW_DEDUP_DB_MAX_CONNECTIONS` to at least
+`archive_workers + resource_workers + 3` for both supervisors and shared
+operations. Add one connection when pack GC is enabled. The pack-upload memory budget must cover
 `archive_workers * (2 * floor(concurrency / archive_workers) + 1)` packs:
 one assembling pack per worker and an upload and readback buffer per slot.
 This limits these buffers, not the process's total memory consumption.
@@ -267,8 +384,24 @@ can exceed elapsed wall time when uploads overlap. Chunk references, manifest,
 pack state and job completion are committed in one database transaction.
 Preparation is checkpointed in MySQL and in a bounded, fsynced staging file,
 so retries and process restarts can reuse already verified packs without
-reading the original archive again. The staging file is retained until the job
-commits; it is included in the shared staging budget after a restart.
+reading the original archive again. The shared staging budget includes
+retained files after a restart.
+
+An early deduplication lookup is only a hint. Before writing any new packs,
+Loader checks every omitted frame under the chunk and pack reservations.
+If GC has reclaimed a frame, Loader can use a copy staged by a batch peer.
+Otherwise it isolates the affected jobs, releases only unstarted reservations
+and retries preparation from the original. It records the original SHA-256
+and length and removes the invalid checkpoint in one transaction. A changed
+source fails the job. A pending S3 operation always retains its checkpoint.
+Keep private ingest sources available until terminal job status.
+
+The queue initializer creates the empty `ow_dedup_restage_sources` table on
+upgrade. Existing jobs and manifests require no rewrite. Before rolling back,
+stop submissions, let affected jobs finish and check that
+`SELECT COUNT(*) FROM ow_dedup_restage_sources` returns zero. Investigate any
+remaining entries before starting an older binary, which cannot enforce their
+source checks. With Loader stopped the empty table can be dropped.
 
 A pack recorded as ready has not been sent and can be reconstructed from the
 checkpoint. A pending pack has a potentially ambiguous PUT; Loader checks its
@@ -293,18 +426,20 @@ old request is independently known to have ended and the guard is reconciled.
 `ow.storage.loader.late_put_guard.orphan_bytes` expose the retained amount.
 Any future repacking or relocation must respect the same guard before changing
 or deleting the original S3 key.
-Old unreferenced pending packs are cleaned after a grace period; archive
-replacement and deletion update references transactionally. See `migration/README.md` for the
+Old unreferenced pending packs are cleaned after a grace period. Archive
+publication and deletion update references transactionally. See `migration/README.md` for the
 separate whole-file format and migration clients. S3 durability is not a
 substitute for a tested independent backup of object data and the MySQL index;
 before removing originals, establish and test recovery of both together.
 
-Published packs are reclaimed by archive workers only when all their chunks
-have zero references. The worker reserves the pack against writers, checks
+A dedicated GC worker reclaims published packs independently of archive
+processing. It reads the highest chunk reference count per pack through
+`by_pack_refs` and only considers packs with no live chunks. The worker
+reserves the pack against writers, rechecks references, checks
 active Distributor pins, stores a durable intention and publishes chunk IDs in
 bounded batches to an existing NATS JetStream stream. A persisted broker ACK is
 required, not consumer ACKs; consumers recheck the database and events may be
-delivered more than once. Normal queued work takes priority between batches.
+delivered more than once. Each batch yields before the next GC step.
 Only after all notices are published does Loader delete the S3 object; only
 after S3 confirms deletion are the chunk and pack records removed. If a DELETE
 has an uncertain outcome, the reservation is retained and Loader checks the

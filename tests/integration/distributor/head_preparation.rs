@@ -168,15 +168,13 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
         tx.commit().await?;
     }
     let access = common::spawn_server(Router::new().route(
-        "/mod/{id}",
-        post(|| async {
-            Json(serde_json::json!({"download":{"value":true,"reason":"ok","reason_code":"ok"}}))
-        }),
+        "/mods/{id}/resolve-file",
+        post(|| async { Json(serde_json::json!({"pack_format":"zip","filename":"Example.zip"})) }),
     ))
     .await;
     let root = common::temp_dir("head-benchmark");
     let mut config = common::test_config(root.path());
-    config.access_service_url = access.base_url.clone();
+    config.manager_url = access.base_url.clone();
     let reader = Arc::new(Reader {
         catalog,
         store: Arc::new(InMemory::new()),
@@ -189,7 +187,7 @@ async fn measure_head_preparation_for_different_catalog_sizes() -> anyhow::Resul
             2,
             16 * 1024 * 1024,
             32 * 1024 * 1024,
-            1024 * 1024,
+            16 * 1024 * 1024,
             std::time::Duration::from_secs(60),
         )?,
         plan_budget_bytes: 128 * 1024 * 1024,

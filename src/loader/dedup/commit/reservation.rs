@@ -96,18 +96,6 @@ pub(super) async fn resume(
         for file in &archive.manifest.files {
             required.extend(file.content.chunks.iter().map(|chunk| chunk.id));
         }
-        if archive.job.operation == "replace" {
-            let old: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
-                    .bind(archive.job.object_key.as_bytes())
-                    .fetch_optional(&mut *worker.connection)
-                    .await?;
-            if let Some(old) = old {
-                for file in decode_archive_manifest(&old, MAX_MANIFEST_BYTES)?.files {
-                    required.extend(file.content.chunks.into_iter().map(|chunk| chunk.id));
-                }
-            }
-        }
     }
     let required: Vec<_> = required.into_iter().collect();
     for batch in required.chunks(LOOKUP_BATCH) {
@@ -176,32 +164,16 @@ pub(super) async fn record_archives(
     Ok(())
 }
 
-/// Acquire a complete union for a batch. For replacement, include the old
-/// manifest too: removing its references touches those chunks and packs.
+/// Reserve every chunk in the batch before touching shared packs.
 pub(super) async fn acquire(
     worker: &mut Worker,
-    archives: &[(&str, &ArchiveManifest, bool)],
+    archives: &[&ArchiveManifest],
     jobs: &[&str],
 ) -> anyhow::Result<uuid::Uuid> {
     let mut chunks = HashSet::new();
-    let mut previous = Vec::new();
-    for (key, manifest, replacing) in archives {
+    for manifest in archives {
         for file in &manifest.files {
             chunks.extend(file.content.chunks.iter().map(|chunk| chunk.id));
-        }
-        if *replacing {
-            let blob: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
-                    .bind(key.as_bytes())
-                    .fetch_optional(&mut *worker.connection)
-                    .await?;
-            if let Some(blob) = &blob {
-                let old = decode_archive_manifest(blob, MAX_MANIFEST_BYTES)?;
-                for file in old.files {
-                    chunks.extend(file.content.chunks.into_iter().map(|chunk| chunk.id));
-                }
-            }
-            previous.push((*key, blob));
         }
     }
     let resources: Vec<_> = chunks
@@ -211,26 +183,6 @@ pub(super) async fn acquire(
     let intent = uuid::Uuid::new_v4();
     if !operation_locks::try_reserve_for_jobs(&worker.pool, intent, &resources, jobs).await? {
         return Err(ReservationBusy.into());
-    }
-    // The logical object may have changed before its resources were reserved.
-    // Do not write using a stale set; retain the queue job for another attempt.
-    for (key, expected) in previous {
-        let current: Result<Option<Vec<u8>>, sqlx::Error> =
-            sqlx::query_scalar("SELECT manifest FROM ow_dedup_archives WHERE object_key=?")
-                .bind(key.as_bytes())
-                .fetch_optional(&mut *worker.connection)
-                .await;
-        let current = match current {
-            Ok(current) => current,
-            Err(error) => {
-                cancel_unstarted(worker, intent).await;
-                return Err(error.into());
-            }
-        };
-        if current != expected {
-            operation_locks::cancel(&worker.pool, intent).await?;
-            return Err(ReservationBusy.into());
-        }
     }
     Ok(intent)
 }
@@ -248,7 +200,7 @@ pub(super) async fn acquire_delete(
     let intent = if let Some(bytes) = &blob {
         let manifest = decode_archive_manifest(bytes, MAX_MANIFEST_BYTES)?;
         let jobs: Vec<_> = job_id.into_iter().collect();
-        acquire(worker, &[(key, &manifest, true)], &jobs).await?
+        acquire(worker, &[&manifest], &jobs).await?
     } else {
         let intent = uuid::Uuid::new_v4();
         let jobs: Vec<_> = job_id.into_iter().collect();

@@ -15,6 +15,41 @@ use opentelemetry::{
 };
 use tracing::Instrument;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Final,
+    Pending(u32),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("manager callback returned {status}")]
+struct Rejected {
+    status: StatusCode,
+    retry_after: Option<u32>,
+}
+
+fn delivery_response(
+    status: StatusCode,
+    headers: &axum::http::HeaderMap,
+) -> anyhow::Result<Delivery> {
+    let delay = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|s| *s > 0);
+    match status {
+        StatusCode::OK => Ok(Delivery::Final),
+        StatusCode::ACCEPTED => delay.map(Delivery::Pending).ok_or_else(|| {
+            anyhow::anyhow!("pending callback requires positive Retry-After seconds")
+        }),
+        _ => Err(Rejected {
+            status,
+            retry_after: delay,
+        }
+        .into()),
+    }
+}
+
 pub(super) struct Sender {
     queue: Queue,
     incoming: Arc<incoming::Incoming>,
@@ -76,7 +111,7 @@ impl Sender {
         })
     }
 
-    async fn deliver(&self, event: &JobNotification) -> anyhow::Result<()> {
+    async fn deliver(&self, event: &JobNotification) -> anyhow::Result<Delivery> {
         let job = self
             .queue
             .get(&event.id)
@@ -107,7 +142,8 @@ impl Sender {
         {
             anyhow::bail!("upload binding mismatch");
         }
-        if job.operation == "put_file" {
+        let jar = upload["pack_format"] == "jar";
+        if job.operation == "put_file" && !jar {
             return self
                 .deliver_image(&job, event, upload, external_id, internal_id)
                 .await;
@@ -121,39 +157,33 @@ impl Sender {
             .get("pack_format")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("upload format missing"))?;
-        let mode = upload
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            .filter(|v| matches!(*v, "create" | "replace"))
-            .ok_or_else(|| anyhow::anyhow!("upload mode missing"))?;
         let value = if job.status == "complete" {
             let result = event
                 .result
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("upload result missing"))?;
-            if result["kind"] != "archive"
-                || result["operation"] != "ingest"
+            if result["kind"] != if jar { "file" } else { "archive" }
+                || result["operation"] != job.operation
                 || result["object_key"] != job.object_key
             {
                 anyhow::bail!("upload result mismatch");
             }
-            let size = result["source_bytes"]
+            let size = result[if jar { "size_bytes" } else { "source_bytes" }]
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("upload size missing"))?;
             let logical = result["logical_bytes"]
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("logical size missing"))?;
-            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"success", "mod_id":mod_id,
-                "mode":mode,"pack_format":format,"bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"})
+            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","build_id":upload["build_id"],"status":"success", "mod_id":mod_id,
+                "pack_format":format,"bytes":size,"unpacked_bytes":logical,"storage_layout":"dedup-v1"})
         } else {
             // Internal errors can contain paths and other diagnostic details;
             // Manager receives a stable reason, while the private job retains
             // the complete error for an operator.
-            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","status":"failed", "mod_id":mod_id,
-                "mode":mode,"pack_format":format,"reason":"processing_failed","storage_layout":"dedup-v1"})
+            serde_json::json!({"job_id":external_id,"transfer_kind":"archive","build_id":upload["build_id"],"status":"failed", "mod_id":mod_id,
+                "pack_format":format,"reason":"processing_failed","storage_layout":"dedup-v1"})
         };
-        self.send_callback(&value).await?;
-        self.finish_delivery(&job, event, internal_id).await
+        self.send_outcome(&value, &job, event, internal_id).await
     }
 
     async fn deliver_image(
@@ -163,7 +193,7 @@ impl Sender {
         upload: &serde_json::Value,
         external_id: &str,
         internal_id: uuid::Uuid,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Delivery> {
         let storage_type = upload
             .get("storage_type")
             .and_then(serde_json::Value::as_str)
@@ -212,20 +242,20 @@ impl Sender {
             value["status"] = "failed".into();
             value["reason"] = "processing_failed".into();
         }
-        self.send_callback(&value).await?;
-        self.finish_delivery(job, event, internal_id).await
+        self.send_outcome(&value, job, event, internal_id).await
     }
 
-    async fn send_callback(&self, value: &serde_json::Value) -> anyhow::Result<()> {
-        send_callback(&self.config, &self.uri, value).await
-    }
-
-    async fn finish_delivery(
+    async fn send_outcome(
         &self,
+        value: &serde_json::Value,
         job: &Job,
         event: &JobNotification,
         internal_id: uuid::Uuid,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Delivery> {
+        let response = send_callback(&self.config, &self.uri, value).await?;
+        if let Delivery::Pending(_) = response {
+            return Ok(response);
+        }
         // If a crash occurs between these steps, Manager returns success for
         // the repeated callback and release is idempotent on its tombstone.
         if job.status == "complete" {
@@ -241,7 +271,7 @@ impl Sender {
             .acknowledge_notification(&event.id, event.attempt, &event.status)
             .await?
         {
-            crate::loader::dedup::queue::NotificationAck::Acknowledged => Ok(()),
+            crate::loader::dedup::queue::NotificationAck::Acknowledged => Ok(Delivery::Final),
             _ => anyhow::bail!("notification changed before acknowledgement"),
         }
     }
@@ -258,6 +288,29 @@ impl Sender {
         hot.release_stored(upload).await?;
         self.incoming.discard_hot_local(upload).await?;
         Ok(())
+    }
+
+    async fn notify(&self, event: &JobNotification) -> anyhow::Result<()> {
+        let result = self.deliver(event).await;
+        let (outcome, retry_after) = match &result {
+            Ok(Delivery::Final) => ("success", None),
+            Ok(Delivery::Pending(seconds)) => ("pending", Some(*seconds)),
+            Err(error) => {
+                let seconds = error
+                    .downcast_ref::<Rejected>()
+                    .and_then(|r| r.retry_after)
+                    .unwrap_or_else(|| u32::try_from(self.poll_seconds).unwrap_or(u32::MAX));
+                ("error", Some(seconds))
+            }
+        };
+        super::observability::callback(outcome);
+        Context::current()
+            .span()
+            .set_attribute(KeyValue::new("ow.storage.callback.outcome", outcome));
+        if let Some(seconds) = retry_after {
+            self.queue.defer_callback(event, seconds).await?;
+        }
+        result.map(|_| ())
     }
 
     pub async fn run(self, shutdown: tokio_util::sync::CancellationToken) {
@@ -294,9 +347,19 @@ impl Sender {
                 .await
             {
                 Ok(events) if events.is_empty() => {
+                    // A wakeup is retained even if it arrives during the last query.
                     cursor.clear();
+                    let poll = Duration::from_secs(self.poll_seconds);
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(self.poll_seconds)) => {},
+                        result = self.queue.wait_for_callback(poll) => {
+                            if let Err(error) = result {
+                                tracing::warn!(%error, "callback deadline query failed");
+                                tokio::select! {
+                                    _ = tokio::time::sleep(poll) => {},
+                                    _ = shutdown.cancelled() => {},
+                                }
+                            }
+                        },
                         _ = shutdown.cancelled() => {},
                     }
                 }
@@ -307,14 +370,15 @@ impl Sender {
                         }
                         cursor.clone_from(&event.id);
                         let attributes = vec![KeyValue::new("ow.storage.job.id", event.id.clone())];
-                        let _ = telemetry::operation("Storage: notify Manager", attributes, async {
-                            let result = self.deliver(&event).await;
-                            if let Err(error) = &result {
-                                tracing::warn!(job_id=%event.id, %error, "manager callback deferred");
-                            }
-                            super::observability::callback(result.is_ok());
-                            result
-                        }).await;
+                        if let Err(error) = telemetry::operation(
+                            "Storage: notify Manager",
+                            attributes,
+                            self.notify(&event),
+                        )
+                        .await
+                        {
+                            tracing::warn!(job_id=%event.id, %error, "manager callback deferred");
+                        }
                     }
                 }
                 Err(error) => {
@@ -333,7 +397,7 @@ async fn send_callback(
     config: &AppConfig,
     uri: &Uri,
     value: &serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Delivery> {
     let tracer = global::tracer("open-workshop-storage.loader.callback");
     let mut attributes = telemetry::client_http_attributes(uri);
     attributes.push(KeyValue::new("http.request.method", "POST"));
@@ -374,7 +438,7 @@ async fn send_callback_inner(
     uri: &Uri,
     value: &serde_json::Value,
     context: &Context,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Delivery> {
     let payload = value
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("invalid callback payload"))?;
@@ -404,10 +468,7 @@ async fn send_callback_inner(
         "http.response.status_code",
         i64::from(response.status().as_u16()),
     ));
-    if !response.status().is_success() {
-        anyhow::bail!("manager callback returned {}", response.status());
-    }
-    Ok(())
+    delivery_response(response.status(), response.headers())
 }
 
 #[cfg(test)]

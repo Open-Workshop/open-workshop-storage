@@ -1,16 +1,12 @@
 use std::time::Instant;
 
-use serde_json::Value;
-
-use crate::distributor::blurhash_cache::{
-    decode_blurhash_cache_value, encode_blurhash_cache_value,
-};
+use crate::distributor::blurhash_cache::CoverMetadata;
 use crate::shared::redis_store::BlurhashCacheLookup;
 use crate::shared::runtime::AppState;
 
 #[derive(Default)]
 pub struct BlurhashOutcome {
-    pub value: Option<(String, u32, u32)>,
+    pub value: Option<CoverMetadata>,
     pub source: &'static str,
     pub redis_status: &'static str,
     pub local_us: u64,
@@ -41,7 +37,7 @@ pub(crate) async fn lookup_cache(state: &AppState, cache_key: &str) -> BlurhashO
     outcome.redis_us = started.elapsed().as_micros() as u64;
     match redis {
         BlurhashCacheLookup::Hit(cached) => {
-            if let Some(result) = cached.as_object().and_then(decode_blurhash_cache_value) {
+            if let Some(result) = CoverMetadata::from_cache(cached) {
                 state
                     .write_local_blurhash_cache(cache_key, result.clone())
                     .await;
@@ -59,15 +55,11 @@ pub(crate) async fn lookup_cache(state: &AppState, cache_key: &str) -> BlurhashO
     outcome
 }
 
-pub(crate) async fn store_cache(state: &AppState, cache_key: &str, result: &(String, u32, u32)) {
-    let (blurhash, width, height) = result;
+pub(crate) async fn store_cache(state: &AppState, cache_key: &str, result: &CoverMetadata) {
     state
         .write_local_blurhash_cache(cache_key, result.clone())
         .await;
     state
-        .write_blurhash_cache(
-            cache_key,
-            Value::Object(encode_blurhash_cache_value(blurhash, *width, *height)),
-        )
+        .write_blurhash_cache(cache_key, result.to_cache())
         .await;
 }

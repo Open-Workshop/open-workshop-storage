@@ -224,7 +224,7 @@ are per process.
 | `ow.storage.loader.hot_queue.files`, `ow.storage.loader.hot_queue.bytes` | Incoming upload tickets and their requested sizes, by `waiting`, `reserved` or `stored` state. Waiting bytes are not reserved in S3. |
 | `ow.storage.loader.hot_queue.max_files`, `ow.storage.loader.hot_queue.max_bytes` | Configured limits applying to the combined `reserved` and `stored` states. |
 | `ow.storage.loader.prepared`, `ow.storage.loader.source.bytes`, `ow.storage.loader.staged.bytes`, `ow.storage.loader.prepare.duration` | Completed archive preparation attempts. Staged bytes are not committed physical S3 bytes and retries can be counted again. |
-| `ow.storage.loader.callbacks` | Attempts to notify Manager and acknowledge delivery, by outcome. |
+| `ow.storage.loader.callbacks` | Delivery attempts by outcome. `success` confirms a recorded result, `pending` awaits promotion and `error` indicates a failed delivery attempt. |
 
 The existing BlurHash dashboard uses trace attributes. The cache-and-generate
 span retains its name, but unique-image semantics changed: the new implementation

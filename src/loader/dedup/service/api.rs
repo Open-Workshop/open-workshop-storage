@@ -199,7 +199,15 @@ struct DeleteRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MoveArchiveRequest {
+    source: String,
+    object_key: String,
+    request_id: Option<uuid::Uuid>,
+}
+
+#[derive(Deserialize)]
+struct MoveFileRequest {
     source: String,
     object_key: String,
     replace: bool,
@@ -215,7 +223,6 @@ async fn enqueue_archive_move(
         .enqueue_archive_move(
             &req.source,
             &req.object_key,
-            req.replace,
             req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
         )
         .await
@@ -234,7 +241,7 @@ async fn enqueue_archive_move(
 
 async fn enqueue_file_move(
     State(api): State<Api>,
-    Json(req): Json<MoveArchiveRequest>,
+    Json(req): Json<MoveFileRequest>,
 ) -> impl IntoResponse {
     match api
         .queue
@@ -314,43 +321,6 @@ async fn enqueue(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoRe
             .into_response(),
         Err(err) => {
             tracing::warn!(error=%err, "dedup enqueue failed");
-            queue_error(&err)
-        }
-    }
-}
-
-async fn enqueue_replace(State(api): State<Api>, Json(req): Json<Submit>) -> impl IntoResponse {
-    if let Some(response) = duplicate_submission(&api, &req, "replace").await {
-        return response;
-    }
-    let valid = match valid_source(&api, &req.source).await {
-        Ok(valid) => valid,
-        Err(error) => return incoming_error(error),
-    };
-    if !valid {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error":"source is invalid, missing, or not fully received"})),
-        )
-            .into_response();
-    }
-    match api
-        .queue
-        .enqueue_replace(
-            &req.object_key,
-            &req.source,
-            &req.attributes,
-            req.request_id.unwrap_or_else(uuid::Uuid::new_v4),
-        )
-        .await
-    {
-        Ok(id) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!(Accepted { id })),
-        )
-            .into_response(),
-        Err(err) => {
-            tracing::warn!(error=%err, "dedup replacement enqueue failed");
             queue_error(&err)
         }
     }
@@ -617,7 +587,6 @@ pub(super) fn router_tracked(
         .route("/queue", get(get_queue_depth))
         .route("/jobs/delete", post(enqueue_delete))
         .route("/jobs/archive/move", post(enqueue_archive_move))
-        .route("/jobs/replace", post(enqueue_replace))
         .route("/jobs/files/{operation}", post(enqueue_file_job))
         .route("/jobs/files/move", post(enqueue_file_move))
         .route("/jobs/files/delete", post(enqueue_file_delete))

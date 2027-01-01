@@ -64,24 +64,30 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     .execute(&db)
     .await?;
     let use_s3 = std::env::var("OW_DEDUP_READER_REAL_S3").as_deref() == Ok("1");
+    let endpoint = if use_s3 {
+        std::env::var("AWS_ENDPOINT_URL")?
+    } else {
+        "http://127.0.0.1:3900".to_owned()
+    };
     let region = if use_s3 {
         std::env::var("AWS_DEFAULT_REGION")?
     } else {
         "garage".into()
     };
     let (bucket_identity, store): (String, Arc<dyn ObjectStore>) = if use_s3 {
-        let endpoint = std::env::var("AWS_ENDPOINT_URL")?;
         let bucket = std::env::var("GARAGE_DEFAULT_BUCKET")?;
         anyhow::ensure!(
-            endpoint == "http://127.0.0.1:3900"
-                && matches!(
-                    bucket.as_str(),
-                    "ow-storage-dev" | "ow-read-ahead-integration-test"
-                ),
+            matches!(
+                endpoint.as_str(),
+                "http://127.0.0.1:3900" | "http://127.0.0.1:13900"
+            ) && matches!(
+                bucket.as_str(),
+                "ow-storage-dev" | "ow-read-ahead-integration-test"
+            ),
             "refusing nonlocal S3 test"
         );
         let s3 = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
+            .with_endpoint(&endpoint)
             .with_bucket_name(&bucket)
             .with_region(&region)
             .with_access_key_id(std::env::var("GARAGE_DEFAULT_ACCESS_KEY")?)
@@ -97,30 +103,18 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         ("local-test".into(), Arc::new(InMemory::new()))
     };
     let mut worker = queue
-        .worker_for_storage("http://127.0.0.1:3900", &bucket_identity, &region)
+        .worker_for_storage(&endpoint, &bucket_identity, &region)
         .await?;
     let root = std::env::temp_dir().join(format!("ow-reader-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    let catalog = Catalog::connect(
-        &url,
-        &database,
-        "http://127.0.0.1:3900",
-        &bucket_identity,
-        &region,
-        3000,
-    )
-    .await?;
-    assert!(Catalog::connect(
-        &url,
-        &database,
-        "http://127.0.0.1:3900",
-        "wrong-bucket",
-        "garage",
-        3000,
-    )
-    .await
-    .is_err());
+    let catalog =
+        Catalog::connect(&url, &database, &endpoint, &bucket_identity, &region, 3000).await?;
+    assert!(
+        Catalog::connect(&url, &database, &endpoint, "wrong-bucket", "garage", 3000,)
+            .await
+            .is_err()
+    );
     let source = format!(
         "An archive in the new shared storage format: {}",
         uuid::Uuid::new_v4()
@@ -225,7 +219,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         tokio::process::Command::new(env!("CARGO_BIN_EXE_archive_layout_backfill"))
             .env("OW_DISTRIBUTOR_DATABASE_URL", &url)
             .env("OW_DISTRIBUTOR_DATABASE_NAME", &database)
-            .env("OW_DISTRIBUTOR_S3_ENDPOINT", "http://127.0.0.1:3900")
+            .env("OW_DISTRIBUTOR_S3_ENDPOINT", &endpoint)
             .env("OW_DISTRIBUTOR_S3_BUCKET", &bucket_identity)
             .env("OW_DISTRIBUTOR_S3_PREFIX", "")
             .env("OW_DISTRIBUTOR_S3_REGION", &region)
@@ -334,6 +328,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     drop(resolved);
     let allowed = Arc::new(AtomicBool::new(false));
     let visible = Arc::new(AtomicBool::new(false));
+    let renamed = Arc::new(AtomicBool::new(false));
+    let name_flag = renamed.clone();
+    let download_flag = allowed.clone();
     let access_flag = allowed.clone();
     let visibility_flag = visible.clone();
     let batch_visibility = visible.clone();
@@ -341,6 +338,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     let batch_calls = Arc::new(AtomicUsize::new(0));
     let calls = batch_calls.clone();
     let access = common::spawn_server(Router::new()
+        .route("/mods/{id}/resolve-file", post(move || {
+            let ok = download_flag.load(Ordering::SeqCst);
+            let filename = if name_flag.load(Ordering::SeqCst) { "Мод.tar.gz" } else { "Example.zip" };
+            async move {
+                (if ok {StatusCode::OK} else {StatusCode::FORBIDDEN}, Json(serde_json::json!({"pack_format":"zip","filename":filename})))
+            }
+        }))
         .route("/mod/{id}", post(move || {
             let allowed = access_flag.load(Ordering::SeqCst);
             let visible = visibility_flag.load(Ordering::SeqCst);
@@ -371,6 +375,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     ).await;
     let home = common::temp_dir("dedup-http");
     let mut config = common::test_config(home.path());
+    config.manager_url = access.base_url.clone();
     config.access_service_url = access.base_url.clone();
     let signed = if use_s3 {
         let credentials = s3::creds::Credentials::new(
@@ -383,7 +388,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         let bucket = s3::Bucket::new(
             &std::env::var("GARAGE_DEFAULT_BUCKET")?,
             s3::Region::Custom {
-                endpoint: "http://127.0.0.1:3900".into(),
+                endpoint: endpoint.clone(),
                 region: region.clone(),
             },
             credentials,
@@ -430,9 +435,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     });
     let app_state = common::test_state_with_config(config);
     let app = build_dedup_distributor_router(app_state.clone(), reader.clone());
-    let uri = format!("/download/{}?filename=Example", key);
+    let uri = format!("/download/{}?filename=Ignored", key);
     let denied = common::call(&app, Method::GET, &uri, Body::empty()).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
     allowed.store(true, Ordering::SeqCst);
     let head = common::call(&app, Method::HEAD, &uri, Body::empty()).await;
     assert_eq!(head.status(), StatusCode::OK);
@@ -446,8 +451,9 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
     );
     let tag = head.headers()["etag"].to_str()?.to_owned();
     assert!(common::response_bytes(head).await.is_empty());
-    let unicode_uri = format!("/download/{}?filename=%D0%9C%D0%BE%D0%B4.zip", key);
-    let unicode = common::call(&app, Method::HEAD, &unicode_uri, Body::empty()).await;
+    renamed.store(true, Ordering::SeqCst);
+    let unicode = common::call(&app, Method::HEAD, &uri, Body::empty()).await;
+    assert_eq!(unicode.headers()["etag"], tag);
     assert_eq!(unicode.status(), StatusCode::OK);
     assert!(unicode.headers()["content-disposition"]
         .to_str()?
@@ -585,7 +591,7 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         database_url: url.clone(),
         database_name: database.clone(),
         database_connections: 4,
-        endpoint: "http://127.0.0.1:3900".into(),
+        endpoint: endpoint.clone(),
         bucket: "dedicated-hot-test".into(),
         prefix: ObjectPath::from("cache"),
         region: "test".into(),
@@ -652,20 +658,13 @@ async fn loader_data_is_readable_as_tar_zst_during_delete() -> anyhow::Result<()
         }
     })
     .await?;
-    let hot_catalog = Catalog::connect(
-        &url,
-        &database,
-        "http://127.0.0.1:3900",
-        &bucket_identity,
-        &region,
-        3000,
-    )
-    .await?;
+    let hot_catalog =
+        Catalog::connect(&url, &database, &endpoint, &bucket_identity, &region, 3000).await?;
     let credentials = s3::creds::Credentials::new(Some("test"), Some("test"), None, None, None)?;
     let signing_bucket = s3::Bucket::new(
         "dedup-test",
         s3::Region::Custom {
-            endpoint: "http://127.0.0.1:3900".into(),
+            endpoint: endpoint.clone(),
             region: "test".into(),
         },
         credentials,

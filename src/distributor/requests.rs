@@ -10,6 +10,7 @@ pub struct BlurhashBatchRequest {
 pub struct BlurhashItemRead {
     pub path: String,
     pub blurhash: Option<String>,
+    pub animated: Option<bool>,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -23,11 +24,6 @@ pub struct BlurhashBatchResponse {
 pub struct DownloadPath {
     pub(crate) storage_type: String,
     pub(crate) path: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DownloadQuery {
-    pub(crate) filename: Option<String>,
 }
 
 pub(crate) fn normalize_blurhash_target(raw_path: &str) -> Option<(String, String)> {

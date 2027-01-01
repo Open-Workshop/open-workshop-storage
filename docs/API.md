@@ -19,9 +19,10 @@ These endpoints expect a plain token from the caller and validate it against con
 - `/upload` uses `upload_file`
 - `/delete` uses `delete_file`
 
-`/transfer/move`, `/transfer/delete`, and `/transfer/abandon` require a
+`/transfer/move`, `/transfer/delete`, `/transfer/progress`, `/transfer/cancel`,
+`/transfer/abandon` and `/transfer/sizes` require a
 Manager-signed bearer grant with audience `storage-management`. Each grant
-binds the operation and its job or file target.
+binds the operation and its job, file or exact selection of files.
 
 ### Access-service endpoints
 
@@ -34,7 +35,7 @@ Protected archive downloads call the access service, which reads the request coo
 
 These endpoints expect a JWT signed with `TRANSFER_JWT_SECRET` and audience `storage`:
 
-- `/transfer/start`
+- `/transfer/prepare`
 - `/transfer/upload`
 - `/transfer/ws/{job_id}`
 
@@ -51,14 +52,11 @@ Download a stored file.
 - `type`: one of `archive`, `resource`, `avatar`
 - `path`: relative path inside the selected storage root
 
-### Query parameters
-
-- `filename`: optional safe filename prefix for the outgoing download name
-
 ### Special behavior
 
-- for `archive/mods/...` downloads, access is validated through the access service
-- when the access service denies a download, its human-readable reason is returned to the client
+- For archive GET and HEAD requests, Manager authorizes the current published build and supplies its name on each request. URL parameters cannot override it.
+- Content-Disposition uses the build name with the delivered extension (.jar or .tar.zst). Renaming leaves the object key and bytes unchanged.
+- Unavailable or inaccessible mod builds return 404.
 - `HEAD` requests for mod archives may include `X-Unpacked-Bytes`
 
 ### Common responses
@@ -149,181 +147,50 @@ Generates BlurHash strings for a batch of stored image URLs or storage-relative 
 
 ## Transfer Endpoints
 
-### `GET` / `POST` `/transfer/start`
+### Browser uploads
 
-Start a background transfer from a download URL embedded in a transfer JWT.
+Signed image uploads accept JPEG, PNG, GIF and WebP. The published file is
+`image/webp`. GIF and animated WebP keep their animation subject to the
+[Loader image limits](DEDUP_LOADER.md#animated-images). Send the original
+image bytes in one request. The offset protocol below applies to archives.
 
-### Token sources
+Manager issues a signed grant for a single job. For a build it contains
+`job_id`, `mod_id`, `build_id`, `target_path`, `pack_format` and
+`transfer_kind=archive`. Each destination is unique to its upload.
 
-- query parameter `token`
-- form field `token` for `POST`
+1. `POST /transfer/prepare` with the signed query and JSON `{"size": N}` reserves
+   incoming capacity. Use the returned `retry_interval_ms` for reconnects.
+2. `GET /transfer/ws/{job_id}` with the grant reports queue events. When
+   `ready`, verify each returned part against its `end` offset and `sha256`.
+3. `POST /transfer/upload` with the same grant, `offset` and the remaining
+   file bytes. A stale offset returns 409. Refresh the checkpoint list.
+   A 202 response acknowledges receipt. Poll Manager until it commits
+   the result. See [the queue protocol](DEDUP_LOADER.md) for limits.
 
-### Expected JWT payload
+### Manager commands
 
-- `job_id`: required
-- `download_url`: required
-- `filename`: optional
-- `mod_id`: optional
-- `pack_format`: required for archives, one of zip, 7z, rar, tar, tar.gz, tar.xz or tar.zst
-- `pack_level`: optional, defaults to `3`
-- `max_bytes`: optional
-- `mode`: optional archive mode from Manager, typically `create` or `replace`
-- `update_only` or `keep_condition`: optional manager callback hint
+These routes require a Manager bearer grant scoped to the operation and target.
+Keep them off the public browser proxy.
 
-### Response
-
-Returns:
-
-- `job_id`
-- `status`
-- `ws_url`
-
-If a job is already started in memory, the current job status is returned instead of starting a duplicate.
-
-### `POST` `/transfer/upload`
-
-Upload a transfer body directly as raw binary.
-
-### Auth
-
-- query `token`
-- or `Authorization: Bearer <transfer_jwt>`
-
-### Optional filename sources
-
-- query `filename`
-- header `X-File-Name`
-
-### Expected JWT payload
-
-Common fields:
-
-- `job_id`
-- `transfer_kind`: `archive` or `img`
-- `callback_action`
-- `callback_context`
-- `target_path`
-- `max_bytes`
-
-Archive-specific fields:
-
-- `mod_id`
-- `pack_format`
-- `pack_level`
-- `mode`
-- `condition` is derived for archive jobs:
-  - `create` -> `draft`
-  - `replace` -> `published`
-- `update_only` or `keep_condition`
-
-Image-specific fields:
-
-- `storage_type`
-- `file_kind` (must resolve to `img`)
-
-### Behavior
-
-- raw body is streamed to disk
-- progress is emitted to `/transfer/ws/{job_id}`
-- archive uploads are decoded by libarchive and stored as deduplicated chunks for tar.zst delivery
-- image uploads are converted to WebP
-- Manager receives success or error callback
-
-### Common responses
-
-- `200` transfer accepted and packed
-- `400` invalid job or unsupported payload
-- `401` token missing
-- `403` invalid JWT
-- `408` upload timed out
-- `413` size limit exceeded
-- `429` storage is busy processing another transfer
-- `500` packing or upload failure
-
-### `WS` `/transfer/ws/{job_id}`
-
-Subscribe to live job progress.
-
-### Auth
-
-- query `token`
-
-The JWT must be valid for audience `storage` and must contain the same `job_id` as the WebSocket path.
-
-### Event types
-
-- `progress`
-- `stage`
-- `complete`
-- `error`
-
-### Example snapshot
-
-```json
-{
-  "event": "progress",
-  "bytes": 1048576,
-  "total": 7340032,
-  "status": "uploading",
-  "stage": "uploading",
-  "percent": null
-}
-```
-
-### Notes
-
-- clients receive a current snapshot immediately after connect
-- `percent` is primarily used during archive preparation
-- clients can reconnect and replace local state from the latest snapshot
-
-### `POST` `/transfer/repack`
-
-Repack an existing uploaded source file for a job.
-
-### Form fields
-
-- `job_id`
-- `format` accepts zip, 7z, rar, tar, tar.gz, tar.xz and tar.zst
-- `compression_level`
-- `token`
-
-### Responses
-
-- `200` packed file info
-- `400` invalid job or unsupported format
-- `401` token missing
-- `403` invalid token
-- `404` job or source file not found
-- `413` unpacked archive size limit exceeded
-- `429` storage is busy processing another repack
-- `500` repack failed
-
-### `POST` `/transfer/move`
-
-Move the packed artifact from temp storage to permanent storage.
-
-### Form fields
-
-- `job_id`
-- `type`
-- `path`
-- `token`
-
-### Behavior
-
-- moves the packed file to the target storage root
-- records final path and size in metadata
-- clears the Redis-backed job state and closes any remaining websocket subscribers
-- removes the temp job directory afterwards
-
-### Responses
-
-- `200` final path and byte size
-- `400` invalid type or job id
-- `401` token missing
-- `403` invalid token
-- `404` job or packed file not found
-- `423` path traversal blocked
+- `POST /transfer/sizes` takes a nonempty JSON array of distinct immutable
+  object keys under `archive/mods/` and `jar/mods/` (32 MiB body limit).
+  The `sizes` grant binds `sha256` to the lowercase hex digest of the exact
+  request bytes. A successful response contains `{"torrent_bytes":123}`.
+  A mismatched grant returns 403. Unavailable or incomplete metadata and
+  exhausted calculation slots return 503. See [Loader](DEDUP_LOADER.md).
+- `POST /transfer/progress` takes form field `job_id` and returns `state`,
+  `bytes`, `total` and, while paused, `resume_seconds`. Reads never extend
+  the deadline. After transfer, `queued`, `processing` and `finalizing`
+  describe work in Storage. Processing has no byte-based percentage.
+- `POST /transfer/cancel` takes `job_id`. Only incomplete, inactive uploads
+  can be discarded. Returns 204 after retirement, 409 for a busy or
+  accepted file, 503 if cancellation cannot be confirmed.
+- `POST /transfer/abandon` retires an inactive, expired job.
+- `POST /transfer/move` takes `job_id`, `type` and `path`. Retry with
+  the same fields on 202. A 200 response confirms the final path, hash
+  and sizes. Archive and JAR keys must be unoccupied. Manager owns the
+  build reference and the decision to change it.
+- `POST /transfer/delete` enqueues a guarded delete at the signed path.
 
 ## Manager Callback
 
@@ -339,14 +206,13 @@ Possible payload fields include:
 - `bytes`
 - `total`
 - `unpacked_bytes`
-- `packed_format`
+- `pack_format`
+- `build_id`
 - `mod_id`
 - `storage_type`
 - `file_kind`
 - `callback_action`
 - `callback_context`
 - `target_path`
-- `mode` for archive jobs
-- `condition` for archive jobs, derived from the archive mode
 
 The exact fields depend on the transfer flow and whether the job succeeded or failed.

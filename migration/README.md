@@ -48,14 +48,34 @@ are not physically removed: zero-reference chunks remain available for reuse
 and protect readers until a future reader-safe compactor is implemented.
 `/stats` includes their count and size; they are not yet reclaimed space.
 
-`POST /jobs/replace` accepts the same payload as an ingest and requires the
-logical archive to exist. The worker first commits older queued work, uploads
-and verifies any new packs, then atomically switches the manifest and adjusts
-both old and new references. If preparation or upload fails, the old manifest
-remains in place. Old packs are retained for in-flight readers. Replacing an
-archive and completing its job use the same MySQL transaction.
-Do not roll back to a Loader that does not understand replacement jobs while
-any such jobs remain queued or running; it cannot safely execute them.
+### Immutable archive destinations
+
+Stop new uploads, drain jobs and callbacks, then stop Manager and Loader.
+Back up the queue database and the Manager catalog. Keep both services
+offline through verification. Existing active transfers must be paused.
+Use a configured MySQL CLI, or pass `--mysql /path/to/wrapper`. Run from
+the repository root. Store the snapshot outside the repository.
+
+```sh
+python3 migration/migrate_upload_bindings.py check "$QUEUE_DB" "$BACKUP"
+python3 migration/migrate_upload_bindings.py apply "$QUEUE_DB" "$BACKUP"
+mysql "$QUEUE_DB" < migration/immutable_archives.sql
+```
+
+The first step validates each active reservation against its original
+binding. The second saves the original specifications and updates only
+the affected bindings. Compare the part numbers, end offsets and digests
+in `ow_hot_parts` before and after the migration. The SQL checks the
+queue, removes obsolete archive operation metadata and verifies the result.
+It stops on historical in-place archive mutations. Preserve those records
+for separate review before proceeding. Historical results remain immutable.
+
+Before reopening traffic, verify that Loader starts, Manager can still read
+paused jobs and the confirmed bytes match the checkpoints. For rollback
+before new writes, stop both services, run `immutable_archives_down.sql`
+against the same database, then run `migrate_upload_bindings.py rollback`
+with the same database and snapshot. Restore the original binaries.
+If admission state changed, reconcile the backups before switching back.
 
 Whole resources such as images use the same persistent single-writer queue,
 but are stored as individual immutable S3 objects instead of chunked archive
@@ -152,3 +172,27 @@ header timestamps, checkpoints, representation IDs and per-file SHA-256.
    checksums and range responses to pre-migration samples. Retain the
    recovery tables and dump through the backup retention period. After
    reopening uploads, reconcile subsequent writes before any restore.
+
+## Loader queue and Manager callbacks
+
+Use this procedure for an existing MySQL 8 Loader database. A new database
+receives the current schema at initialization. Upgrade Manager and Loader
+together. The old sender accepts HTTP 202 as final, while the new Manager
+uses it to defer acknowledgement until a move has completed.
+
+1. Pause uploads and stop both services. Keep the previous binaries, save
+   a consistent backup and record pending job IDs and attempts. Include
+   rows whose acknowledgement refers to an earlier attempt or status.
+2. Run `mysql "$DB" < migration/loader_queue.sql` without `--force`. The
+   script verifies both indexes and clears obsolete acknowledgements.
+   DDL commits implicitly. After correcting an interruption, rerun the script.
+3. Compare the outstanding job IDs and attempts with the rows for which
+   `ack_attempt IS NULL`. Check the pool size. With GC enabled, reserve at
+   least `archive_workers + resource_workers + 4` connections. Start the new
+   pair, verify health and confirm a test upload ends with HTTP 200 on the
+   callback before reopening uploads.
+4. To roll back, stop both services and run
+   `mysql "$DB" < migration/loader_queue_down.sql`. This restores the old
+   indexes and removes retry deadlines. Pending jobs remain unacknowledged
+   for the previous sender to retry. Check the pending set before starting
+   the previous pair. Restore a backup only after reconciling later writes.

@@ -17,10 +17,7 @@ use crate::distributor::dedup::{
     hot_pack::{self, ReadResult, SourceRange},
     http::{access_error, error, unavailable},
 };
-use crate::distributor::{
-    dedup::reader::Reader,
-    requests::{DownloadPath, DownloadQuery},
-};
+use crate::distributor::{dedup::reader::Reader, requests::DownloadPath};
 use crate::shared::{
     access_client::{self, ResourceOwner},
     runtime::AppState,
@@ -73,7 +70,6 @@ pub(super) async fn download(
     method: Method,
     headers: HeaderMap,
     path: DownloadPath,
-    _query: DownloadQuery,
 ) -> Response {
     let Some((key, owner)) = classify(&path.storage_type, &path.path) else {
         return error(StatusCode::NOT_FOUND, "File not found");

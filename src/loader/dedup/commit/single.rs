@@ -2,7 +2,6 @@ use super::*;
 
 struct ExistingArchive {
     source_sha256: Vec<u8>,
-    manifest: Vec<u8>,
     source_bytes: u64,
     logical_bytes: u64,
     file_count: u64,
@@ -40,14 +39,7 @@ pub async fn commit_archive(
     let existing = reservation::resume(worker, std::slice::from_ref(&checkpoint)).await?;
     let intent = match existing {
         Some(intent) => intent,
-        None => {
-            reservation::acquire(
-                worker,
-                &[(&job.object_key, manifest, job.operation == "replace")],
-                &[&job.id],
-            )
-            .await?
-        }
+        None => reservation::acquire(worker, &[manifest], &[&job.id]).await?,
     };
     let saved = if existing.is_some() {
         Ok(())
@@ -106,8 +98,8 @@ async fn commit_reserved_archive(
     if !(1..=16).contains(&concurrency) {
         anyhow::bail!("invalid pack upload concurrency");
     }
-    if job.status != "running" || !matches!(job.operation.as_str(), "ingest" | "replace") {
-        anyhow::bail!("expected a running ingest or replacement job");
+    if job.status != "running" || job.operation != "ingest" {
+        anyhow::bail!("expected a running ingest job");
     }
     worker.assert_lock().await?;
     let other: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_files WHERE object_key=?")
@@ -120,25 +112,20 @@ async fn commit_reserved_archive(
     let blob = std::sync::Arc::new(encode_manifest_bounded(manifest, MAX_MANIFEST_BYTES)?);
     let manifest_bytes = blob.len() as u64;
     let old: Option<ExistingArchive> =
-        sqlx::query("SELECT source_sha256,manifest,source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=?")
+        sqlx::query("SELECT source_sha256,source_bytes,logical_bytes,file_count FROM ow_dedup_archives WHERE object_key=?")
             .bind(job.object_key.as_bytes())
             .fetch_optional(&mut *worker.connection)
             .await?
             .map(|row| -> Result<_, sqlx::Error> {
                 Ok(ExistingArchive {
                     source_sha256: row.try_get("source_sha256")?,
-                    manifest: row.try_get("manifest")?,
                     source_bytes: row.try_get("source_bytes")?,
                     logical_bytes: row.try_get("logical_bytes")?,
                     file_count: row.try_get("file_count")?,
                 })
             })
             .transpose()?;
-    if job.operation == "replace" {
-        if old.is_none() {
-            anyhow::bail!("cannot replace an absent archive");
-        }
-    } else if let Some(old) = &old {
+    if let Some(old) = &old {
         if old.source_sha256.as_slice() != source_sha256 {
             anyhow::bail!("object key already exists with a different source");
         }
@@ -210,9 +197,8 @@ async fn commit_reserved_archive(
                 if size.plain != chunk.plain_size {
                     anyhow::bail!("existing chunk size mismatch");
                 }
-            } else if spool.chunks().get(&chunk.id).map(|x| x.plain_bytes) != Some(chunk.plain_size)
-            {
-                anyhow::bail!("missing or mismatched staged chunk");
+            } else {
+                check_staged_chunk(spool, &chunk.id, chunk.plain_size)?;
             }
         }
     }
@@ -249,7 +235,20 @@ async fn commit_reserved_archive(
         }
     }
     let mut timings = UploadTimings::default();
-    let mut uploads = FuturesUnordered::new();
+    let remaining = ordered
+        .iter()
+        .filter(|id| !existing.contains_key(id) && !already_packed.contains(id))
+        .map(|id| u64::from(spool.chunks()[id].stored_bytes))
+        .sum();
+    metrics.writes.begin(new_stored, remaining);
+    let mut uploads = PendingPacks::new(|pack| {
+        metrics.writes.confirm(
+            pack.chunks
+                .iter()
+                .map(|chunk| u64::from(chunk.stored))
+                .sum(),
+        );
+    });
     let mut buffer = Vec::new();
     let mut packed = Vec::new();
     for id in ordered
@@ -319,14 +318,7 @@ async fn commit_reserved_archive(
         )
         .await?;
     }
-    drain_packs(
-        &worker.pool,
-        intent,
-        &mut uploads,
-        &mut new_packs,
-        &mut timings,
-    )
-    .await?;
+    drain_packs(&mut uploads, &mut new_packs, &mut timings).await?;
     if !new_packs.is_empty() {
         crate::loader::dedup::queue::operation_locks::mark_s3_complete(&worker.pool, intent)
             .await?;
@@ -366,41 +358,8 @@ async fn commit_reserved_archive(
     .await??;
 
     worker.assert_lock().await?;
-    if job.operation == "replace" {
-        let mut retirement = worker.pool.begin().await?;
-        crate::shared::manifest_readers::mark_retiring(&mut retirement, &job.object_key, &job.id)
-            .await?;
-        retirement.commit().await?;
-    }
     let mut tx = worker.connection.begin().await?;
     crate::loader::dedup::queue::operation_locks::lock_for_commit(&mut tx, intent).await?;
-    if job.operation == "replace" {
-        let current: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT manifest FROM ow_dedup_archives WHERE object_key=? FOR UPDATE",
-        )
-        .bind(job.object_key.as_bytes())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let previous = &old
-            .as_ref()
-            .expect("replacement precondition checked")
-            .manifest;
-        if current.as_deref() != Some(previous.as_slice()) {
-            anyhow::bail!("archive changed before replacement commit");
-        }
-        if crate::shared::manifest_readers::readers_remain(&mut tx, &job.object_key).await? {
-            return Err(ReservationBusy.into());
-        }
-        decrement_manifest_refs(&mut tx, previous).await?;
-        let removed = sqlx::query("DELETE FROM ow_dedup_archives WHERE object_key=?")
-            .bind(job.object_key.as_bytes())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if removed != 1 {
-            anyhow::bail!("archive changed during replacement");
-        }
-    }
     let existing_ids: Vec<ChunkId> = existing.keys().copied().collect();
     for batch in existing_ids.chunks(LOOKUP_BATCH) {
         let mut query: QueryBuilder<MySql> = QueryBuilder::new(
@@ -481,5 +440,6 @@ async fn commit_reserved_archive(
         .await?;
     crate::loader::dedup::queue::operation_locks::finish(&mut tx, intent).await?;
     tx.commit().await?;
+    worker.wake_callbacks();
     Ok(())
 }

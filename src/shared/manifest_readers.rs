@@ -170,8 +170,8 @@ pub async fn mark_retiring(
     if archive.is_none() {
         return Ok(false);
     }
-    let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? AND j.status IN ('queued','running') AND ((o.kind IN ('delete','replace') AND j.object_key=?) OR (o.kind='move_archive' AND (j.object_key=? OR j.source=?)))")
-        .bind(job_id).bind(key.as_bytes()).bind(key.as_bytes()).bind(key.as_bytes()).fetch_one(&mut **tx).await?;
+    let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_jobs j JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? AND j.status IN ('queued','running') AND ((o.kind='delete' AND j.object_key=?) OR (o.kind='move_archive' AND j.source=?))")
+        .bind(job_id).bind(key.as_bytes()).bind(key.as_bytes()).fetch_one(&mut **tx).await?;
     ensure!(
         valid == 1,
         "retirement requires an active archive mutation job"

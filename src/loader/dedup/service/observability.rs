@@ -157,7 +157,6 @@ pub(super) async fn snapshot_loop(
 pub(super) fn claimed(operation: &str) {
     let operation = match operation {
         "ingest" => "ingest",
-        "replace" => "replace",
         "put_file" => "put_file",
         "replace_file" => "replace_file",
         "delete_file" => "delete_file",
@@ -179,12 +178,8 @@ pub(super) fn prepared(source_bytes: u64, staged_bytes: u64, duration_ms: u64) {
     instruments.prepare_duration.record(duration_ms as f64, &[]);
 }
 
-pub(super) fn callback(success: bool) {
-    instruments().callbacks.add(
-        1,
-        &[KeyValue::new(
-            "outcome",
-            if success { "success" } else { "error" },
-        )],
-    );
+pub(super) fn callback(outcome: &'static str) {
+    instruments()
+        .callbacks
+        .add(1, &[KeyValue::new("outcome", outcome)]);
 }

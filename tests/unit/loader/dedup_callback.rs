@@ -54,6 +54,40 @@ async fn callback_transmits_trace_context_without_exposing_credentials() -> anyh
     Ok(())
 }
 
+#[test]
+fn only_final_success_acknowledges_delivery() -> anyhow::Result<()> {
+    let mut headers = HeaderMap::new();
+    for invalid in [
+        None,
+        Some("0"),
+        Some("later"),
+        Some("-1"),
+        Some("4294967296"),
+    ] {
+        headers.clear();
+        if let Some(value) = invalid {
+            headers.insert(header::RETRY_AFTER, value.parse()?);
+        }
+        assert!(delivery_response(StatusCode::ACCEPTED, &headers).is_err());
+    }
+    headers.insert(header::RETRY_AFTER, "2".parse()?);
+    assert_eq!(
+        delivery_response(StatusCode::ACCEPTED, &headers)?,
+        Delivery::Pending(2)
+    );
+    assert_eq!(
+        delivery_response(StatusCode::OK, &headers)?,
+        Delivery::Final
+    );
+    let error = delivery_response(StatusCode::SERVICE_UNAVAILABLE, &headers).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Rejected>().and_then(|e| e.retry_after),
+        Some(2)
+    );
+    assert!(delivery_response(StatusCode::NO_CONTENT, &headers).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
@@ -104,7 +138,7 @@ async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
                 let Some(payload) =
                     token.and_then(|t| auth::decode_transfer_jwt(&config, t, "manager"))
                 else {
-                    return StatusCode::FORBIDDEN;
+                    return StatusCode::FORBIDDEN.into_response();
                 };
                 if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("img")
                     || payload.get("target_path").and_then(|v| v.as_str()) != Some("7.webp")
@@ -114,27 +148,71 @@ async fn image_callback_retries_until_manager_commits() -> anyhow::Result<()> {
                         .and_then(|v| v.as_u64())
                         != Some(7)
                 {
-                    return StatusCode::FORBIDDEN;
+                    return StatusCode::FORBIDDEN.into_response();
                 }
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    StatusCode::SERVICE_UNAVAILABLE
+                    (StatusCode::ACCEPTED, [(header::RETRY_AFTER, "1")]).into_response()
                 } else {
-                    StatusCode::OK
+                    StatusCode::OK.into_response()
                 }
             }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     config.manager_transfer_callback_url = Some(format!("http://{address}/callback"));
-    let sender = Sender::new(queue.clone(), incoming.clone(), None, config, 1, 20)?;
+    let sender = Sender::new(
+        queue.clone(),
+        incoming.clone(),
+        None,
+        config.clone(),
+        60,
+        20,
+    )?;
     let events = queue.pending_manager_uploads(20, "").await?;
     let event = events
         .iter()
         .find(|e| e.id == id.to_string())
         .ok_or_else(|| anyhow::anyhow!("image event missing"))?;
-    assert!(sender.deliver(event).await.is_err());
+    sender.notify(event).await?;
     assert!(root.join(&receipt.source).exists());
-    sender.deliver(event).await?;
+    let reopened = Queue::open(&url, &name).await?;
+    assert!(reopened
+        .pending_notifications(100)
+        .await?
+        .iter()
+        .any(|e| e.id == event.id));
+    assert!(!reopened
+        .pending_manager_uploads(20, "")
+        .await?
+        .iter()
+        .any(|e| e.id == event.id));
+    // The restarted sender must honor the deadline and not sleep for the
+    // full 60-second fallback interval or release the source on 202.
+    let restart = Sender::new(reopened, incoming.clone(), None, config, 60, 20)?;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(restart.run(shutdown.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue
+            .pending_notifications(100)
+            .await?
+            .iter()
+            .any(|e| e.id == event.id)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    shutdown.cancel();
+    task.await?;
+    queue.defer_callback(event, 2).await?;
+    let deferred: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ow_dedup_job_notifications WHERE job_id=? AND retry_at IS NOT NULL",
+    )
+    .bind(&event.id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(deferred, 0);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert!(!root.join(&receipt.source).exists());
     assert!(!queue
@@ -175,7 +253,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .put_registered(&queue, id, 3, Body::from("abc"))
         .await?;
     let key = format!("prepared/archive/{id}");
-    let attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42,"mode":"create","pack_format":"7z"}});
+    let attributes = serde_json::json!({"upload":{"job_id":id.simple().to_string(),"mod_id":42,"pack_format":"7z"}});
     queue
         .enqueue_with_id(&key, &receipt.source, &attributes, id)
         .await?;
@@ -274,7 +352,7 @@ async fn retries_until_manager_accepts_then_releases_and_acknowledges() -> anyho
         .put_registered(&queue, failed, 3, Body::from("bad"))
         .await?;
     let failed_key = format!("prepared/archive/{failed}");
-    let failed_attrs = serde_json::json!({"upload":{"job_id":failed.simple().to_string(),"mod_id":42,"mode":"create","pack_format":"7z"}});
+    let failed_attrs = serde_json::json!({"upload":{"job_id":failed.simple().to_string(),"mod_id":42,"pack_format":"7z"}});
     queue
         .enqueue_with_id(&failed_key, &failed_receipt.source, &failed_attrs, failed)
         .await?;

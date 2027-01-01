@@ -50,7 +50,7 @@ async fn simultaneous_resource_retries_use_the_same_job() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn simultaneous_archive_replacement_retries_use_the_same_job() -> anyhow::Result<()> {
+async fn simultaneous_archive_ingest_retries_use_the_same_job() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
@@ -66,7 +66,7 @@ async fn simultaneous_archive_replacement_retries_use_the_same_job() -> anyhow::
         tasks.spawn(async move {
             barrier.wait().await;
             queue
-                .enqueue_replace(
+                .enqueue_with_id(
                     "archive/test/same-request",
                     "source",
                     &serde_json::json!({}),
@@ -400,7 +400,115 @@ async fn signed_service_can_shrink_reserved_maximum_before_upload() -> anyhow::R
 }
 
 #[tokio::test]
-async fn archive_service_mutations_keep_same_mod_order() -> anyhow::Result<()> {
+async fn jar_destinations_are_immutable() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(db.ends_with("_test"));
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &db).await?;
+    let id = uuid::Uuid::new_v4();
+    let target = format!("jar/mods/42/builds/{}", id.simple());
+    let source = format!("prepared/file/{id}");
+    assert!(queue
+        .enqueue_file_move(&source, &target, true, id)
+        .await
+        .is_err());
+    assert!(queue
+        .enqueue_file(
+            "replace_file",
+            &target,
+            "local/file.jar",
+            &serde_json::json!({}),
+            id
+        )
+        .await
+        .is_err());
+    assert!(queue.get(&id.to_string()).await?.is_none());
+    let job = queue.enqueue_jar_move(&source, &target, id).await?;
+    assert_eq!(
+        queue.get(&job).await?.unwrap().attributes,
+        serde_json::json!({})
+    );
+    sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+        .bind(job)
+        .execute(&queue.read_pool())
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_upload_does_not_block_independent_archive_jobs() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        eprintln!("requires an isolated MySQL queue");
+        return Ok(());
+    };
+    let db = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(db.ends_with("_test"));
+    let queue = crate::loader::dedup::queue::Queue::open(&url, &db).await?;
+    let pool = queue.read_pool();
+    sqlx::query(
+        "UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP() WHERE id=1",
+    )
+    .execute(&pool)
+    .await?;
+    let admission = HotAdmission::open(pool.clone(), 4, 100, 120, "test-bucket").await?;
+    let spec = |target: &str| {
+        let mut value = test_spec();
+        value.attributes =
+            serde_json::json!({"upload":{"storage_type":"archive","target_path":target}});
+        value
+    };
+    let path = "mods/94/builds/00000000000000000000000000000001";
+    let first = uuid::Uuid::new_v4();
+    admission.register(first, 1, [1; 32], &spec(path)).await?;
+    admission.admit_next().await?;
+    let mut worker = queue.worker().await?;
+    let mut jobs = Vec::new();
+    for target in [
+        path,
+        "mods/94/builds/00000000000000000000000000000002",
+        "mods/95/builds/00000000000000000000000000000003",
+    ] {
+        let id = uuid::Uuid::new_v4();
+        let data = spec(target);
+        admission.register(id, 1, [2; 32], &data).await?;
+        admission.admit_next().await?;
+        admission.mark_stored(id).await?;
+        jobs.push(
+            queue
+                .enqueue_with_id(
+                    &format!("prepared/archive/{id}"),
+                    "local/test",
+                    &data.attributes,
+                    id,
+                )
+                .await?,
+        );
+    }
+    for job in &jobs[1..] {
+        assert_eq!(worker.next_ordered(true).await?.unwrap().id, *job);
+        worker.finish(job, Some("test cleanup")).await?;
+    }
+    assert!(worker.next_ordered(true).await?.is_none());
+    admission.release_after_cleanup(first).await?;
+    assert_eq!(worker.next_ordered(true).await?.unwrap().id, jobs[0]);
+    worker.finish(&jobs[0], Some("test cleanup")).await?;
+    worker.shutdown().await?;
+    for id in jobs {
+        admission
+            .release_after_cleanup(uuid::Uuid::parse_str(&id)?)
+            .await?;
+        sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_service_mutations_keep_same_object_order() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
@@ -416,11 +524,14 @@ async fn archive_service_mutations_keep_same_mod_order() -> anyhow::Result<()> {
     let admission = HotAdmission::open(pool.clone(), 2, 100, 120, "test-bucket").await?;
     let waiting = uuid::Uuid::new_v4();
     let mut spec = test_spec();
-    spec.attributes = serde_json::json!({"upload":{"mod_id":7}});
+    spec.attributes = serde_json::json!({"upload":{"mod_id":7,"build_id":7,"storage_type":"archive","target_path":"mods/7/builds/00000000000000000000000000000007"}});
     admission.register(waiting, 1, [1; 32], &spec).await?;
     let unrelated = uuid::Uuid::new_v4();
     queue
-        .enqueue_guarded_archive_delete("archive/mods/8/main.zip", unrelated)
+        .enqueue_guarded_archive_delete(
+            "archive/mods/8/builds/00000000000000000000000000000008",
+            unrelated,
+        )
         .await?;
     let (mut archives, _) = queue
         .workers_for_storage("http://127.0.0.1:3900", "test-primary", "test-region")
@@ -434,7 +545,10 @@ async fn archive_service_mutations_keep_same_mod_order() -> anyhow::Result<()> {
         .await?;
     let same = uuid::Uuid::new_v4();
     queue
-        .enqueue_guarded_archive_delete("archive/mods/7/main.zip", same)
+        .enqueue_guarded_archive_delete(
+            "archive/mods/7/builds/00000000000000000000000000000007",
+            same,
+        )
         .await?;
     assert!(archives.next_ordered(true).await?.is_none());
     admission.cancel_waiting(waiting, [1; 32]).await?;
@@ -974,7 +1088,8 @@ async fn expired_unclaimed_slots_release_but_active_uploads_remain_charged() -> 
 }
 
 #[tokio::test]
-async fn upload_registration_preserves_order_of_mutations() -> anyhow::Result<()> {
+async fn unrelated_registration_without_a_signed_target_cannot_block_writes() -> anyhow::Result<()>
+{
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         return Ok(());
     };
@@ -996,19 +1111,8 @@ async fn upload_registration_preserves_order_of_mutations() -> anyhow::Result<()
         .enqueue("archive/later", "local/later", &serde_json::json!({}))
         .await?;
     let mut worker = queue.worker().await?;
-    assert!(
-        worker.next_ordered(true).await?.is_none(),
-        "later write cannot overtake an upload awaiting data"
-    );
+    assert_eq!(worker.next_ordered(true).await?.unwrap().id, later);
     assert!(admission.cancel_waiting(first, [1; 32]).await?);
-    assert_eq!(
-        worker
-            .next_ordered(true)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("job missing"))?
-            .id,
-        later
-    );
     worker.finish(&later, Some("test cleanup")).await?;
     drop(worker);
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
@@ -1065,19 +1169,14 @@ async fn promotion_keeps_uploads_place_even_if_the_hot_queue_is_full() -> anyhow
         .enqueue_archive_move(
             &format!("prepared/archive/{first}"),
             "archive/mods/1/main.zip",
-            false,
             uuid::Uuid::new_v4(),
         )
         .await?;
     assert_eq!(worker.next_ordered(true).await?.unwrap().id, promotion);
     worker.finish(&promotion, None).await?;
-    assert!(
-        worker.next_ordered(true).await?.is_none(),
-        "later work must still wait for the second upload"
-    );
+    assert_eq!(worker.next_ordered(true).await?.unwrap().id, later);
     assert!(admission.release_after_cleanup(first).await?);
     assert!(admission.cancel_waiting(waiting, [2; 32]).await?);
-    assert_eq!(worker.next_ordered(true).await?.unwrap().id, later);
     worker.finish(&later, Some("test cleanup")).await?;
     drop(worker);
     for id in [upload, promotion, later] {

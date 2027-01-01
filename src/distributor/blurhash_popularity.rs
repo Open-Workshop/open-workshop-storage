@@ -1,3 +1,4 @@
+use crate::distributor::blurhash_cache::CoverMetadata;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,7 +30,7 @@ pub struct PopularityStats {
 
 #[derive(Clone)]
 pub struct PopularityReporter {
-    sender: mpsc::Sender<(String, (String, u32, u32))>,
+    sender: mpsc::Sender<(String, CoverMetadata)>,
     pub stats: Arc<PopularityStats>,
 }
 
@@ -41,7 +42,7 @@ impl PopularityReporter {
         Self { sender, stats }
     }
 
-    pub fn record(&self, key: &str, value: &(String, u32, u32)) {
+    pub fn record(&self, key: &str, value: &CoverMetadata) {
         if self
             .sender
             .try_send((key.to_owned(), value.clone()))
@@ -57,7 +58,7 @@ impl PopularityReporter {
 async fn run(
     redis: Arc<RedisBackend>,
     ttl: u64,
-    mut receiver: mpsc::Receiver<(String, (String, u32, u32))>,
+    mut receiver: mpsc::Receiver<(String, CoverMetadata)>,
     stats: Arc<PopularityStats>,
     config: PopularityConfig,
 ) {

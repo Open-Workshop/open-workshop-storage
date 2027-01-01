@@ -1,3 +1,4 @@
+use crate::distributor::blurhash_cache::CoverMetadata;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,7 +25,7 @@ pub enum BlurhashCacheLookup {
 
 pub struct BlurhashPopularityItem {
     pub key: String,
-    pub value: (String, u32, u32),
+    pub value: CoverMetadata,
     pub hits: u32,
 }
 
@@ -333,11 +334,9 @@ impl RedisBackend {
         }
         command.arg(ttl);
         for item in items {
-            let (hash, width, height) = &item.value;
-            let value = crate::distributor::blurhash_cache::encode_blurhash_cache_value(
-                hash, *width, *height,
-            );
-            command.arg(item.hits).arg(Value::Object(value).to_string());
+            command
+                .arg(item.hits)
+                .arg(item.value.to_cache().to_string());
         }
         let values: (u64, u64, u64) = command.query_async(&mut connection).await?;
         Ok(BlurhashPopularityResult {

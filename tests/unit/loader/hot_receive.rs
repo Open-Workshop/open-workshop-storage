@@ -1,6 +1,56 @@
 use super::*;
 use crate::loader::dedup::service::hot_admission::{test_spec, AdmissionStatus, HotAdmission};
+use http_body_util::BodyExt;
 use object_store::aws::AmazonS3Builder;
+
+#[tokio::test]
+async fn read_ahead_overlaps_one_write_and_waits_for_checkpoint_on_disconnect() -> anyhow::Result<()>
+{
+    use std::time::Duration;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let stream = futures_util::stream::once(async move {
+        let _ = tx.send(());
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcdefgh"))
+    });
+    let mut reader = PartReader::new(
+        Body::from_stream(stream),
+        9,
+        0,
+        Sha256::new(),
+        Duration::from_secs(2),
+        4,
+    );
+    let save = async {
+        rx.await?;
+        Ok(())
+    };
+    let (_, first) =
+        tokio::time::timeout(Duration::from_secs(2), reader.while_saving(save)).await??;
+    assert_eq!(first.as_deref(), Some(&b"abcd"[..]));
+    assert_eq!(reader.position, 4);
+    assert_eq!(reader.next().await?.as_deref(), Some(&b"efgh"[..]));
+    let mut saved = false;
+    let checkpoint = async {
+        tokio::task::yield_now().await;
+        saved = true;
+        Ok(())
+    };
+    assert!(reader.while_saving(checkpoint).await.is_err());
+    assert!(saved);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_put_does_not_wait_for_idle_client() {
+    use std::time::Duration;
+    let body = Body::from_stream(futures_util::stream::pending::<
+        Result<bytes::Bytes, std::io::Error>,
+    >());
+    let mut reader = PartReader::new(body, 3, 0, Sha256::new(), Duration::from_secs(30), 3);
+    let save = async { Err::<(), _>(anyhow::anyhow!("failed PUT")) };
+    let result = tokio::time::timeout(Duration::from_secs(2), reader.while_saving(save)).await;
+    assert!(matches!(result, Ok(Err(err)) if err.to_string() == "failed PUT"));
+}
 
 /// This test requires a freshly created, disposable Garage bucket and DB.
 #[tokio::test]
@@ -49,7 +99,10 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
     let endpoint = std::env::var("OW_HOT_TEST_ENDPOINT")?;
     let bucket_name = std::env::var("OW_HOT_TEST_BUCKET")?;
     anyhow::ensure!(
-        endpoint == "http://127.0.0.1:3900" && bucket_name.starts_with("ow-hot-cache-test-"),
+        matches!(
+            endpoint.as_str(),
+            "http://127.0.0.1:3900" | "http://127.0.0.1:13900"
+        ) && bucket_name.starts_with("ow-hot-cache-test-"),
         "isolated local bucket required"
     );
     let region = std::env::var("OW_HOT_TEST_REGION")?;
@@ -245,6 +298,163 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
     assert_eq!(&saved[part - 3..], b"xyz");
     assert_eq!(stored.sha256, Some(Sha256::digest(&saved).into()));
     receiver.release_stored(exact).await?;
+
+    // A disconnected browser can resume an archive after Loader restarts.
+    let paused = uuid::Uuid::new_v4();
+    let mut archive = vec![42u8; part * 2 + 37];
+    archive[part..].fill(123);
+    let total = archive.len() as u64;
+    admission
+        .register(paused, total, [31; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    assert!(receiver
+        .receive_at(
+            paused,
+            [31; 32],
+            total,
+            Some(0),
+            Body::from(archive[..part + 3].to_vec())
+        )
+        .await
+        .is_err());
+    let restarted = HotReceiver::new(uploads.clone(), &config).await?;
+    assert!(!restarted.pending(0, 20).await?.contains(&paused));
+    restarted.recover_pending(paused).await?;
+    assert!(!admission.retire_abandoned(paused).await?);
+    let progress = restarted.progress(paused).await?;
+    use super::super::hot_resume::{OffsetConflict, UploadState, RESUME_SECONDS};
+    assert_eq!(progress.state, UploadState::Paused);
+    assert_eq!(progress.bytes, part as u64);
+    assert!(progress
+        .resume_seconds
+        .is_some_and(
+            |s| (RESUME_SECONDS.saturating_sub(100) as u64..=u64::from(RESUME_SECONDS))
+                .contains(&s)
+        ));
+    let promoted: i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ow_dedup_incoming WHERE id=?) OR EXISTS(SELECT 1 FROM ow_dedup_jobs WHERE id=?)")
+        .bind(paused.to_string()).bind(paused.to_string()).fetch_one(&pool).await?;
+    assert_eq!(promoted, 0);
+
+    assert_eq!(
+        restarted.parts(paused).await?[0]["sha256"],
+        Sha256::digest(&archive[..part])
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    for (binding, offset) in [([32; 32], part), ([31; 32], part + 1), ([31; 32], 0)] {
+        assert!(restarted
+            .receive_at(
+                paused,
+                binding,
+                total,
+                Some(offset as u64),
+                Body::from(archive[offset..].to_vec())
+            )
+            .await
+            .is_err());
+        assert_eq!(restarted.parts(paused).await?.len(), 1);
+    }
+    // Lose the connection again after another full part and a short prefix.
+    assert!(restarted
+        .receive_at(
+            paused,
+            [31; 32],
+            total,
+            Some(part as u64),
+            Body::from(archive[part..2 * part + 5].to_vec()),
+        )
+        .await
+        .is_err());
+    restarted.recover_pending(paused).await?;
+    assert_eq!(restarted.progress(paused).await?.bytes, 2 * part as u64);
+    assert_eq!(restarted.parts(paused).await?.len(), 2);
+    let stored = restarted
+        .receive_at(
+            paused,
+            [31; 32],
+            total,
+            Some(2 * part as u64),
+            Body::from(archive[2 * part..].to_vec()),
+        )
+        .await?;
+    assert_eq!(stored.sha256, Some(Sha256::digest(&archive).into()));
+    assert_eq!(
+        store
+            .get(&Path::from(stored.object_key))
+            .await?
+            .bytes()
+            .await?[..],
+        archive
+    );
+    assert!(!restarted.cancel_partial(&admission, paused).await?);
+    restarted.release_stored(paused).await?;
+    assert!(restarted.parts(paused).await?.is_empty());
+
+    let cancelled = uuid::Uuid::new_v4();
+    admission
+        .register(cancelled, total, [37; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    assert!(receiver
+        .receive_at(
+            cancelled,
+            [37; 32],
+            total,
+            Some(0),
+            Body::from(archive[..part].to_vec())
+        )
+        .await
+        .is_err());
+    let active = receiver.hold(cancelled)?;
+    assert!(!receiver.cancel_partial(&admission, cancelled).await?);
+    drop(active);
+    assert_eq!(receiver.parts(cancelled).await?.len(), 1);
+    assert!(receiver.cancel_partial(&admission, cancelled).await?);
+    assert!(receiver.cancel_partial(&admission, cancelled).await?);
+    assert!(receiver.parts(cancelled).await?.is_empty());
+    assert!(admission
+        .register(cancelled, total, [37; 32], &test_spec())
+        .await
+        .is_err());
+    assert!(uploads.is_released(cancelled).await?);
+
+    let expired = uuid::Uuid::new_v4();
+    admission
+        .register(expired, total, [35; 32], &test_spec())
+        .await?;
+    admission.admit_next().await?;
+    assert!(receiver
+        .receive_at(
+            expired,
+            [35; 32],
+            total,
+            Some(0),
+            Body::from(archive[..part].to_vec())
+        )
+        .await
+        .is_err());
+    sqlx::query("UPDATE ow_hot_uploads SET updated_at=CURRENT_TIMESTAMP(6)-INTERVAL ? SECOND WHERE upload_id=?")
+        .bind(RESUME_SECONDS+1).bind(expired.to_string()).execute(&pool).await?;
+    let elapsed = receiver.progress(expired).await?;
+    assert_eq!(elapsed.state, UploadState::Recovering);
+    assert!(elapsed.resume_seconds.is_none());
+    assert!(receiver.pending(0, 20).await?.contains(&expired));
+    let late = receiver
+        .receive_at(
+            expired,
+            [35; 32],
+            total,
+            Some(2 * part as u64),
+            Body::from(archive[2 * part..].to_vec()),
+        )
+        .await;
+    assert!(matches!(late, Err(e) if e.is::<OffsetConflict>()));
+    receiver.recover_pending(expired).await?;
+    assert!(uploads.get(expired).await?.is_none());
+    assert!(receiver.parts(expired).await?.is_empty());
+    admission.release_after_cleanup(expired).await?;
 
     let oversized = uuid::Uuid::new_v4();
     admission
@@ -496,7 +706,6 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         crate::loader::dedup::service::worker::Sources {
             incoming: Some(incoming),
             hot: Some(receiver.clone()),
-            gc: None,
             resource_gate: None,
             resource_leader: true,
         },
@@ -642,7 +851,7 @@ async fn stream_to_s3_records_receipt_and_keeps_incomplete_attempt() -> anyhow::
         .enqueue_with_id(
             &format!("prepared/archive/{bad_upload}"),
             &format!(".ow-incoming/{bad_upload}"),
-            &serde_json::json!({"upload":{"job_id":bad_upload.simple().to_string(),"mod_id":42,"mode":"create"}}),
+            &serde_json::json!({"upload":{"job_id":bad_upload.simple().to_string(),"mod_id":42}}),
             bad_upload,
         )
         .await?;

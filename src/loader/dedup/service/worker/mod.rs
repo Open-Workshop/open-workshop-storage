@@ -1,3 +1,4 @@
+use super::work_progress::{Meter, Phase, Registration};
 use super::*;
 use opentelemetry::{trace::TraceContextExt, Context, KeyValue};
 use tokio_util::sync::CancellationToken;
@@ -36,15 +37,14 @@ fn job_attributes(job: &Job) -> Vec<KeyValue> {
         if job_id.is_some() && job_id == claim_id {
             let target = match job.operation.as_str() {
                 "ingest" if job.object_key == format!("prepared/archive/{}", job.id) => upload
-                    .get("mod_id")
-                    .and_then(|v| v.as_u64())
-                    .filter(|id| *id != 0)
-                    .map(|id| format!("archive/mods/{id}/main.zip")),
+                    .get("target_path")
+                    .and_then(|v| v.as_str())
+                    .map(|path| format!("archive/{path}")),
                 "put_file" if job.object_key == format!("prepared/file/{}", job.id) => {
                     let kind = upload.get("storage_type").and_then(|v| v.as_str());
                     let path = upload.get("target_path").and_then(|v| v.as_str());
                     match (kind, path) {
-                        (Some(kind @ ("resource" | "avatar")), Some(path)) => {
+                        (Some(kind @ ("resource" | "avatar" | "jar")), Some(path)) => {
                             Some(format!("{kind}/{path}"))
                         }
                         _ => None,
@@ -78,11 +78,13 @@ struct Prepared {
 }
 
 struct StagedJob {
+    progress: Option<Registration>,
     job: Job,
     prepared: Prepared,
 }
 
 struct PreparedWhole {
+    logical_bytes: Option<u64>,
     file: File,
     size: u64,
     hash: [u8; 32],
@@ -94,6 +96,7 @@ struct PreparedWhole {
 
 mod batch;
 mod checkpoint;
+mod images;
 mod prepare;
 mod small_uploads;
 
@@ -112,18 +115,10 @@ async fn pause_or_shutdown(delay: Duration, shutdown: &CancellationToken) {
 pub(super) struct Sources {
     pub incoming: Option<Arc<incoming::Incoming>>,
     pub hot: Option<Arc<hot_receive::HotReceiver>>,
-    pub gc: Option<Gc>,
     // The gate blocks claims while the leader recovers or cleans up resources.
     // Its initial false value prevents claims before the first recovery.
     pub resource_gate: Option<Arc<tokio::sync::RwLock<bool>>>,
     pub resource_leader: bool,
-}
-
-pub(super) struct Gc {
-    pub notifier: Arc<super::gc::Notifier>,
-    pub interval: Duration,
-    pub batch_size: u32,
-    pub scan_batch_size: u32,
 }
 
 pub(super) async fn worker_loop(
@@ -138,7 +133,6 @@ pub(super) async fn worker_loop(
     let Sources {
         incoming,
         hot,
-        gc,
         resource_gate,
         resource_leader,
     } = sources;
@@ -147,7 +141,6 @@ pub(super) async fn worker_loop(
     let handles_resources = lane != crate::loader::dedup::queue::WorkerLane::Archives;
     let mut next_cleanup = Instant::now() + Duration::from_secs(settings.cleanup_interval_seconds);
     let mut next_recovery = Instant::now();
-    let mut next_gc = Instant::now();
     let mut pending = Vec::<StagedJob>::new();
     let mut uploads = small_uploads::Uploads::new();
     let upload_memory = Arc::new(tokio::sync::Semaphore::new(
@@ -330,65 +323,15 @@ pub(super) async fn worker_loop(
             }
             pending_bytes = 0;
             pending_manifest_memory = 0;
-            if let Some(gc) = &gc {
-                if Instant::now() >= next_gc && !shutdown.is_cancelled() {
-                    match crate::loader::dedup::commit::collect_unreferenced_pack(
-                        &mut worker,
-                        store.as_ref(),
-                        gc.notifier.as_ref(),
-                        gc.batch_size,
-                    )
-                    .await
-                    {
-                        Ok(crate::loader::dedup::commit::GcOutcome::Progress) => {
-                            // Claim queued work again before processing the next batch.
-                            next_gc = Instant::now();
-                            continue;
-                        }
-                        Ok(
-                            crate::loader::dedup::commit::GcOutcome::Idle
-                            | crate::loader::dedup::commit::GcOutcome::AwaitingS3,
-                        ) => {
-                            match crate::loader::dedup::commit::scan_unreferenced_packs(
-                                &mut worker,
-                                gc.scan_batch_size,
-                            )
-                            .await
-                            {
-                                Ok(true) => {
-                                    next_gc = Instant::now();
-                                    continue;
-                                }
-                                Ok(false) => {}
-                                Err(error) => {
-                                    tracing::warn!(%error, "pack candidate scan deferred")
-                                }
-                            }
-                        }
-                        Ok(crate::loader::dedup::commit::GcOutcome::Deleted) => {
-                            tracing::info!("unreferenced pack deleted");
-                        }
-                        Ok(outcome) => {
-                            tracing::debug!(?outcome, "pack reclamation cycle");
-                        }
-                        Err(error) => tracing::warn!(%error, "pack reclamation deferred"),
+            tokio::select! {
+                completed = uploads.join_next(), if !uploads.is_empty() => {
+                    if let Some(completed) = completed {
+                        small_uploads::finish(&mut worker, &incoming, completed).await?;
                     }
-                    next_gc = Instant::now() + gc.interval;
                 }
-            }
-            if uploads.is_empty() {
-                pause_or_shutdown(Duration::from_secs(settings.worker_idle_seconds), &shutdown)
-                    .await;
-            } else {
-                tokio::select! {
-                    completed = uploads.join_next() => {
-                        if let Some(completed) = completed {
-                            small_uploads::finish(&mut worker, &incoming, completed).await?;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)) => {}
-                    _ = shutdown.cancelled() => {}
-                }
+                _ = worker.wait_for_work() => {}
+                _ = tokio::time::sleep(Duration::from_secs(settings.worker_idle_seconds)) => {}
+                _ = shutdown.cancelled() => {}
             }
             continue;
         };
@@ -401,7 +344,14 @@ pub(super) async fn worker_loop(
         super::observability::claimed(&job.operation);
         crate::shared::telemetry::operation("Storage: process job attempt", job_attributes(&job), async {
         tracing::info!(job_id=%job.id, object_key=%job.object_key, "dedup job started");
-        if matches!(job.operation.as_str(), "ingest" | "replace") {
+        let track = |job: &Job| {
+            let hot = hot.as_ref()?;
+            if !job.attributes["upload"]["build_id"].is_u64() {
+                return None;
+            }
+            Some(hot.work.start(uuid::Uuid::parse_str(&job.id).ok()?, job.attempts))
+        };
+        if job.operation == "ingest" {
             let group = match worker.claim_resume_group(&job).await {
                 Ok(group) => group,
                 Err(error) => {
@@ -421,7 +371,7 @@ pub(super) async fn worker_loop(
                 let mut recovered = Vec::with_capacity(group.len());
                 for member in &group {
                     match checkpoint::load(&settings, member, &lookup_pool).await {
-                        Ok(Some(prepared)) => recovered.push(StagedJob { job: member.clone(), prepared }),
+                        Ok(Some(prepared)) => recovered.push(StagedJob { progress: track(member), job: member.clone(), prepared }),
                         Ok(None) => {
                             for item in &group { worker.defer_claimed(item, "archive checkpoint is missing").await?; }
                             return Ok(());
@@ -438,9 +388,11 @@ pub(super) async fn worker_loop(
                 return Ok(());
             }
         }
+        let progress = track(&job);
+        let meter = progress.as_ref().map(|p| p.meter.clone()).unwrap_or_default();
         let local_hot = if matches!(
             job.operation.as_str(),
-            "ingest" | "replace" | "put_file" | "replace_file"
+            "ingest" | "put_file" | "replace_file"
         ) {
             match (
                 &incoming,
@@ -525,7 +477,7 @@ pub(super) async fn worker_loop(
                         let result = tokio::task::spawn_blocking(move || {
                             let _context = context.attach();
                             let _scope = scope.enter();
-                            prepare_whole(&prep_settings, &prep_job, prep_pool, runtime)
+                            prepare_whole(&prep_settings, &prep_job, prep_pool, runtime, &meter)
                         })
                         .await;
                         if matches!(&result, Ok(Err(_))) {
@@ -540,6 +492,7 @@ pub(super) async fn worker_loop(
                 match prepared {
                     Err(error) => Err(error),
                     Ok(prepared) => {
+                        if let Some(p) = &progress { p.meter.storing(); }
                         if prepared.size <= crate::loader::dedup::whole_transfer::SMALL_UPLOAD_LIMIT {
                             let permits = small_uploads::reservation_bytes(prepared.size)?;
                             let reservation = tokio::select! {
@@ -557,13 +510,14 @@ pub(super) async fn worker_loop(
                             let version = uuid::Uuid::new_v4();
                             match register_version(&mut worker, &job, version, prepared.size, prepared.hash, Some(&prepared.content_type)).await {
                                 Ok(()) => {
-                                    small_uploads::start(&mut uploads, store.clone(), job.clone(), version, prepared, local_hot, reservation);
+                                    small_uploads::start(&mut uploads, store.clone(), job.clone(), version, prepared, local_hot, (reservation, progress));
                                     return Ok(());
                                 }
                                 Err(error) => Err(error),
                             }
                         } else {
                         let PreparedWhole {
+                            logical_bytes,
                             file,
                             size,
                             hash,
@@ -611,7 +565,7 @@ pub(super) async fn worker_loop(
                                     crate::shared::telemetry::operation(
                                         "Storage: publish resource version",
                                         job_attributes(&job),
-                                        publish_version(&mut worker, &job, version),
+                                        publish_version_with_size(&mut worker, &job, version,logical_bytes),
                                     )
                                     .await
                                 }
@@ -717,36 +671,7 @@ pub(super) async fn worker_loop(
             }
             return Ok(());
         }
-        let is_replace = job.operation == "replace";
-        if is_replace {
-            let deferred = flush_staged(
-                &mut worker,
-                store.as_ref(),
-                settings.pack_limit,
-                settings.pack_upload_concurrency,
-                &mut pending,
-            )
-            .await?;
-            pending_bytes = 0;
-            pending_manifest_memory = 0;
-            if deferred {
-                if let (Some(incoming), Some(id)) = (&incoming, local_hot) {
-                    if let Err(error) = incoming.discard_hot_local(id).await {
-                        tracing::warn!(job_id=%job.id, %error, "local hot source cleanup deferred");
-                    }
-                }
-                worker
-                    .defer_claimed(&job, "backend unavailable before replacement")
-                    .await?;
-                pause_or_shutdown(
-                    Duration::from_secs(settings.worker_retry_seconds),
-                    &shutdown,
-                )
-                .await;
-                return Ok(());
-            }
-        }
-        if job.operation != "ingest" && !is_replace {
+        if job.operation != "ingest" {
             anyhow::bail!("unknown job operation");
         }
         let prep_settings = settings.clone();
@@ -767,7 +692,7 @@ pub(super) async fn worker_loop(
                 let result = tokio::task::spawn_blocking(move || {
                     let _context = context.attach();
                     let _scope = scope.enter();
-                    prepare(&prep_settings, &prep_job, prep_pool, runtime)
+                    prepare(&prep_settings, &prep_job, prep_pool, runtime, &meter)
                 })
                 .await;
                 if matches!(&result, Ok(Err(_))) {
@@ -828,9 +753,8 @@ pub(super) async fn worker_loop(
                 pending_bytes = pending_bytes.saturating_add(staged_bytes);
                 pending_manifest_memory = pending_manifest_memory.saturating_add(manifest_memory);
                 Context::current().span().set_attribute(KeyValue::new("ow.storage.job.result", "prepared_for_batch"));
-                pending.push(StagedJob { job, prepared });
-                if is_replace
-                    || pending.len() >= 64
+                pending.push(StagedJob { job, prepared, progress });
+                if pending.len() >= 64
                     || pending_bytes >= settings.pack_limit as u64
                     || pending_manifest_memory >= 16 * 1024 * 1024
                 {

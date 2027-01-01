@@ -5,7 +5,7 @@ use sqlx::{MySqlPool, Row};
 
 #[derive(Clone)]
 pub struct HotUploads {
-    pool: MySqlPool,
+    pub(super) pool: MySqlPool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +42,7 @@ impl HotUploads {
             CONSTRAINT ow_hot_upload_admission FOREIGN KEY(upload_id) REFERENCES ow_hot_admission(upload_id)\
             ) ENGINE=InnoDB")
             .execute(&pool).await?;
+        Self::open_parts(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -124,8 +125,13 @@ impl HotUploads {
         if limit == 0 {
             anyhow::bail!("recovery batch size must be positive");
         }
-        let rows: Vec<String> = sqlx::query_scalar("SELECT CAST(upload_id AS CHAR CHARACTER SET utf8mb4) FROM ow_hot_uploads WHERE state IN ('receiving','completing','deleting') AND TIMESTAMPDIFF(SECOND,updated_at,CURRENT_TIMESTAMP(6))>=? ORDER BY updated_at LIMIT ?")
-            .bind(min_age_seconds).bind(limit).fetch_all(&self.pool).await?;
+        let rows: Vec<String> = sqlx::query_scalar("SELECT CAST(upload_id AS CHAR CHARACTER SET utf8mb4)
+            FROM ow_hot_uploads WHERE state IN ('receiving','completing','deleting')
+            AND TIMESTAMPDIFF(SECOND,updated_at,CURRENT_TIMESTAMP(6))>=?
+            AND (state!='receiving' OR updated_at<=CURRENT_TIMESTAMP(6)-INTERVAL ? SECOND
+                 OR NOT EXISTS (SELECT 1 FROM ow_hot_parts p WHERE p.upload_id=ow_hot_uploads.upload_id))
+            ORDER BY updated_at LIMIT ?")
+            .bind(min_age_seconds).bind(super::hot_resume::RESUME_SECONDS).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|value| Ok(uuid::Uuid::parse_str(&value)?))
             .collect()
@@ -235,6 +241,25 @@ impl HotUploads {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// An editor can discard a partial attempt only. Never let a stale
+    /// cancel request claim an operation that has entered completion.
+    pub(super) async fn claim_partial(&self, attempt: &Attempt) -> anyhow::Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE ow_hot_uploads u
+            JOIN ow_hot_admission a ON a.upload_id=u.upload_id
+            SET u.state='deleting'
+            WHERE u.upload_id=? AND u.attempt_id=? AND u.state='receiving'
+                AND a.state='reserved' AND NOT EXISTS
+                (SELECT 1 FROM ow_dedup_jobs j WHERE j.id=u.upload_id)",
+        )
+        .bind(attempt.upload.to_string())
+        .bind(attempt.attempt.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
     }
 
     /// Only call once the sender is no longer running (or after its lease has

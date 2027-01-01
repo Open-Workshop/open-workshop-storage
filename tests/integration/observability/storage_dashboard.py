@@ -83,7 +83,7 @@ def metric_sample():
         gauge(m, "ow.storage.loader.hot_queue.max_files", [({}, 50)])
         gauge(m, "ow.storage.loader.hot_queue.bytes", [({"state": "waiting"}, 3 * 2**30), ({"state": "reserved"}, 2 * 2**30), ({"state": "stored"}, 4 * 2**30)])
         gauge(m, "ow.storage.loader.hot_queue.max_bytes", [({}, 15 * 2**30)])
-        counter(m, "ow.storage.loader.callbacks", [({"outcome": "success"}, 20), ({"outcome": "error"}, 3)])
+        counter(m, "ow.storage.loader.callbacks", [({"outcome": "success"}, 20), ({"outcome": "pending"}, 8), ({"outcome": "error"}, 3)])
         counter(m, "ow.storage.loader.source.bytes", [({}, 10 * 2**30)])
     m = resource("open-workshop-storage-distributor", "distributor-a")
     gauge(m, "ow.storage.hot_cache.bytes", [({"state": "live"}, 60 * 2**20), ({"state": "pending"}, 10 * 2**20), ({"state": "deleting"}, 5 * 2**20)])
@@ -147,6 +147,7 @@ def main():
         if config["title"] == "Очередь Loader · задания":
             assert next(row["value"] for row in named if row["series"] == "В очереди") == 5, named
         expected = {
+            "Уведомления Manager · за час": {"Итог подтверждён": 40, "Ожидаем перемещения": 16, "Ошибка доставки": 6},
             "Кэш диапазонов · память, МиБ": {"В кэше": 12, "Лимит": 32},
             "Горячий кэш · записи в памяти": {"Диапазоны": 101},
             "Горячий кэш · очередь событий": {"В очереди": 7},

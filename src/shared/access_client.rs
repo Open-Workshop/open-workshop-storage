@@ -219,7 +219,7 @@ impl Injector for TraceHeaders<'_> {
 }
 
 /// Perform one bounded Access request, preserving cookies and trace context.
-async fn post_access_json(
+pub(crate) async fn post_access_json(
     request_headers: &HeaderMap,
     access_service_url: &str,
     timeout_seconds: u64,

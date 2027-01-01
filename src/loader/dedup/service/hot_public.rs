@@ -47,8 +47,24 @@ struct Prepare {
 }
 
 #[derive(Deserialize)]
-struct Abandon {
+struct TransferJob {
     job_id: String,
+}
+
+impl TransferJob {
+    fn authorize(
+        &self,
+        api: &HotPublic,
+        headers: &HeaderMap,
+        operation: &str,
+    ) -> Result<uuid::Uuid, StatusCode> {
+        if !management_authorized(&api.config, headers, operation, &[("job_id", &self.job_id)]) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let id = uuid::Uuid::parse_str(&self.job_id).map_err(|_| StatusCode::BAD_REQUEST)?;
+        crate::shared::telemetry::record_job_id(id.to_string());
+        Ok(id)
+    }
 }
 
 /// Manager calls this only for an expired job while holding its own row lock.
@@ -56,20 +72,12 @@ struct Abandon {
 async fn abandon(
     State(api): State<HotPublic>,
     headers: HeaderMap,
-    axum::Form(data): axum::Form<Abandon>,
+    axum::Form(data): axum::Form<TransferJob>,
 ) -> Response {
-    if !management_authorized(
-        &api.config,
-        &headers,
-        "abandon",
-        &[("job_id", &data.job_id)],
-    ) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(id) = uuid::Uuid::parse_str(&data.job_id) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let id = match data.authorize(&api, &headers, "abandon") {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
     };
-    crate::shared::telemetry::record_job_id(id.to_string());
     match api.admission.retire_abandoned(id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::CONFLICT.into_response(),
@@ -78,6 +86,48 @@ async fn abandon(
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
+}
+
+async fn cancel(
+    State(api): State<HotPublic>,
+    headers: HeaderMap,
+    axum::Form(data): axum::Form<TransferJob>,
+) -> Response {
+    let id = match data.authorize(&api, &headers, "cancel") {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match api.receiver.cancel_partial(&api.admission, id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::CONFLICT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "partial upload cancellation deferred");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+async fn progress(
+    State(api): State<HotPublic>,
+    headers: HeaderMap,
+    axum::Form(data): axum::Form<TransferJob>,
+) -> Response {
+    let id = match data.authorize(&api, &headers, "progress") {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match api.receiver.progress(id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => {
+            tracing::warn!(%error,"reading upload progress failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    offset: Option<u64>,
 }
 
 fn binding(claims: &Claims) -> anyhow::Result<[u8; 32]> {
@@ -105,7 +155,8 @@ fn valid_size(api: &HotPublic, claims: &Claims, size: u64) -> bool {
     size > 0
         && size <= api.max_source_bytes
         && size <= api.max_queue_bytes
-        && (claims.operation != "put_file" || size <= api.max_image_bytes)
+        && (claims.attributes["upload"]["image_conversion"] != "webp"
+            || size <= api.max_image_bytes)
         && api
             .config
             .transfer_max_bytes
@@ -291,6 +342,9 @@ impl HotPublic {
                 {
                     Ok(pending) => {
                         for id in pending {
+                            if self.receiver.active_upload(id) {
+                                continue;
+                            }
                             if let Err(error) = self.receiver.recover_pending(id).await {
                                 tracing::warn!(upload_id=%id, %error, "interrupted hot upload recovery deferred");
                             }
@@ -326,6 +380,17 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
         Some(value) => value,
         None => return StatusCode::LENGTH_REQUIRED.into_response(),
     };
+    let Ok(query) =
+        serde_urlencoded::from_str::<UploadQuery>(request.uri().query().unwrap_or_default())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if size == 0 || (query.offset.is_some() && !claims.attributes["upload"]["build_id"].is_u64()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(size) = size.checked_add(query.offset.unwrap_or_default()) else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     if !valid_size(&api, &claims, size) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -334,6 +399,18 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let spec = spec(&claims);
+    // A non-zero suffix must refer to an existing reservation. Reject a
+    // stale client before allocating space or reading a potentially large body.
+    if let Some(offset) = query.offset.filter(|n| *n > 0) {
+        match api.receiver.progress(claims.id).await {
+            Ok(p)
+                if p.state == super::hot_resume::UploadState::Paused
+                    && p.bytes == offset
+                    && p.total == Some(size) => {}
+            Ok(_) => return StatusCode::CONFLICT.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     let reservation = if spec.attributes.get("reservation_max_bytes").is_some() {
         api.admission
             .shrink_service_reservation(claims.id, size, binding, &spec)
@@ -366,7 +443,7 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
                     vec![KeyValue::new("ow.storage.job.id", id.to_string())],
                     async move {
                         receiver
-                            .receive(id, binding, size, request.into_body())
+                            .receive_at(id, binding, size, query.offset, request.into_body())
                             .await
                     },
                 )
@@ -374,6 +451,9 @@ async fn upload(State(api): State<HotPublic>, request: Request<Body>) -> Respons
             );
             match task.await {
                 Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.is::<super::hot_resume::OffsetConflict>() => {
+                    return StatusCode::CONFLICT.into_response();
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "hot upload failed; attempt retained for recovery");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -446,6 +526,32 @@ async fn websocket(
     }
 }
 
+async fn queue_event(
+    api: &HotPublic,
+    claims: &Claims,
+    status: AdmissionStatus,
+) -> anyhow::Result<serde_json::Value> {
+    if !matches!(status, AdmissionStatus::Reserved) {
+        return Ok(status_json(claims, status));
+    }
+    let id = claims.id;
+    if api.receiver.active_upload(id)
+        || matches!(
+            api.receiver.attempt_state(id).await?.as_deref(),
+            Some("deleting" | "completing")
+        )
+    {
+        return Ok(
+            serde_json::json!({"event":"queue","status":"receiving","job_id":claims.external_id}),
+        );
+    }
+    let mut message = status_json(claims, status);
+    if claims.attributes["upload"]["build_id"].is_u64() {
+        message["parts"] = api.receiver.parts(id).await?.into();
+    }
+    Ok(message)
+}
+
 async fn watch(mut socket: WebSocket, api: HotPublic, claims: Claims, binding: [u8; 32]) {
     let mut ticker =
         tokio::time::interval(std::time::Duration::from_millis(api.notify_interval_ms));
@@ -471,15 +577,12 @@ async fn watch(mut socket: WebSocket, api: HotPublic, claims: Claims, binding: [
                     match job.status.as_str() {
                         "complete" => (serde_json::json!({"event":"complete","job_id":claims.external_id}), true),
                         "failed" => (serde_json::json!({"event":"error","message":"Не удалось обработать файл","job_id":claims.external_id}), true),
-                        _ => (serde_json::json!({"event":"stage","stage":"processing","job_id":claims.external_id}), false),
+                        _ => (serde_json::json!({"event":"stage","stage":super::hot_resume::UploadState::from_job(&job.status),"job_id":claims.external_id}), false),
                     }
                 } else {
                     let terminal = matches!(status, AdmissionStatus::Released);
-                    if matches!(status, AdmissionStatus::Reserved) && api.receiver.attempt_state(claims.id).await.ok().flatten().is_some() {
-                        (serde_json::json!({"event":"queue","status":"receiving","job_id":claims.external_id}), false)
-                    } else {
-                        (status_json(&claims, status), terminal)
-                    }
+                    let Ok(message) = queue_event(&api,&claims,status).await else {break};
+                    (message, terminal)
                 };
                 let message = message.to_string();
                 if message != previous {
@@ -513,6 +616,8 @@ pub(super) fn router(api: HotPublic) -> Router {
             "/healthz",
             get(|| async { Json(serde_json::json!({"status": "ok"})) }),
         )
+        .route("/transfer/progress", post(progress))
+        .route("/transfer/cancel", post(cancel))
         .route("/transfer/abandon", post(abandon));
     browser.merge(manager).with_state(api)
 }

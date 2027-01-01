@@ -53,6 +53,25 @@ location = /transfer/abandon {
     proxy_http_version 1.1;
     proxy_pass http://ow_dedup_loader;
 }
+location = /transfer/cancel {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
+location = /transfer/sizes {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    client_max_body_size 32m;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
+location = /transfer/progress {
+    allow __MANAGER_ADDRESS__;
+    deny all;
+    proxy_http_version 1.1;
+    proxy_pass http://ow_dedup_loader;
+}
 location = /transfer/delete {
     allow __MANAGER_ADDRESS__;
     deny all;

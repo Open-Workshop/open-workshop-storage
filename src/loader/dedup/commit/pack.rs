@@ -64,23 +64,28 @@ pub async fn cleanup_abandoned_packs(
     Ok(removed)
 }
 
-type PendingPacks<'a> = FuturesUnordered<BoxFuture<'a, anyhow::Result<(NewPack, UploadTimings)>>>;
+pub(super) struct PendingPacks<'a> {
+    tasks: FuturesUnordered<BoxFuture<'a, anyhow::Result<(NewPack, UploadTimings)>>>,
+    verified: Box<dyn Fn(&NewPack) + Send + Sync + 'a>,
+}
 
-async fn collect_pack(
-    pool: &sqlx::MySqlPool,
-    intent: uuid::Uuid,
+impl<'a> PendingPacks<'a> {
+    pub(super) fn new(verified: impl Fn(&NewPack) + Send + Sync + 'a) -> Self {
+        Self {
+            tasks: FuturesUnordered::new(),
+            verified: Box::new(verified),
+        }
+    }
+}
+
+fn collect_pack(
+    uploads: &PendingPacks<'_>,
     result: anyhow::Result<(NewPack, UploadTimings)>,
     packs: &mut Vec<NewPack>,
     timings: &mut UploadTimings,
 ) -> anyhow::Result<()> {
     let (pack, item) = result?;
-    crate::loader::dedup::queue::operation_locks::mark_pack_verified(
-        pool,
-        intent,
-        uuid::Uuid::from_bytes(pack.id),
-        pack.verification_method,
-    )
-    .await?;
+    (uploads.verified)(&pack);
     timings.put_ms = timings.put_ms.saturating_add(item.put_ms);
     timings.verify_ms = timings.verify_ms.saturating_add(item.verify_ms);
     packs.push(pack);
@@ -88,15 +93,13 @@ async fn collect_pack(
 }
 
 pub(super) async fn drain_packs(
-    pool: &sqlx::MySqlPool,
-    intent: uuid::Uuid,
     uploads: &mut PendingPacks<'_>,
     packs: &mut Vec<NewPack>,
     timings: &mut UploadTimings,
 ) -> anyhow::Result<()> {
     let mut first_error = None;
-    while let Some(result) = uploads.next().await {
-        if let Err(error) = collect_pack(pool, intent, result, packs, timings).await {
+    while let Some(result) = uploads.tasks.next().await {
+        if let Err(error) = collect_pack(uploads, result, packs, timings) {
             if first_error.is_none() || error.is::<PackOutcomeUnknown>() {
                 first_error = Some(error);
             }
@@ -155,7 +158,7 @@ pub(super) async fn queue_pack<'a>(
     )
     .await?;
     tx.commit().await?;
-    uploads.push(Box::pin(send_registered_pack(
+    uploads.tasks.push(Box::pin(send_registered_pack(
         worker.pool.clone(),
         intent,
         store,
@@ -169,19 +172,15 @@ pub(super) async fn queue_pack<'a>(
         confirm_timeout,
         confirm_interval,
     )));
-    if uploads.len() >= concurrency {
-        let completed = collect_pack(
-            &worker.pool,
-            intent,
-            uploads.next().await.expect("registered upload"),
-            packs,
-            timings,
-        )
-        .await;
+    if uploads.tasks.len() >= concurrency {
+        let Some(result) = uploads.tasks.next().await else {
+            anyhow::bail!("missing registered upload");
+        };
+        let completed = collect_pack(uploads, result, packs, timings);
         if let Err(error) = completed {
             // Let already-started PUTs resolve and record their outcomes.
             // Dropping them here would turn known outcomes into ambiguous ones.
-            if let Err(other) = drain_packs(&worker.pool, intent, uploads, packs, timings).await {
+            if let Err(other) = drain_packs(uploads, packs, timings).await {
                 tracing::warn!(%other, "another in-flight pack also failed");
                 if other.is::<PackOutcomeUnknown>() {
                     return Err(other);
@@ -249,7 +248,18 @@ async fn send_registered_pack(
         confirm_interval,
     )
     .await;
-    if put_retries_disabled && result.as_ref().is_err_and(|e| e.is::<PackNotSent>()) {
+    // A sibling in FuturesUnordered may be holding the last pool connection.
+    // Finish all DB work inside the future so polling never stops while we
+    // wait for a connection that only another pending pack can release.
+    if let Ok((pack, _)) = &result {
+        crate::loader::dedup::queue::operation_locks::mark_pack_verified(
+            &pool,
+            intent,
+            pack_id,
+            pack.verification_method,
+        )
+        .await?;
+    } else if put_retries_disabled && result.as_ref().is_err_and(|e| e.is::<PackNotSent>()) {
         crate::loader::dedup::queue::operation_locks::mark_pack_unsent(&pool, intent, pack_id)
             .await?;
     } else if result.as_ref().is_err_and(|e| e.is::<PackNotSent>()) {
@@ -644,13 +654,6 @@ pub(super) async fn resume_packs(
                     metrics.s3_put_retries_disabled,
                     metrics.s3_confirm_timeout,
                     metrics.s3_confirm_interval,
-                )
-                .await?;
-                crate::loader::dedup::queue::operation_locks::mark_pack_verified(
-                    &worker.pool,
-                    intent,
-                    id,
-                    pack.verification_method,
                 )
                 .await?;
                 result.push(pack);

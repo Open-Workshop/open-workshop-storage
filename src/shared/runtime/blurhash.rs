@@ -1,7 +1,7 @@
 use super::*;
 
 impl AppState {
-    pub async fn read_local_blurhash_cache(&self, cache_key: &str) -> Option<(String, u32, u32)> {
+    pub async fn read_local_blurhash_cache(&self, cache_key: &str) -> Option<CoverMetadata> {
         let Some(cache) = &self.blurhash_cache else {
             return None;
         };
@@ -28,7 +28,7 @@ impl AppState {
         ]
     }
 
-    pub async fn write_local_blurhash_cache(&self, cache_key: &str, data: (String, u32, u32)) {
+    pub async fn write_local_blurhash_cache(&self, cache_key: &str, data: CoverMetadata) {
         let Some(cache) = &self.blurhash_cache else {
             return;
         };

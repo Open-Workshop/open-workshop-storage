@@ -1,6 +1,55 @@
-//! Background pack reclamation uses the archive workers and yields to jobs.
+//! One collector shares the archive supervisor lock, never the upload worker loop.
 use super::*;
 use crate::loader::dedup::commit::{ChunkDeletionNotice, ChunkDeletionNotifier};
+
+use crate::loader::dedup::commit::{collect_unreferenced_pack, scan_unreferenced_packs, GcOutcome};
+use tokio_util::sync::CancellationToken;
+
+// Keep the supervisor alive until the collector finishes its current durable
+// step. Pack reservations, reader pins and the per-pack lock remain in force.
+pub(super) async fn run(
+    mut worker: Worker,
+    store: Arc<dyn ObjectStore>,
+    notifier: &dyn ChunkDeletionNotifier,
+    settings: &Settings,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<()> {
+    while !shutdown.is_cancelled() {
+        let result =
+            collect_unreferenced_pack(&mut worker, store.as_ref(), notifier, settings.batch_size)
+                .await;
+        let more = match result {
+            Ok(GcOutcome::Progress) => true,
+            Ok(GcOutcome::Idle | GcOutcome::AwaitingS3) if !shutdown.is_cancelled() => {
+                match scan_unreferenced_packs(&mut worker, settings.scan_batch_size).await {
+                    Ok(more) => more,
+                    Err(error) => {
+                        tracing::warn!(%error, "pack candidate scan deferred");
+                        false
+                    }
+                }
+            }
+            Ok(GcOutcome::Deleted) => {
+                tracing::info!("unreferenced pack deleted");
+                false
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, "pack reclamation deferred");
+                false
+            }
+        };
+        if more {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(settings.interval) => {},
+                _ = shutdown.cancelled() => {},
+            }
+        }
+    }
+    worker.shutdown().await
+}
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/loader/gc_nats.rs"]

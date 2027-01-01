@@ -321,3 +321,288 @@ class ParallelArchives(unittest.TestCase):
                 if objects:
                     s3.delete_objects(Bucket=os.environ["GARAGE_DEFAULT_BUCKET"], Delete={"Objects": objects})
             db.close()
+
+
+@unittest.skipUnless(os.getenv("OW_LOADER_GC_RACE") == "1", "requires isolated MySQL, Garage and NATS")
+class ReclaimedCheckpoint(unittest.TestCase):
+    """Hold only a new chunk, so GC can reclaim the omitted shared one."""
+
+    def sql(self, stmt, *args):
+        with self.db.cursor() as cur:
+            cur.execute(stmt, args)
+            return cur.fetchall()
+
+    def wait_for(self, condition, message):
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            self.assertIsNone(self.loader.poll(), "Loader exited")
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(message)
+
+    def launch(self, argv, **kwargs):
+        process = subprocess.Popen(argv, **kwargs)
+
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+        self.addCleanup(stop)
+        return process
+
+    def setUp(self):
+        import asyncio
+        import nats
+        from urllib.parse import urlsplit, unquote
+
+        env = os.environ
+        db_name = env["OW_DEDUP_TEST_DATABASE_NAME"]
+        db_url = env["OW_DEDUP_TEST_DATABASE_URL"]
+        parsed = urlsplit(db_url)
+        self.assertEqual(parsed.hostname, "127.0.0.1")
+        self.assertEqual(parsed.path, "/" + db_name)
+        self.assertRegex(db_name, r"^ow_dedup_[a-zA-Z0-9_]+_test$")
+        self.db = pymysql.connect(
+            host=parsed.hostname,
+            port=parsed.port or 3306,
+            user=unquote(parsed.username),
+            password=unquote(parsed.password or ""),
+            database=db_name,
+            autocommit=True,
+        )
+        self.addCleanup(self.db.close)
+        self.assertFalse(self.sql("SHOW TABLES"), "use an empty test database")
+        self.bucket = env["OW_CHURN_BUCKET"]
+        self.assertTrue(self.bucket.startswith("ow-churn-test-"))
+        self.assertIn(env["AWS_ENDPOINT_URL"], ("http://127.0.0.1:3900", "http://127.0.0.1:13900"))
+        self.s3 = boto3.client(
+            "s3", endpoint_url=env["AWS_ENDPOINT_URL"], region_name=env["AWS_DEFAULT_REGION"]
+        )
+        self.assertEqual(self.s3.list_objects_v2(Bucket=self.bucket)["KeyCount"], 0)
+
+        temp = tempfile.TemporaryDirectory(prefix="ow-gc-race-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        for directory in ("source", "staging", "state", "run"):
+            (root / directory).mkdir(mode=0o700)
+        self.source = root / "source"
+        self.sock = str(root / "run" / "loader.sock")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        broker = self.launch(
+            [
+                env["OW_DEDUP_TEST_NATS_BINARY"],
+                "-a",
+                "127.0.0.1",
+                "-p",
+                str(port),
+                "-js",
+                "-sd",
+                str(root / "nats"),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        url = f"nats://127.0.0.1:{port}"
+
+        async def create_stream():
+            for _ in range(150):
+                self.assertIsNone(broker.poll(), "NATS exited")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except OSError:
+                    await asyncio.sleep(0.05)
+            else:
+                self.fail("NATS startup timed out")
+            nc = await nats.connect(url, connect_timeout=2, max_reconnect_attempts=1)
+            try:
+                await nc.jetstream().add_stream(name="OW_CHURN", subjects=["ow.test.gc"])
+            finally:
+                await nc.close()
+
+        asyncio.run(create_stream())
+
+        config = env.copy()
+        for name in ("common", "dedup-loader", "hot-queue"):
+            template = Path(__file__).resolve().parents[4] / "config" / (name + ".env.example")
+            for line in template.read_text(encoding="utf-8-sig").splitlines():
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    config[key] = value
+        config.update(MAIN_DIR=str(root / "state"), RUST_LOG="warn", TRANSFER_JWT_TTL_SECONDS="900")
+        opts = dict(
+            SOCKET=self.sock,
+            SOURCE_ROOT=self.source,
+            FILE_SOURCE_ROOT=self.source,
+            STAGING_ROOT=root / "staging",
+            DATABASE_URL=db_url,
+            DATABASE_NAME=db_name,
+            S3_ENDPOINT=env["AWS_ENDPOINT_URL"],
+            S3_BUCKET=self.bucket,
+            S3_REGION=env["AWS_DEFAULT_REGION"],
+            S3_ACCESS_KEY=env["AWS_ACCESS_KEY_ID"],
+            S3_SECRET_KEY=env["AWS_SECRET_ACCESS_KEY"],
+            DISK_RESERVE_BYTES=0,
+            STAGING_LIMIT_BYTES=67108864,
+            STAGING_TOTAL_BYTES=134217728,
+            PACK_BYTES=1048576,
+            ARCHIVE_WORKERS=4,
+            RESOURCE_WORKERS=1,
+            DB_MAX_CONNECTIONS=18,
+            PACK_UPLOAD_CONCURRENCY=4,
+            PACK_UPLOAD_MEMORY_BYTES=16777216,
+            WORKER_RETRY_SECONDS=1,
+            WORKER_IDLE_SECONDS=1,
+            PACK_CONFIRM_INTERVAL_SECONDS=1,
+            GC_ENABLED=1,
+            GC_MANIFEST_READERS_PROTECTED=1,
+            GC_BUCKET_UNVERSIONED=1,
+            GC_NATS_URL=url,
+            GC_NATS_STREAM="OW_CHURN",
+            GC_NATS_SUBJECT="ow.test.gc",
+            GC_INTERVAL_SECONDS=1,
+        )
+        config.update({"OW_DEDUP_" + key: str(value) for key, value in opts.items()})
+        self.config = config
+        self.start_loader()
+
+    def start_loader(self):
+        self.loader = self.launch([os.environ["OW_E2E_LOADER_BIN"], "--dedup"], env=self.config)
+
+        def listening():
+            with socket.socket(socket.AF_UNIX) as probe:
+                return probe.connect_ex(self.sock) == 0
+
+        self.wait_for(listening, "Loader socket missing")
+        self.sql("UPDATE ow_dedup_control SET disk_paused=FALSE,updated_at=CURRENT_TIMESTAMP(6) WHERE id=1")
+
+    def submit(self, name, delete=False):
+        request_id = str(uuid.uuid4())
+        body = {"request_id": request_id, "object_key": "overlap/" + name}
+        if not delete:
+            body["source"] = name + ".zip"
+        reply = migrate_catalog.loader_request(self.sock, "POST", "/jobs/delete" if delete else "/jobs", body)
+        self.assertEqual(reply["id"], request_id)
+        return request_id
+
+    def test_reclaimed_frame_and_source_identity(self):
+        import hashlib
+        import zstandard
+
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                old, new = "old" + str(changed), "new" + str(changed)
+                shared, unique = os.urandom(16384), os.urandom(16384)
+                shared_id = hashlib.sha256(shared).digest()
+                gate = hashlib.sha256(unique).digest()
+
+                def archive(name, files):
+                    with zipfile.ZipFile(self.source / (name + ".zip"), "w") as archive_file:
+                        for index, data in enumerate(files):
+                            archive_file.writestr(str(index), data)
+
+                archive(old, [shared, os.urandom(16384)])
+                archive(new, [shared, unique, shared])
+                source = self.source / (new + ".zip")
+                original = source.read_bytes()
+                first = self.submit(old)
+
+                def state(job):
+                    return self.sql("SELECT status,error FROM ow_dedup_jobs WHERE id=%s", job)[0]
+
+                self.wait_for(lambda: state(first)[0] == "complete", "first archive did not commit")
+                intent = uuid.uuid4().bytes
+                self.sql("INSERT INTO ow_dedup_operation_intents(id,phase) VALUES (%s,'reserved')", intent)
+                try:
+                    self.sql(
+                        "INSERT INTO ow_dedup_operation_resources(kind,resource,intent_id) "
+                        "VALUES ('chunk',%s,%s)",
+                        gate,
+                        intent,
+                    )
+                    job = self.submit(new)
+                    self.wait_for(
+                        lambda: self.sql(
+                            "SELECT c.digest FROM ow_dedup_prepared_chunks c JOIN ow_dedup_retry_schedule r "
+                            "ON r.job_id=c.job_id WHERE c.job_id=%s AND c.digest=%s",
+                            job,
+                            gate,
+                        ),
+                        "new job did not postpone its checkpoint",
+                    )
+                    self.assertFalse(
+                        self.sql(
+                            "SELECT digest FROM ow_dedup_prepared_chunks " "WHERE job_id=%s AND digest=%s",
+                            job,
+                            shared_id,
+                        )
+                    )
+                    deletion = self.submit(old, delete=True)
+                    self.wait_for(
+                        lambda: not self.sql("SELECT digest FROM ow_dedup_chunks WHERE digest=%s", shared_id),
+                        "GC did not reclaim shared frame",
+                    )
+                    self.assertEqual(state(deletion)[0], "complete")
+                    if changed:
+                        replacement = os.urandom(len(shared))
+                        archive(new, [replacement, unique, replacement])
+                        self.assertEqual(source.stat().st_size, len(original))
+                finally:
+                    self.sql("DELETE FROM ow_dedup_operation_intents WHERE id=%s", intent)
+                self.wait_for(lambda: state(job)[0] in ("complete", "failed"), "no final result")
+                self.assertFalse(
+                    self.sql("SELECT job_id FROM ow_dedup_prepared_archives WHERE job_id=%s", job)
+                )
+                self.assertFalse(self.sql("SELECT job_id FROM ow_dedup_operation_jobs WHERE job_id=%s", job))
+                if changed:
+                    self.assertEqual(state(job)[0], "failed")
+                    self.assertIn("source changed", state(job)[1])
+                    self.assertFalse(
+                        self.sql(
+                            "SELECT object_key FROM ow_dedup_archives WHERE object_key=%s",
+                            ("overlap/" + new).encode(),
+                        )
+                    )
+                    self.assertFalse(
+                        self.sql(
+                            "SELECT digest FROM ow_dedup_chunks WHERE digest IN (%s,%s)", shared_id, gate
+                        )
+                    )
+                    # The expected identity survives a process restart and a
+                    # manual retry. Reinstating the exact original must work.
+                    self.loader.terminate()
+                    self.loader.wait(timeout=15)
+                    self.start_loader()
+                    for restore in (False, True):
+                        if restore:
+                            source.write_bytes(original)
+                        reply = migrate_catalog.loader_request(self.sock, "POST", "/jobs/" + job + "/retry")
+                        self.assertEqual(reply["id"], job)
+                        self.wait_for(lambda: state(job)[0] in ("complete", "failed"), "no retry result")
+                        if not restore:
+                            self.assertEqual(state(job)[0], "failed")
+                            self.assertIn("source changed", state(job)[1])
+                self.assertEqual(state(job), ("complete", None))
+                self.assertFalse(self.sql("SELECT job_id FROM ow_dedup_restage_sources WHERE job_id=%s", job))
+                for digest, expected in ((shared_id, shared), (gate, unique)):
+                    rows = self.sql(
+                        "SELECT c.reference_count,p.s3_key,c.pack_offset,c.stored_bytes "
+                        "FROM ow_dedup_chunks c JOIN ow_dedup_packs p ON p.id=c.pack_id "
+                        "WHERE c.digest=%s AND p.state='committed'",
+                        digest,
+                    )
+                    self.assertEqual(len(rows), 1)
+                    count, key, offset, size = rows[0]
+                    self.assertEqual(count, 1, "duplicates within one archive must count once")
+                    pack = self.s3.get_object(Bucket=self.bucket, Key=key.decode())["Body"].read()
+                    self.assertEqual(
+                        zstandard.ZstdDecompressor().decompress(pack[offset : offset + size]), expected
+                    )

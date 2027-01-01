@@ -1,11 +1,12 @@
 //! Coordinate only currently running calculations for the same cache key.
 
+use crate::distributor::blurhash_cache::CoverMetadata;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
 
-type Value = (String, u32, u32);
+type Value = CoverMetadata;
 type Calculation = tokio::sync::Mutex<Option<Value>>;
 
 #[derive(Default)]

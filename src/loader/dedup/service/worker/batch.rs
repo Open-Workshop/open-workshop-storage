@@ -1,4 +1,5 @@
 use super::*;
+use crate::loader::dedup::commit::{ReclaimedChunk, ReservationBusy};
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 
 pub(super) fn manifest_memory_estimate(manifest: &ArchiveManifest) -> usize {
@@ -27,6 +28,16 @@ pub(super) async fn flush_staged(
 ) -> anyhow::Result<bool> {
     if pending.is_empty() {
         return Ok(false);
+    }
+    for item in pending.iter_mut() {
+        if let Some(p) = &item.progress {
+            item.prepared.metrics.writes = p.meter.writes.clone();
+            p.meter.report(
+                Phase::Preparing,
+                None,
+                Some(item.prepared.manifest.files.len() as u64),
+            );
+        }
     }
     let attributes = vec![
         KeyValue::new("ow.storage.batch.jobs", pending.len() as i64),
@@ -81,7 +92,7 @@ pub(super) async fn flush_staged(
             pending.clear();
             Ok(false)
         }
-        Err(err) if err.is::<crate::loader::dedup::commit::ReservationBusy>() && pending.len() > 1 => {
+        Err(err) if (err.is::<ReservationBusy>() || err.is::<ReclaimedChunk>()) && pending.len() > 1 => {
             // A group which already owns an intent must remain intact. If the
             // reservation was never acquired, isolate conflicts so one shared
             // chunk does not delay unrelated archives in the same batch.
@@ -104,6 +115,18 @@ pub(super) async fn flush_staged(
                 delayed |= Box::pin(flush_staged(worker, store, pack_limit, concurrency, &mut one)).await?;
             }
             Ok(delayed)
+        }
+        Err(err) if err.is::<ReclaimedChunk>() && pending[0].prepared.metrics.lookup.existing_chunks > 0 => {
+            let item = &mut pending[0];
+            if checkpoint::invalidate_reclaimed(worker, item).await? {
+                tracing::info!(job_id=%item.job.id, "repreparing archive after concurrent pack reclamation");
+                worker.defer_claimed(&item.job, &err.to_string()).await?;
+            } else {
+                // A retained intent may still require S3 reconciliation.
+                worker.defer_claimed_for(&item.job, &err.to_string(), item.prepared.metrics.s3_confirm_interval.as_secs()).await?;
+            }
+            pending.clear();
+            Ok(false)
         }
         Err(err) if err.is::<crate::loader::dedup::commit::PackOutcomeUnknown>()
             || err.is::<crate::loader::dedup::commit::ReservationBusy>() => {
@@ -132,41 +155,15 @@ pub(super) async fn flush_staged(
             // archives. Retry individually to isolate the offending job.
             tracing::warn!(error=%err, jobs=pending.len(), "dedup batch falling back to individual jobs");
             let mut deferred = false;
-            for mut item in pending.drain(..) {
+            for item in pending.drain(..) {
                 if deferred {
                     worker
                         .defer_claimed(&item.job, "backend unavailable after batch fallback")
                         .await?;
                     continue;
                 }
-                let result = crate::shared::telemetry::operation("Storage: retry archive commit", job_attributes(&item.job), async {
-                    let result = commit_archive(
-                    worker,
-                    store,
-                    &item.job,
-                    &item.prepared.manifest,
-                    item.prepared.source_sha,
-                    item.prepared.source_bytes,
-                    &mut item.prepared.spool,
-                    pack_limit,
-                    concurrency,
-                    &item.prepared.metrics,
-                )
-                    .await;
-                    if let Err(error) = &result {
-                        tracing::warn!(job_id=%item.job.id, %error, "individual archive commit failed");
-                    }
-                    result
-                }).with_context(Context::new()).await;
-                if let Err(error) = result {
-                    let detail = format!("{error:#}");
-                    if is_backend_failure(&error) || detail.contains("disk reserve reached") {
-                        worker.defer_claimed(&item.job, &detail).await?;
-                        deferred = true;
-                    } else {
-                        worker.finish_claimed(&item.job, Some(&detail)).await?;
-                    }
-                }
+                let mut one = vec![item];
+                deferred = Box::pin(flush_staged(worker, store, pack_limit, concurrency, &mut one)).await?;
             }
             Ok(deferred)
         }

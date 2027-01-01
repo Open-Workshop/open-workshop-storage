@@ -26,7 +26,6 @@ mod reservation;
 mod single;
 
 pub use batch::commit_batch;
-use delete::decrement_manifest_refs;
 pub use delete::{commit_delete, delete_archive_metadata};
 pub use gc::{
     collect_unreferenced_pack, scan_unreferenced_packs, ChunkDeletionNotice, ChunkDeletionNotifier,
@@ -37,10 +36,22 @@ pub use pack::cleanup_abandoned_packs;
 #[cfg(test)]
 use pack::upload_registered_pack;
 pub(crate) use pack::PackOutcomeUnknown;
-use pack::{drain_packs, queue_pack, resume_packs};
+use pack::{drain_packs, queue_pack, resume_packs, PendingPacks};
 pub(crate) use reconcile::reconcile_interrupted_intents;
 pub(crate) use reservation::{AttemptSuperseded, ReservationBusy};
 pub use single::commit_archive;
+
+/// An optimistic lookup skipped a frame which disappeared before reservation.
+/// Only raised during preflight, before any new S3 write.
+#[derive(Debug, thiserror::Error)]
+#[error("previously available chunk reclaimed before archive reservation")]
+pub(crate) struct ReclaimedChunk;
+
+fn check_staged_chunk(spool: &Staging, id: &ChunkId, plain: u32) -> anyhow::Result<()> {
+    let staged = spool.chunks().get(id).ok_or(ReclaimedChunk)?;
+    anyhow::ensure!(staged.plain_bytes == plain, "staged chunk size mismatch");
+    Ok(())
+}
 
 pub(crate) fn encode_manifest_bounded(
     manifest: &ArchiveManifest,
@@ -88,9 +99,39 @@ struct NewPack {
     verification_method: &'static str,
 }
 
+/// Per-archive compressed bytes after the final deduplication lookup. Only
+/// verified packs contribute. A restored checkpoint seeds the initial count.
+#[derive(Clone, Debug, Default)]
+pub struct WriteProgress(std::sync::Arc<std::sync::Mutex<Option<WriteBytes>>>);
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriteBytes {
+    pub verified: u64,
+    pub total: u64,
+}
+
+impl WriteProgress {
+    pub(crate) fn begin(&self, verified: u64, remaining: u64) {
+        let total = verified + remaining;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            (total > 0).then_some(WriteBytes { verified, total });
+    }
+
+    pub(crate) fn confirm(&self, bytes: u64) {
+        if let Some(count) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            count.verified += bytes;
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<WriteBytes> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Counters measured while preparing the original; no source re-read required.
 #[derive(Clone, Debug)]
 pub struct IngestMetrics {
+    pub writes: WriteProgress,
     pub hash_ms: u64,
     pub prepare_ms: u64,
     pub source_read_bytes: u64,
@@ -125,6 +166,7 @@ impl IngestMetrics {
         }
         Ok(Self {
             hash_ms: 0,
+            writes: WriteProgress::default(),
             prepare_ms: 0,
             source_read_bytes: 0,
             source_read_calls: 0,

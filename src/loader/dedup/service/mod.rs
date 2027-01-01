@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 
 use crate::{
-    loader::dedup::archive::{prepare_archive, ArchiveLimits},
+    loader::dedup::archive::{prepare_archive_with_progress, ArchiveLimits},
     loader::dedup::commit::{
         cleanup_abandoned_packs, commit_archive, commit_archive_move, commit_batch, commit_delete,
         reconcile_interrupted_intents, BatchItem, IngestMetrics,
@@ -34,7 +34,9 @@ use crate::{
     loader::dedup::experimental::{ArchiveManifest, ChunkParams},
     loader::dedup::queue::{Job, Queue, StoragePaused, Worker},
     loader::dedup::staging::{BufferedStaging, Staging, StagingBudget},
-    loader::dedup::whole::{commit_file_move, delete_file, publish_version, register_version},
+    loader::dedup::whole::{
+        commit_file_move, delete_file, publish_version_with_size, register_version,
+    },
     loader::dedup::whole_transfer::{cleanup_abandoned_files, recover_multiparts, upload_verified},
 };
 
@@ -43,14 +45,17 @@ mod callback;
 mod gc;
 pub mod hot_admission;
 mod hot_multipart;
+mod hot_parts;
 mod hot_public;
 pub mod hot_queue_config;
 pub mod hot_receive;
+mod hot_resume;
 pub mod hot_uploads;
 mod incoming;
 mod observability;
 mod public_upload;
 mod settings;
+mod work_progress;
 mod worker;
 
 pub use settings::Settings;
@@ -105,9 +110,18 @@ pub async fn run(
     settings: Settings,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let gc_settings = gc::Settings::from_env()?;
-    let gc_notifier = match &gc_settings {
-        Some(settings) => Some(Arc::new(settings.connect().await?)),
+    let collector = match gc::Settings::from_env()? {
+        Some(gc) => {
+            // Supervisors, children, the collector and at least one free
+            // connection for short-lived transactions.
+            anyhow::ensure!(
+                settings.db_max_connections as usize
+                    >= settings.archive_workers + settings.resource_workers + 4,
+                "OW_DEDUP_DB_MAX_CONNECTIONS must leave a connection for the GC worker"
+            );
+            let notifier = gc.connect().await?;
+            Some((gc, notifier))
+        }
         None => None,
     };
     let tasks = tokio_util::task::TaskTracker::new();
@@ -264,6 +278,10 @@ pub async fn run(
     for _ in 0..settings.archive_workers {
         archive_children.push(queue.archive_child(&mut worker).await?);
     }
+    let gc_worker = match collector {
+        Some((gc, notifier)) => Some((queue.archive_child(&mut worker).await?, gc, notifier)),
+        None => None,
+    };
     let mut resource_children = Vec::with_capacity(settings.resource_workers);
     for _ in 0..settings.resource_workers {
         resource_children.push(queue.resource_child(&mut resource_worker).await?);
@@ -417,7 +435,6 @@ pub async fn run(
                 worker::Sources {
                     incoming: incoming.clone(),
                     hot: hot.clone(),
-                    gc: None,
                     resource_gate: Some(resource_gate.clone()),
                     resource_leader: index == 0,
                 },
@@ -441,14 +458,6 @@ pub async fn run(
                 worker::Sources {
                     incoming: incoming.clone(),
                     hot: hot.clone(),
-                    gc: gc_settings.as_ref().zip(gc_notifier.as_ref()).map(
-                        |(settings, notifier)| worker::Gc {
-                            notifier: notifier.clone(),
-                            interval: settings.interval,
-                            batch_size: settings.batch_size,
-                            scan_batch_size: settings.scan_batch_size,
-                        },
-                    ),
                     resource_gate: None,
                     resource_leader: false,
                 },
@@ -456,7 +465,17 @@ pub async fn run(
             )
         })
         .collect();
-    let worker = worker.supervise(futures_util::future::try_join_all(archive_futures));
+    let collect = async {
+        if let Some((child, gc, notifier)) = gc_worker {
+            gc::run(child, archive_store, &notifier, &gc, &shutdown).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let worker = worker.supervise(async {
+        let (finished, ()) =
+            tokio::try_join!(futures_util::future::try_join_all(archive_futures), collect)?;
+        Ok(finished)
+    });
     let notify_shutdown = shutdown.clone();
     let notify = async move {
         match callbacks {

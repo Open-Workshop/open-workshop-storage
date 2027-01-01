@@ -13,6 +13,9 @@ mod move_file;
 pub use move_file::commit_file_move;
 
 fn validate_write_job(job: &Job) -> anyhow::Result<()> {
+    if job.operation == "replace_file" && job.object_key.starts_with("jar/") {
+        anyhow::bail!("JAR destinations must be new");
+    }
     if job.status != "running" || !matches!(job.operation.as_str(), "put_file" | "replace_file") {
         anyhow::bail!("expected a running whole-file write job");
     }
@@ -257,17 +260,27 @@ async fn finish_job(tx: &mut Transaction<'_, MySql>, job: &Job) -> anyhow::Resul
 
 /// Atomically publish a verified version and complete its queued operation.
 pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> anyhow::Result<()> {
+    publish_version_with_size(worker, job, id, None).await
+}
+
+pub(crate) async fn publish_version_with_size(
+    worker: &mut Worker,
+    job: &Job,
+    id: uuid::Uuid,
+    logical_bytes: Option<u64>,
+) -> anyhow::Result<()> {
     validate_write_job(job)?;
     worker.assert_lock().await?;
     let mut tx = worker.connection.begin().await?;
     let result: anyhow::Result<()> = async {
-        let version = sqlx::query("SELECT CAST(job_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS job_id,CAST(state AS CHAR) AS state,verified_at IS NOT NULL AS verified,size_bytes FROM ow_dedup_file_versions WHERE id=? FOR UPDATE")
+        let version = sqlx::query("SELECT CAST(job_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS job_id,CAST(state AS CHAR) AS state,verified_at IS NOT NULL AS verified,size_bytes,LOWER(HEX(sha256)) AS content_hash FROM ow_dedup_file_versions WHERE id=? FOR UPDATE")
             .bind(id.as_bytes().to_vec()).fetch_optional(&mut *tx).await?
             .ok_or_else(|| anyhow::anyhow!("unknown file version"))?;
         let owner: String = version.try_get("job_id")?;
         let state: String = version.try_get("state")?;
         let verified: i8 = version.try_get("verified")?;
         let size_bytes: u64 = version.try_get("size_bytes")?;
+        let content_hash=version.try_get::<String,_>("content_hash")?;
         if owner != job.id || state != "pending" || verified == 0 { anyhow::bail!("file version is not verified for this job"); }
         let uploads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_file_uploads WHERE version_id=?")
             .bind(id.as_bytes().to_vec()).fetch_one(&mut *tx).await?;
@@ -296,7 +309,7 @@ pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> 
         crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
             "version": 1, "kind": "file", "operation": job.operation,
             "object_key": job.object_key, "size_bytes": size_bytes,
-            "object_version": id.to_string()
+            "logical_bytes":logical_bytes, "content_hash":content_hash,"object_version": id.to_string()
         })).await?;
         finish_job(&mut tx, job).await?;
         Ok(())
@@ -304,6 +317,7 @@ pub async fn publish_version(worker: &mut Worker, job: &Job, id: uuid::Uuid) -> 
     match result {
         Ok(()) => {
             tx.commit().await?;
+            worker.wake_callbacks();
             Ok(())
         }
         Err(error) => {

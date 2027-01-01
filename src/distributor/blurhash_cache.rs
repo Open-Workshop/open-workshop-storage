@@ -1,4 +1,4 @@
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub fn build_blurhash_cache_key(
@@ -27,20 +27,27 @@ pub fn build_blurhash_cache_key(
     result
 }
 
-pub fn encode_blurhash_cache_value(blurhash: &str, width: u32, height: u32) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert("blurhash".to_string(), Value::String(blurhash.to_string()));
-    map.insert("width".to_string(), Value::from(width));
-    map.insert("height".to_string(), Value::from(height));
-    map
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CoverMetadata {
+    pub blurhash: String,
+    pub width: u32,
+    pub height: u32,
+    pub animated: bool,
 }
 
-pub fn decode_blurhash_cache_value(data: &Map<String, Value>) -> Option<(String, u32, u32)> {
-    let blurhash = data.get("blurhash")?.as_str()?.to_string();
-    if blurhash.is_empty() {
-        return None;
+impl CoverMetadata {
+    pub fn to_cache(&self) -> Value {
+        serde_json::json!({
+            "blurhash": self.blurhash,
+            "width": self.width,
+            "height": self.height,
+            "animated": self.animated,
+        })
     }
-    let width = data.get("width")?.as_u64()? as u32;
-    let height = data.get("height")?.as_u64()? as u32;
-    Some((blurhash, width, height))
+
+    pub fn from_cache(data: Value) -> Option<Self> {
+        // Old entries lack the animation flag. Recompute on demand using the same key.
+        let result: Self = serde_json::from_value(data).ok()?;
+        (!result.blurhash.is_empty() && result.width > 0 && result.height > 0).then_some(result)
+    }
 }

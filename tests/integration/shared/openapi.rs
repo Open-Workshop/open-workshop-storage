@@ -82,6 +82,9 @@ async fn loader_swagger_ui_and_openapi_are_exposed() {
     assert!(paths.contains_key("/transfer/move"));
     assert!(paths.contains_key("/transfer/delete"));
     assert!(paths.contains_key("/transfer/abandon"));
+    assert!(paths.contains_key("/transfer/cancel"));
+    assert!(paths.contains_key("/transfer/progress"));
+    assert!(paths.contains_key("/transfer/sizes"));
     assert!(paths.contains_key("/transfer/ws/{job_id}"));
     assert_eq!(openapi["servers"][0]["url"], "./");
 }

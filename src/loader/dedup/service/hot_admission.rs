@@ -256,6 +256,16 @@ impl HotAdmission {
     /// when the client never registered. A live attempt or a queued job is
     /// never cancelled by Manager's stale-job cleanup.
     pub async fn retire_abandoned(&self, id: uuid::Uuid) -> anyhow::Result<bool> {
+        self.retire_inactive(id, self.ticket_ttl_seconds).await
+    }
+
+    /// An explicit user cancellation can release a fresh reservation, but
+    /// only after any temporary parts have been cleaned up and verified.
+    pub(super) async fn retire_cancelled(&self, id: uuid::Uuid) -> anyhow::Result<bool> {
+        self.retire_inactive(id, 0).await
+    }
+
+    async fn retire_inactive(&self, id: uuid::Uuid, minimum_age: u64) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT id FROM ow_hot_admission_lock WHERE id=1 FOR UPDATE")
             .fetch_one(&mut *tx)
@@ -272,7 +282,7 @@ impl HotAdmission {
         if let Some(row) = row {
             let state: String = row.try_get("state")?;
             let age: i64 = row.try_get("age")?;
-            if state == "stored" || (state != "released" && age < self.ticket_ttl_seconds as i64) {
+            if state == "stored" || (state != "released" && age < minimum_age as i64) {
                 tx.commit().await?;
                 return Ok(false);
             }

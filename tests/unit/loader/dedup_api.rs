@@ -94,7 +94,7 @@ async fn enqueue_and_release_cannot_both_claim_the_same_source() -> anyhow::Resu
     anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
     let queue = Queue::open(&url, &name).await?;
     let db = sqlx::MySqlPool::connect(&url).await?;
-    for operation in ["ingest", "replace", "put_file", "replace_file"]
+    for operation in ["ingest", "put_file", "replace_file"]
         .into_iter()
         .cycle()
         .take(8)
@@ -108,7 +108,6 @@ async fn enqueue_and_release_cannot_both_claim_the_same_source() -> anyhow::Resu
         let submit = async {
             match operation {
                 "ingest" => queue.enqueue_with_id(&key, &source, &attrs, job).await,
-                "replace" => queue.enqueue_replace(&key, &source, &attrs, job).await,
                 _ => {
                     queue
                         .enqueue_file(operation, &key, &source, &attrs, job)
@@ -131,6 +130,59 @@ async fn enqueue_and_release_cannot_both_claim_the_same_source() -> anyhow::Resu
             ),
         }
         queue.finish_incoming_release(id).await?;
+        sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
+            .bind(id.to_string())
+            .execute(&db)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_and_recovery_enqueue_the_same_receipt_once() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
+    let queue = Queue::open(&url, &name).await?;
+    let db = queue.read_pool();
+    for operation in ["ingest", "put_file"] {
+        let id = uuid::Uuid::new_v4();
+        let source = format!(".ow-incoming/{id}");
+        let key = format!("recovery-test/{id}");
+        let attrs = serde_json::json!({});
+        queue.register_incoming(id, 1, &"0".repeat(64)).await?;
+        // Simulate the receipt being locked when HTTP and recovery meet.
+        let mut receipt = db.begin().await?;
+        sqlx::query("SELECT id FROM ow_dedup_incoming WHERE id=? FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_one(&mut *receipt)
+            .await?;
+        let submit = || async {
+            if operation == "ingest" {
+                queue.enqueue_with_id(&key, &source, &attrs, id).await
+            } else {
+                queue
+                    .enqueue_file(operation, &key, &source, &attrs, id)
+                    .await
+            }
+        };
+        let (http, recovery, released) = tokio::join!(submit(), submit(), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            receipt.commit().await
+        });
+        released?;
+        assert_eq!(http?, id.to_string());
+        assert_eq!(recovery?, id.to_string());
+        assert!(queue
+            .enqueue_with_id("other", &source, &attrs, id)
+            .await
+            .is_err());
+        sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
+            .bind(id.to_string())
+            .execute(&db)
+            .await?;
         sqlx::query("DELETE FROM ow_dedup_incoming WHERE id=?")
             .bind(id.to_string())
             .execute(&db)
@@ -539,7 +591,6 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
-            gc: None,
             resource_gate: None,
             resource_leader: true,
         },
@@ -634,7 +685,8 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
     );
     let move_id = uuid::Uuid::new_v4();
     let destination = format!("archive/mods/42/{move_id}.zip");
-    let move_request = serde_json::json!({"source": key,"object_key": destination,"replace": false,"request_id": move_id});
+    let move_request =
+        serde_json::json!({"source": key,"object_key": destination,"request_id": move_id});
     let response = app
         .clone()
         .oneshot(
@@ -989,7 +1041,6 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
-            gc: None,
             resource_gate: None,
             resource_leader: true,
         },
@@ -1068,7 +1119,6 @@ async fn incoming_archive_roundtrips_through_the_worker_and_s3() -> anyhow::Resu
         worker::Sources {
             incoming: Some(incoming.clone()),
             hot: None,
-            gc: None,
             resource_gate: None,
             resource_leader: true,
         },

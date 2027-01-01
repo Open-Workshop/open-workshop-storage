@@ -20,6 +20,31 @@ fn conflict_filter(hot_queue: bool) -> String {
         AND NOT EXISTS (SELECT 1 FROM ow_dedup_operation_jobs own JOIN ow_dedup_operation_jobs sibling ON sibling.intent_id=own.intent_id AND sibling.job_id<>own.job_id JOIN ow_dedup_jobs active ON active.id=sibling.job_id AND active.status='running' WHERE own.job_id=j.id)")
 }
 
+/// Only a write to an overlapping destination needs to wait for an unfinished
+/// upload. A pending transfer has no claim on the rest of the processing lane.
+/// Filter before LIMIT so a blocked write cannot hide an independent candidate.
+fn admission_filter(lane: WorkerLane) -> String {
+    let same_lane = match lane {
+        WorkerLane::Combined => "TRUE",
+        WorkerLane::Archives => "JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='ingest'",
+        WorkerLane::Resources => {
+            "JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='put_file'"
+        }
+    };
+    let pending = "COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.object_key')))";
+    let target = "COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.target_path')))),CONVERT(j.object_key USING utf8mb4))";
+    format!(" AND NOT EXISTS (
+        SELECT 1 FROM ow_hot_admission waiting
+        LEFT JOIN ow_dedup_jobs existing ON existing.id=waiting.upload_id
+        WHERE waiting.state IN ('waiting','reserved','stored') AND {same_lane}
+        AND waiting.upload_id<>COALESCE(a.upload_id,parent.upload_id,j.id)
+        AND (waiting.created_at,waiting.upload_id) <
+            (COALESCE(a.created_at,parent.created_at,j.created_at),COALESCE(a.upload_id,parent.upload_id,j.id))
+        AND {pending}={target}
+        AND (existing.id IS NULL OR existing.status IN ('queued','running'))
+    )")
+}
+
 impl Queue {
     async fn acquire_worker(&self, lane: WorkerLane) -> anyhow::Result<Worker> {
         let mut connection = self.pool.acquire().await?;
@@ -56,6 +81,7 @@ impl Queue {
         Ok(Worker {
             connection,
             pool: self.pool.clone(),
+            signals: self.signals.clone(),
             lock_name,
             secondary_lock,
             lane,
@@ -112,6 +138,7 @@ impl Queue {
         Ok(Worker {
             connection,
             pool: self.pool.clone(),
+            signals: self.signals.clone(),
             lock_name: supervisor.lock_name.clone(),
             secondary_lock: None,
             lane: WorkerLane::Archives,
@@ -133,6 +160,7 @@ impl Queue {
         Ok(Worker {
             connection,
             pool: self.pool.clone(),
+            signals: self.signals.clone(),
             lock_name: supervisor.lock_name.clone(),
             secondary_lock: None,
             lane: WorkerLane::Resources,
@@ -192,8 +220,7 @@ impl Worker {
                 }
                 found_first = true;
             } else {
-                if job.status != "queued" || !matches!(job.operation.as_str(), "ingest" | "replace")
-                {
+                if job.status != "queued" || job.operation != "ingest" {
                     anyhow::bail!("another member of the archive intent is not available");
                 }
                 let conflict: i64 = sqlx::query_scalar("SELECT (EXISTS(SELECT 1 FROM ow_dedup_jobs c FORCE INDEX(object_queue) WHERE c.status='running' AND c.object_key=? AND c.id<>?) OR EXISTS(SELECT 1 FROM ow_dedup_jobs c FORCE INDEX(incoming_source) JOIN ow_dedup_job_operations o ON o.job_id=c.id AND o.kind IN ('move_archive','move_file') WHERE c.status='running' AND c.source=? AND c.id<>?))")
@@ -345,7 +372,6 @@ impl Worker {
         if self.disk_paused().await? {
             return Ok(None);
         }
-        let lane = self.lane_name();
         let worker_lane = self.lane;
         let mut tx = self.connection.begin().await?;
         // Serialize the short claim decision across lanes. The job itself
@@ -371,7 +397,7 @@ impl Worker {
                 .await?;
         }
         let query = if hot_queue {
-            "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id LEFT JOIN ow_hot_admission a ON a.upload_id=j.id LEFT JOIN ow_hot_admission parent ON parent.upload_id=CAST(SUBSTRING_INDEX(j.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((o.kind='move_archive' AND j.source=CONCAT('prepared/archive/',parent.upload_id)) OR (o.kind='move_file' AND j.source=CONCAT('prepared/file/',parent.upload_id))) WHERE j.status='queued' ORDER BY ((COALESCE(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.queue_priority')))='service',0) OR COALESCE(o.kind IN ('move_archive','move_file','delete','delete_file'),0)) AND NOT EXISTS (SELECT 1 FROM ow_hot_admission prior WHERE prior.state IN ('waiting','reserved','stored') AND prior.upload_id<>COALESCE(a.upload_id,parent.upload_id,j.id) AND (prior.created_at<COALESCE(a.created_at,parent.created_at,j.created_at) OR (prior.created_at=COALESCE(a.created_at,parent.created_at,j.created_at) AND prior.upload_id<j.id)) AND (COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(j.object_key USING utf8mb4)))) AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs predecessor LEFT JOIN ow_dedup_job_operations predecessor_op ON predecessor_op.job_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_own ON predecessor_own.upload_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_parent ON predecessor_parent.upload_id=CAST(SUBSTRING_INDEX(predecessor.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((predecessor_op.kind='move_archive' AND predecessor.source=CONCAT('prepared/archive/',predecessor_parent.upload_id)) OR (predecessor_op.kind='move_file' AND predecessor.source=CONCAT('prepared/file/',predecessor_parent.upload_id))) WHERE predecessor.status='queued' AND predecessor.id<>j.id AND predecessor.object_key=j.object_key AND (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)<COALESCE(a.created_at,parent.created_at,j.created_at) OR (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)=COALESCE(a.created_at,parent.created_at,j.created_at) AND predecessor.id<j.id)))) DESC, COALESCE(a.created_at,parent.created_at,j.created_at),j.id LIMIT 1 FOR UPDATE"
+            "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id LEFT JOIN ow_hot_admission a ON a.upload_id=j.id LEFT JOIN ow_hot_admission parent ON parent.upload_id=CAST(SUBSTRING_INDEX(j.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((o.kind='move_archive' AND j.source=CONCAT('prepared/archive/',parent.upload_id)) OR (o.kind='move_file' AND j.source=CONCAT('prepared/file/',parent.upload_id))) WHERE j.status='queued' ORDER BY ((COALESCE(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.queue_priority')))='service',0) OR COALESCE(o.kind IN ('move_archive','move_file','delete','delete_file'),0)) AND NOT EXISTS (SELECT 1 FROM ow_hot_admission prior WHERE prior.state IN ('waiting','reserved','stored') AND prior.upload_id<>COALESCE(a.upload_id,parent.upload_id,j.id) AND (prior.created_at<COALESCE(a.created_at,parent.created_at,j.created_at) OR (prior.created_at=COALESCE(a.created_at,parent.created_at,j.created_at) AND prior.upload_id<j.id)) AND (COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),NULL) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(prior.spec,'$.attributes.upload.target_path'))),NULL)=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(j.attributes,'$.upload.target_path')))),CONVERT(j.object_key USING utf8mb4)))) AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs predecessor LEFT JOIN ow_dedup_job_operations predecessor_op ON predecessor_op.job_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_own ON predecessor_own.upload_id=predecessor.id LEFT JOIN ow_hot_admission predecessor_parent ON predecessor_parent.upload_id=CAST(SUBSTRING_INDEX(predecessor.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((predecessor_op.kind='move_archive' AND predecessor.source=CONCAT('prepared/archive/',predecessor_parent.upload_id)) OR (predecessor_op.kind='move_file' AND predecessor.source=CONCAT('prepared/file/',predecessor_parent.upload_id))) WHERE predecessor.status='queued' AND predecessor.id<>j.id AND predecessor.object_key=j.object_key AND (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)<COALESCE(a.created_at,parent.created_at,j.created_at) OR (COALESCE(predecessor_own.created_at,predecessor_parent.created_at,predecessor.created_at)=COALESCE(a.created_at,parent.created_at,j.created_at) AND predecessor.id<j.id)))) DESC, COALESCE(a.created_at,parent.created_at,j.created_at),j.id LIMIT 1 FOR UPDATE"
         } else {
             "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, j.object_key, j.source, CAST(j.status AS CHAR) AS status, CAST(0 AS SIGNED) AS abandoned, j.attempts, CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error, CAST(j.attributes AS CHAR) AS attributes, COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status='queued' ORDER BY (COALESCE(o.kind IN ('move_archive','move_file','delete','delete_file'),0) AND NOT EXISTS (SELECT 1 FROM ow_dedup_jobs predecessor WHERE predecessor.status='queued' AND predecessor.id<>j.id AND predecessor.object_key=j.object_key AND (predecessor.created_at<j.created_at OR (predecessor.created_at=j.created_at AND predecessor.id<j.id)))) DESC,j.created_at,j.id LIMIT 1 FOR UPDATE"
         };
@@ -383,7 +409,10 @@ impl Worker {
         // A move touches both its source and destination; other operations
         // touch their object key. Never claim overlapping running operations.
         // Preserve submission order for overlapping queued migration jobs.
-        let conflict_filter = conflict_filter(hot_queue);
+        let mut conflict_filter = conflict_filter(hot_queue);
+        if hot_queue {
+            conflict_filter.push_str(&admission_filter(worker_lane));
+        }
         let query = query.replacen(
             " WHERE j.status='queued'",
             &format!(" WHERE j.status='queued'{lane_filter}{conflict_filter} AND NOT EXISTS (SELECT 1 FROM ow_dedup_retry_schedule retry WHERE retry.job_id=j.id AND retry.retry_at>CURRENT_TIMESTAMP(6))"),
@@ -395,19 +424,6 @@ impl Worker {
             return Ok(None);
         };
         let mut job = row_to_job(row)?;
-        if hot_queue {
-            // A registered upload without a job is an earlier queue entry,
-            // not permission to let later mutations overtake it.
-            // A promotion is the final step of its original upload. Giving it
-            // a new place behind uploads waiting for capacity can deadlock:
-            // capacity is only released after that promotion completes.
-            let earlier: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ow_hot_admission waiting LEFT JOIN ow_dedup_jobs existing ON existing.id=waiting.upload_id JOIN ow_dedup_jobs selected ON selected.id=? LEFT JOIN ow_dedup_job_operations op ON op.job_id=selected.id LEFT JOIN ow_hot_admission own ON own.upload_id=selected.id LEFT JOIN ow_hot_admission parent ON parent.upload_id=CAST(SUBSTRING_INDEX(selected.source,'/',-1) AS CHAR CHARACTER SET ascii) AND ((op.kind='move_archive' AND selected.source=CONCAT('prepared/archive/',parent.upload_id)) OR (op.kind='move_file' AND selected.source=CONCAT('prepared/file/',parent.upload_id))) WHERE waiting.state IN ('waiting','reserved','stored') AND (existing.id IS NULL OR ((COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(selected.object_key USING utf8mb4))) AND existing.status='queued')) AND (?='combined' OR (?='archives' AND JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='ingest') OR (?='resources' AND JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.operation'))='put_file')) AND ((COALESCE(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.queue_priority'))='service',0)>=(COALESCE(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.queue_priority')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.queue_priority')))='service',0) OR COALESCE(op.kind IN ('move_archive','move_file','delete','delete_file'),0)) OR (COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip')) IS NOT NULL AND COALESCE(CONCAT(JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.storage_type')),'/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.target_path'))),CONCAT('archive/mods/',JSON_UNQUOTE(JSON_EXTRACT(waiting.spec,'$.attributes.upload.mod_id')),'/main.zip'))=COALESCE(CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.storage_type')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.storage_type'))),'/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.target_path')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.target_path')))),CONCAT('archive/mods/',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(own.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(parent.spec,'$.attributes.upload.mod_id')),JSON_UNQUOTE(JSON_EXTRACT(selected.attributes,'$.upload.mod_id'))),'/main.zip'),CONVERT(selected.object_key USING utf8mb4)))) AND (waiting.created_at<COALESCE(own.created_at,parent.created_at,selected.created_at) OR (waiting.created_at=COALESCE(own.created_at,parent.created_at,selected.created_at) AND waiting.upload_id<selected.id)))")
-                .bind(&job.id).bind(lane).bind(lane).bind(lane).fetch_one(&mut *tx).await?;
-            if earlier != 0 {
-                tx.commit().await?;
-                return Ok(None);
-            }
-        }
         sqlx::query("UPDATE ow_dedup_jobs SET status='running', attempts=attempts+1, started_at=CURRENT_TIMESTAMP(6), error=NULL WHERE id=?")
             .bind(&job.id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM ow_dedup_retry_schedule WHERE job_id=?")
@@ -456,6 +472,7 @@ impl Worker {
         sqlx::query("UPDATE ow_dedup_job_attempts a INNER JOIN ow_dedup_jobs j ON j.id=a.job_id AND j.attempts=a.attempt SET a.status=?,a.finished_at=CURRENT_TIMESTAMP(6),a.error=? WHERE j.id=? AND a.status='running'")
             .bind(if error.is_some() { "failed" } else { "complete" }).bind(error).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
+        self.wake_callbacks();
         Ok(())
     }
 
@@ -483,6 +500,7 @@ impl Worker {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.wake_callbacks();
         Ok(())
     }
 

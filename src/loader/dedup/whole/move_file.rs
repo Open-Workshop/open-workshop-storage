@@ -13,6 +13,8 @@ pub async fn commit_file_move(worker: &mut Worker, job: &Job) -> anyhow::Result<
         anyhow::bail!("invalid running file move job");
     }
     let replace = match job.attributes.get("replace") {
+        None if job.object_key.starts_with("jar/") => Some(false),
+        _ if job.object_key.starts_with("jar/") => anyhow::bail!("JAR destinations must be new"),
         Some(serde_json::Value::Bool(value)) => Some(*value),
         Some(serde_json::Value::Null)
             if job.object_key.starts_with("avatar/") || job.object_key.starts_with("resource/") =>
@@ -52,11 +54,15 @@ pub async fn commit_file_move(worker: &mut Worker, job: &Job) -> anyhow::Result<
             .execute(&mut *tx).await?.rows_affected() != 1 {
             anyhow::bail!("prepared file changed");
         }
-        crate::loader::dedup::queue::record_result(&mut tx, &job.id, &serde_json::json!({
+        let mut result = serde_json::json!({
             "version": 1, "kind": "file", "operation": "move_file", "object_key": job.object_key,
             "source_object_key": job.source, "object_version": version_id.to_string(),
-            "size_bytes": size_bytes, "replaced": replaced
-        })).await?;
+            "size_bytes": size_bytes
+        });
+        if !job.object_key.starts_with("jar/") {
+            result["replaced"] = replaced.into();
+        }
+        crate::loader::dedup::queue::record_result(&mut tx, &job.id, &result).await?;
         finish_job(&mut tx, job).await?;
         Ok(())
     }.await;

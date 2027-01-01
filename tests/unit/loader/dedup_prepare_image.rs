@@ -4,9 +4,58 @@ use image::{codecs::webp::WebPEncoder, ColorType, ImageEncoder};
 
 #[tokio::test]
 async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()> {
+    let mut image = Vec::new();
+    WebPEncoder::new_lossless(&mut image).write_image(
+        &[20, 40, 60, 128],
+        1,
+        1,
+        ColorType::Rgba8.into(),
+    )?;
+    let Some(result) = stage_image(image).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        image::load_from_memory(&result)?
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0,
+        [20, 40, 60, 128]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_preparation_stages_animated_gif_as_webp() -> anyhow::Result<()> {
+    let mut image = Vec::new();
+    {
+        let mut writer = gif::Encoder::new(&mut image, 1, 1, &[255, 0, 0, 0, 255, 0])?;
+        for index in [0, 1] {
+            writer.write_frame(&gif::Frame {
+                width: 1,
+                height: 1,
+                delay: 7,
+                buffer: std::borrow::Cow::Owned(vec![index]),
+                ..Default::default()
+            })?;
+        }
+    }
+    let Some(result) = stage_image(image).await? else {
+        return Ok(());
+    };
+    let mut frames = webp_animation::Decoder::new(&result)?.into_iter();
+    for (timestamp, pixel) in [(70, [255, 0, 0, 255]), (140, [0, 255, 0, 255])] {
+        let frame = frames.next().expect("missing staged frame");
+        assert_eq!(frame.timestamp(), timestamp);
+        assert_eq!(frame.data(), pixel);
+    }
+    assert!(frames.next().is_none());
+    Ok(())
+}
+
+async fn stage_image(image: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
     let Ok(url) = std::env::var("OW_DEDUP_TEST_DATABASE_URL") else {
         eprintln!("skipped: OW_DEDUP_TEST_DATABASE_URL is not set");
-        return Ok(());
+        return Ok(None);
     };
     let name = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
     anyhow::ensure!(name.ends_with("_test"), "dedicated test database required");
@@ -18,13 +67,6 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
     std::fs::create_dir_all(source_root.join(".ow-incoming"))?;
     std::fs::create_dir(&staging_root)?;
     let id = uuid::Uuid::new_v4();
-    let mut image = Vec::new();
-    WebPEncoder::new_lossless(&mut image).write_image(
-        &[20, 40, 60, 128],
-        1,
-        1,
-        ColorType::Rgba8.into(),
-    )?;
     let source = source_root.join(".ow-incoming").join(id.to_string());
     std::fs::write(&source, &image)?;
     let sha: String = Sha256::digest(&image)
@@ -115,7 +157,13 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
     let job_copy = job.clone();
     let pool_copy = pool.clone();
     let mut prepared = tokio::task::spawn_blocking(move || {
-        prepare_whole(&settings_copy, &job_copy, pool_copy, runtime)
+        prepare_whole(
+            &settings_copy,
+            &job_copy,
+            pool_copy,
+            runtime,
+            &Meter::default(),
+        )
     })
     .await??;
     let mut result = Vec::new();
@@ -123,13 +171,6 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
     assert_eq!(prepared.content_type, "image/webp");
     assert_eq!(prepared.size, result.len() as u64);
     assert_eq!(prepared.hash.as_slice(), Sha256::digest(&result).as_slice());
-    assert_eq!(
-        image::load_from_memory(&result)?
-            .to_rgba8()
-            .get_pixel(0, 0)
-            .0,
-        [20, 40, 60, 128]
-    );
     assert_eq!(std::fs::read(&source)?, image);
     drop(prepared);
     assert_eq!(std::fs::read_dir(&staging_root)?.count(), 0);
@@ -140,10 +181,11 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
     std::fs::write(&source, altered)?;
     let runtime = tokio::runtime::Handle::current();
     let pool_copy = pool.clone();
-    let result =
-        tokio::task::spawn_blocking(move || prepare_whole(&settings, &job, pool_copy, runtime))
-            .await?;
-    assert!(result.is_err(), "changed input must not be published");
+    let changed = tokio::task::spawn_blocking(move || {
+        prepare_whole(&settings, &job, pool_copy, runtime, &Meter::default())
+    })
+    .await?;
+    assert!(changed.is_err(), "changed input must not be published");
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(id.to_string())
         .execute(&pool)
@@ -153,5 +195,5 @@ async fn image_preparation_checks_receipt_and_stages_webp() -> anyhow::Result<()
         .execute(&pool)
         .await?;
     std::fs::remove_dir_all(&root)?;
-    Ok(())
+    Ok(Some(result))
 }

@@ -12,7 +12,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
     catalog::{MAX_CHUNK_OCCURRENCES, MAX_MANIFEST_BYTES},
-    http::{archive_disposition, byte_range, error, unavailable},
+    http::{byte_range, error, unavailable},
     manifest_lease::ManifestLease,
     reader::Reader,
 };
@@ -25,7 +25,7 @@ use crate::shared::{
 pub async fn download(
     reader: Arc<Reader>,
     object_key: String,
-    filename: Option<String>,
+    disposition: String,
     method: Method,
     headers: HeaderMap,
     permit: OwnedSemaphorePermit,
@@ -193,10 +193,7 @@ pub async fn download(
             StatusCode::OK
         })
         .header(header::CONTENT_TYPE, "application/zstd")
-        .header(
-            header::CONTENT_DISPOSITION,
-            archive_disposition(filename.as_deref()),
-        )
+        .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::ETAG, tag)

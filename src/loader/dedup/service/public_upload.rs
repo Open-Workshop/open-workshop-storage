@@ -9,8 +9,12 @@ use axum::{
     response::Response,
 };
 
+#[path = "footprint.rs"]
+mod footprint;
+
 #[derive(Clone)]
 struct UploadApi {
+    sizes: footprint::Sizes,
     queue: Queue,
     #[cfg(test)]
     incoming: Arc<incoming::Incoming>,
@@ -93,7 +97,7 @@ async fn delete_resource(
     }
     if !matches!(
         form.storage_type.as_str(),
-        "archive" | "resource" | "avatar"
+        "archive" | "jar" | "resource" | "avatar"
     ) || !safe_relative(&form.path)
         || form.path.contains('\\')
         || form.path.split('/').any(str::is_empty)
@@ -180,7 +184,7 @@ async fn move_archive(
     }
     if !matches!(
         form.storage_type.as_str(),
-        "archive" | "resource" | "avatar"
+        "archive" | "jar" | "resource" | "avatar"
     ) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -198,7 +202,7 @@ async fn move_archive(
     };
     let data = &upload.attributes["upload"];
     if upload.operation == "put_file" {
-        return move_image(&api, &form, &upload, upload_id).await;
+        return move_whole(&api, &form, &upload, upload_id).await;
     }
     let Some(mod_id) = data
         .get("mod_id")
@@ -207,13 +211,14 @@ async fn move_archive(
     else {
         return StatusCode::CONFLICT.into_response();
     };
-    let mode = data.get("mode").and_then(serde_json::Value::as_str);
     if upload.operation != "ingest"
         || upload.status != "complete"
         || upload.object_key != format!("prepared/archive/{upload_id}")
         || data.get("job_id").and_then(serde_json::Value::as_str) != Some(form.job_id.as_str())
-        || form.path != format!("mods/{mod_id}/main.zip")
-        || !matches!(mode, Some("create" | "replace"))
+        || form.storage_type != "archive"
+        || form.path != format!("mods/{mod_id}/builds/{}", form.job_id)
+        || data["target_path"] != form.path
+        || data["storage_type"] != form.storage_type
     {
         return StatusCode::CONFLICT.into_response();
     }
@@ -226,12 +231,7 @@ async fn move_archive(
     let request_id = move_id(upload_id);
     let move_job = match api
         .queue
-        .enqueue_archive_move(
-            &upload.object_key,
-            &destination,
-            mode == Some("replace"),
-            request_id,
-        )
+        .enqueue_archive_move(&upload.object_key, &destination, request_id)
         .await
     {
         Ok(id) => id,
@@ -264,7 +264,7 @@ async fn move_archive(
                         Json(serde_json::json!({
                             "job_id": form.job_id,
                             "final_path": destination,
-                            "direct_bytes": direct,
+                            "direct_bytes": direct, "content_hash":result["content_hash"],
                             "torrent_bytes": torrent,
                             "unpacked_bytes": unpacked
                         })),
@@ -280,7 +280,7 @@ async fn move_archive(
     }
 }
 
-async fn move_image(
+async fn move_whole(
     api: &UploadApi,
     form: &MoveForm,
     upload: &Job,
@@ -291,35 +291,45 @@ async fn move_image(
     let action = data
         .get("callback_action")
         .and_then(serde_json::Value::as_str);
-    if !api.image_enabled
+    let jar = kind == Some("jar") && data["pack_format"] == "jar" && action.is_none();
+    if (!jar && !api.image_enabled)
         || upload.status != "complete"
         || upload.object_key != format!("prepared/file/{upload_id}")
-        || data
-            .get("image_conversion")
-            .and_then(serde_json::Value::as_str)
-            != Some("webp")
+        || !jar
+            && data
+                .get("image_conversion")
+                .and_then(serde_json::Value::as_str)
+                != Some("webp")
         || data.get("job_id").and_then(serde_json::Value::as_str) != Some(form.job_id.as_str())
         || kind != Some(form.storage_type.as_str())
         || data.get("target_path").and_then(serde_json::Value::as_str) != Some(form.path.as_str())
-        || !matches!(
-            (kind, action),
-            (Some("resource"), Some("resource_add" | "resource_edit"))
-                | (Some("avatar"), Some("avatar_set"))
-        )
+        || !jar
+            && !matches!(
+                (kind, action),
+                (Some("resource"), Some("resource_add" | "resource_edit"))
+                    | (Some("avatar"), Some("avatar_set"))
+            )
     {
         return StatusCode::CONFLICT.into_response();
     }
-    match api.queue.result(&upload.id).await {
+    let source = match api.queue.result(&upload.id).await {
         Ok(Some(result))
             if result["kind"] == "file"
                 && result["operation"] == "put_file"
-                && result["object_key"] == upload.object_key => {}
+                && result["object_key"] == upload.object_key =>
+        {
+            result
+        }
         Ok(_) => return StatusCode::CONFLICT.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    };
     let destination = format!("{}/{}", form.storage_type, form.path);
     let request_id = move_id(upload_id);
-    let queued = if kind == Some("avatar") || action == Some("resource_edit") {
+    let queued = if jar {
+        api.queue
+            .enqueue_jar_move(&upload.object_key, &destination, request_id)
+            .await
+    } else if kind == Some("avatar") || action == Some("resource_edit") {
         api.queue
             .enqueue_file_upsert(&upload.object_key, &destination, request_id)
             .await
@@ -343,6 +353,10 @@ async fn move_image(
         "queued" | "running" => (StatusCode::ACCEPTED, Json(serde_json::json!({"job_id":form.job_id,"status":"pending"}))).into_response(),
         "complete" => match api.queue.result(&id).await {
             Ok(Some(result)) if result["operation"] == "move_file" && result["object_key"] == destination => match result["size_bytes"].as_u64() {
+                Some(size) if jar => (StatusCode::OK,Json(serde_json::json!({
+                    "job_id":form.job_id,"final_path":destination,"direct_bytes":size,"torrent_bytes":size,
+                    "unpacked_bytes":source["logical_bytes"],"content_hash":source["content_hash"]
+                }))).into_response(),
                 Some(size) => (StatusCode::OK, Json(serde_json::json!({"job_id":form.job_id,"final_path":destination,"final_bytes":size}))).into_response(),
                 None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             },
@@ -393,7 +407,7 @@ pub(super) fn claims(
     let format = payload
         .get("pack_format")
         .and_then(|v| v.as_str())
-        .filter(|f| crate::loader::dedup::archive::ARCHIVE_FORMATS.contains(f))
+        .filter(|f| *f == "jar" || crate::loader::dedup::archive::ARCHIVE_FORMATS.contains(f))
         .ok_or(StatusCode::FORBIDDEN)?;
     if payload.get("transfer_kind").and_then(|v| v.as_str()) != Some("archive") {
         return Err(StatusCode::FORBIDDEN);
@@ -403,18 +417,32 @@ pub(super) fn claims(
         .and_then(|v| v.as_u64())
         .filter(|id| *id != 0)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let mode = payload
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .filter(|v| matches!(*v, "create" | "replace"))
-        .ok_or(StatusCode::BAD_REQUEST)?
-        .to_owned();
+    let build_id = payload
+        .get("build_id")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let target_path = format!("mods/{mod_id}/builds/{external_id}");
+    if payload.get("target_path").and_then(|v| v.as_str()) != Some(target_path.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let jar = format == "jar";
+    let storage_type = if jar { "jar" } else { "archive" };
+    let mut attributes = serde_json::json!({"upload":{"job_id":external_id,"mod_id":mod_id,"build_id":build_id,
+        "pack_format":format,"target_path":target_path,"storage_type":storage_type}});
+    if jar {
+        attributes["content_type"] = "application/java-archive".into();
+    }
     Ok(Claims {
         id,
         external_id: external_id.to_owned(),
-        object_key: format!("prepared/archive/{id}"),
-        operation: "ingest",
-        attributes: serde_json::json!({"upload":{"job_id":external_id,"mod_id":mod_id,"mode":mode,"pack_format":format}}),
+        object_key: if jar {
+            format!("prepared/file/{id}")
+        } else {
+            format!("prepared/archive/{id}")
+        },
+        operation: if jar { "put_file" } else { "ingest" },
+        attributes,
     })
 }
 
@@ -587,7 +615,7 @@ async fn upload(State(api): State<UploadApi>, request: Request<Body>) -> Respons
         Some(size) => size,
         None => return StatusCode::LENGTH_REQUIRED.into_response(),
     };
-    if claims.operation == "put_file" && size > 32 * 1024 * 1024 {
+    if claims.attributes["upload"]["image_conversion"] == "webp" && size > 32 * 1024 * 1024 {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     if api
@@ -664,8 +692,13 @@ pub(super) fn router(
     Router::new()
         .route("/transfer/upload", post(upload))
         .route("/transfer/move", post(move_archive))
+        .route(
+            "/transfer/sizes",
+            post(footprint::measure).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/transfer/delete", post(delete_resource))
         .with_state(UploadApi {
+            sizes: footprint::Sizes::default(),
             queue,
             incoming,
             config,
@@ -685,8 +718,13 @@ pub(super) fn move_router(
     let _ = incoming;
     Router::new()
         .route("/transfer/move", post(move_archive))
+        .route(
+            "/transfer/sizes",
+            post(footprint::measure).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/transfer/delete", post(delete_resource))
         .with_state(UploadApi {
+            sizes: footprint::Sizes::default(),
             queue,
             #[cfg(test)]
             incoming,

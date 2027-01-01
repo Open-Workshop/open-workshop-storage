@@ -7,7 +7,10 @@ use open_workshop_storage::loader::dedup::commit::{
 use open_workshop_storage::loader::dedup::experimental::{
     prepare_file, ArchiveFile, ArchiveManifest, ChunkParams,
 };
-use open_workshop_storage::loader::dedup::queue::Queue;
+use open_workshop_storage::loader::dedup::queue::{
+    operation_locks::{self, Resource},
+    Queue,
+};
 use open_workshop_storage::loader::dedup::staging::Staging;
 use sqlx::MySqlPool;
 
@@ -137,6 +140,10 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
             4, 4096, 1048576, 1048576,
         )?,
     )?;
+    let metrics2 = IngestMetrics {
+        writes: Default::default(),
+        ..metrics.clone()
+    };
     let mut items = [
         BatchItem {
             job: &job1,
@@ -152,9 +159,36 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
             source_sha256: [3; 32],
             source_bytes: 13,
             spool: &mut spool2,
-            metrics: &metrics,
+            metrics: &metrics2,
         },
     ];
+    // A competing archive can reserve a new shared chunk or an existing
+    // pack. Neither conflict may publish even one of the two new archives.
+    let pack_id: Vec<u8> = sqlx::query_scalar("SELECT pack_id FROM ow_dedup_chunks WHERE digest=?")
+        .bind(existing_id.0.to_vec())
+        .fetch_one(&db)
+        .await?;
+    let pack = uuid::Uuid::from_slice(&pack_id)?;
+    for resource in [
+        Resource::Chunk(shared_id.0),
+        Resource::Pack(*pack.as_bytes()),
+    ] {
+        let owner = uuid::Uuid::new_v4();
+        assert!(operation_locks::try_reserve(&db, owner, &[resource]).await?);
+        let conflict = commit_batch(&mut worker, &store, &mut items, 1024 * 1024, 2).await;
+        assert!(
+            conflict.is_err(),
+            "published despite a reservation on {resource:?}"
+        );
+        let published: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ow_dedup_archives WHERE object_key IN (?,?)")
+                .bind(job1.object_key.as_bytes())
+                .bind(job2.object_key.as_bytes())
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(published, 0);
+        operation_locks::cancel(&db, owner).await?;
+    }
     commit_batch(&mut worker, &store, &mut items, 1024 * 1024, 2).await?;
     assert_eq!(queue.result(&id1).await?.unwrap()["source_bytes"], 12);
     assert_eq!(queue.result(&id2).await?.unwrap()["source_bytes"], 13);
@@ -169,6 +203,16 @@ async fn batch_shares_one_pack_and_counts_references_per_archive() -> anyhow::Re
     let row: (u32,u32,u64) = sqlx::query_as("SELECT b.archives,b.packs,b.new_chunks FROM ow_dedup_batch_items i JOIN ow_dedup_batches b ON b.id=i.batch_id WHERE i.object_key=?")
         .bind(job2.object_key.as_bytes()).fetch_one(&db).await?;
     assert_eq!(row, (2, 1, 3));
+    // A single physical pack contains both jobs and a shared frame.
+    for (job, job_metrics) in [(&job1, &metrics), (&job2, &metrics2)] {
+        let own: u64 =
+            sqlx::query_scalar("SELECT new_stored_bytes FROM ow_dedup_archives WHERE object_key=?")
+                .bind(job.object_key.as_bytes())
+                .fetch_one(&db)
+                .await?;
+        let progress = job_metrics.writes.snapshot().unwrap();
+        assert_eq!((progress.verified, progress.total), (own, own));
+    }
     let reused: u64 = sqlx::query_scalar(
         "SELECT batch_reused_chunks FROM ow_dedup_batch_items WHERE object_key=?",
     )

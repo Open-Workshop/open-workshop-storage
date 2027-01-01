@@ -185,10 +185,18 @@ fn signature(file: &File) -> Result<&'static str, ArchiveError> {
     }
 }
 
-struct EntryBody<'a>(&'a mut libarchive::ReadArchive);
+struct EntryBody<'a> {
+    archive: &'a mut libarchive::ReadArchive,
+    bytes: &'a mut u64,
+    files: u64,
+    report: &'a mut dyn FnMut(u64, u64),
+}
 impl Read for EntryBody<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read_data(buf).map_err(io::Error::other)
+        let n = self.archive.read_data(buf).map_err(io::Error::other)?;
+        *self.bytes = self.bytes.saturating_add(n as u64);
+        (self.report)(*self.bytes, self.files);
+        Ok(n)
     }
 }
 
@@ -214,15 +222,109 @@ fn timestamp(entry: &libarchive::Entry) -> Result<[u16; 6], ArchiveError> {
     ])
 }
 
+/// Validate the container without repacking the JAR or running its contents.
+/// Preserve the uploaded bytes, including any embedded signatures.
+pub(crate) fn jar_size(
+    mut source: &File,
+    limits: ArchiveLimits,
+    mut report: impl FnMut(u64, u64),
+) -> Result<u64, ArchiveError> {
+    use libarchive::FileType;
+    if signature(source)? != "zip" {
+        return Err(ArchiveError::Format);
+    }
+    let expected = zip_index::check(&mut source, limits)?;
+    let mut archive =
+        libarchive::ReadArchive::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    let mut total = 0u64;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    while let Some(entry) = archive.next_entry()? {
+        count += 1;
+        if count > limits.max_entries {
+            return Err(ArchiveError::Limit);
+        }
+        if entry.is_data_encrypted() || entry.is_metadata_encrypted() {
+            return Err(ArchiveError::Encrypted);
+        }
+        let raw = entry.pathname().ok_or(ArchiveError::InvalidName)?;
+        if raw.is_empty()
+            || raw.starts_with('/')
+            || raw.contains(['\\', '\u{fffd}'])
+            || raw.split('/').any(|s| s == "..")
+        {
+            return Err(ArchiveError::InvalidName);
+        }
+        if entry.hardlink().is_some() || entry.symlink().is_some() {
+            return Err(ArchiveError::UnsupportedFileType);
+        }
+        let size = u64::try_from(entry.size()).map_err(|_| ArchiveError::Limit)?;
+        if entry.file_type() == FileType::Directory && size == 0 {
+            continue;
+        }
+        if entry.file_type() != FileType::RegularFile {
+            return Err(ArchiveError::UnsupportedFileType);
+        }
+        total = total.checked_add(size).ok_or(ArchiveError::Limit)?;
+        if size > limits.max_file_bytes || total > limits.max_unpacked_bytes {
+            return Err(ArchiveError::Limit);
+        }
+        if std::io::copy(
+            &mut EntryBody {
+                archive: &mut archive,
+                bytes: &mut bytes,
+                files,
+                report: &mut report,
+            }
+            .take(size.saturating_add(1)),
+            &mut std::io::sink(),
+        )? != size
+        {
+            return Err(ArchiveError::Format);
+        }
+        files += 1;
+        report(bytes, files);
+    }
+    if count as u64 != expected || total == 0 {
+        return Err(ArchiveError::Format);
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/loader/jar.rs"]
+mod jar_tests;
+
 /// Stream a verified file into staging. Reopen the same inode, even if an
 /// incoming path is renamed or replaced while the job is running.
 pub fn prepare_archive<S: ChunkSink>(
+    source: &File,
+    expected_format: Option<&str>,
+    params: ChunkParams,
+    compression_level: i32,
+    limits: ArchiveLimits,
+    sink: &mut S,
+) -> Result<ArchiveManifest, ArchiveError> {
+    prepare_archive_with_progress(
+        source,
+        expected_format,
+        params,
+        compression_level,
+        limits,
+        sink,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn prepare_archive_with_progress<S: ChunkSink>(
     mut source: &File,
     expected_format: Option<&str>,
     params: ChunkParams,
     compression_level: i32,
     limits: ArchiveLimits,
     sink: &mut S,
+    mut report: impl FnMut(u64, u64),
 ) -> Result<ArchiveManifest, ArchiveError> {
     use libarchive::FileType;
     if !(1..=3).contains(&compression_level) {
@@ -252,6 +354,7 @@ pub fn prepare_archive<S: ChunkSink>(
         symlinks: Vec::new(),
     };
     let mut total = 0u64;
+    let mut bytes = 0u64;
     let mut sketches = 0;
     let mut count = 0usize;
     let mut zip_dirs = HashSet::new();
@@ -326,7 +429,13 @@ pub fn prepare_archive<S: ChunkSink>(
             sketches += 1;
         }
         let mut hashing = HashingReader {
-            inner: EntryBody(&mut archive).take(max_read),
+            inner: EntryBody {
+                archive: &mut archive,
+                bytes: &mut bytes,
+                files: manifest.files.len() as u64,
+                report: &mut report,
+            }
+            .take(max_read),
             sha256: Sha256::new(),
             sketch: collect_sketch.then(Sketcher::new),
         };
@@ -343,6 +452,7 @@ pub fn prepare_archive<S: ChunkSink>(
                 text_sketch: hashing.sketch.and_then(Sketcher::finish),
             }),
         });
+        report(bytes, manifest.files.len() as u64);
     }
     if expected_entries.is_some_and(|n| n != count as u64) {
         return Err(ArchiveError::InvalidDirectory);

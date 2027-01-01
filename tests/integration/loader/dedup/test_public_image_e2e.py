@@ -244,6 +244,9 @@ class PublicImageE2E(unittest.TestCase):
                                 raise ValueError("empty published object")
                             received.append(payload)
                             self.send_response(200)
+                        elif status == 202:
+                            self.send_response(202)
+                            self.send_header("Retry-After", "1")
                         else:
                             self.send_response(503)
                     except Exception:

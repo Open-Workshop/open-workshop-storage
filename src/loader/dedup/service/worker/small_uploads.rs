@@ -11,10 +11,12 @@ mod tests;
 pub(super) struct Completed {
     job: Job,
     version: uuid::Uuid,
+    logical_bytes: Option<u64>,
     hot: Option<uuid::Uuid>,
     hash_ms: u64,
     outcome: anyhow::Result<WholeTransferMetrics>,
     context: Context,
+    _progress: Option<Registration>,
 }
 
 pub(super) type Uploads = JoinSet<Completed>;
@@ -34,7 +36,7 @@ pub(super) fn start(
     version: uuid::Uuid,
     prepared: PreparedWhole,
     hot: Option<uuid::Uuid>,
-    reservation: tokio::sync::OwnedSemaphorePermit,
+    reservation: (tokio::sync::OwnedSemaphorePermit, Option<Registration>),
 ) {
     let context = Context::current();
     uploads.spawn(async move {
@@ -42,6 +44,7 @@ pub(super) fn start(
             file,
             size,
             hash,
+            logical_bytes,
             hash_ms,
             content_type,
             _scratch,
@@ -54,14 +57,16 @@ pub(super) fn start(
         .with_context(context.clone())
         .await;
         drop(_scratch);
-        drop(reservation);
+        drop(reservation.0);
         Completed {
             job,
             version,
             hot,
+            logical_bytes,
             hash_ms,
             outcome,
             context,
+            _progress: reservation.1,
         }
     });
 }
@@ -77,9 +82,11 @@ pub(super) async fn finish(
         job,
         version,
         hot,
+        logical_bytes,
         hash_ms,
         outcome,
         context,
+        _progress,
     } = completed?;
     let result = async {
         let metrics = outcome?;
@@ -99,7 +106,7 @@ pub(super) async fn finish(
         crate::shared::telemetry::operation(
             "Storage: publish resource version",
             job_attributes(&job),
-            publish_version(worker, &job, version),
+            publish_version_with_size(worker, &job, version, logical_bytes),
         )
         .await
     }

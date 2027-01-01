@@ -110,6 +110,17 @@ impl Queue {
         )
         .execute(&pool)
         .await?;
+        // A reclaimed frame invalidates the spool, not the identity of the
+        // original archive. Keep that identity across retries and restarts.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ow_dedup_restage_sources (\
+            job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
+            source_sha256 BINARY(32) NOT NULL, source_bytes BIGINT UNSIGNED NOT NULL,\
+            FOREIGN KEY(job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
+            ) ENGINE=InnoDB",
+        )
+        .execute(&pool)
+        .await?;
         // Reservations are committed before touching S3.  A crashed process
         // must not silently release an operation whose outcome is unknown.
         sqlx::query(
@@ -198,6 +209,7 @@ impl Queue {
             "CREATE TABLE IF NOT EXISTS ow_dedup_job_notifications (\
             job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
             ack_attempt INT UNSIGNED NULL, ack_status ENUM('complete','failed') NULL,\
+            retry_at DATETIME(6) NULL, KEY pending_delivery (ack_attempt,retry_at,job_id),\
             created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
             FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
@@ -220,31 +232,20 @@ impl Queue {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_job_operations (\
             job_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,\
-            kind ENUM('delete','replace','put_file','replace_file','delete_file','move_archive','move_file') NOT NULL,\
+            kind ENUM('delete','put_file','replace_file','delete_file','move_archive','move_file') NOT NULL,\
             FOREIGN KEY (job_id) REFERENCES ow_dedup_jobs(id) ON DELETE CASCADE\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
         .await?;
-        // Upgrade the delete-only operation table without rewriting the queue.
         let kind_type: String = sqlx::query_scalar("SELECT CAST(COLUMN_TYPE AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ow_dedup_job_operations' AND column_name='kind'")
             .fetch_one(&pool).await?;
-        if matches!(
-            kind_type.as_str(),
-            "enum('delete')"
-                | "enum('delete','replace')"
-                | "enum('delete','replace','put_file','replace_file','delete_file')"
-                | "enum('delete','replace','put_file','replace_file','delete_file','move_archive')"
-        ) {
-            sqlx::query(
-                "ALTER TABLE ow_dedup_job_operations MODIFY kind ENUM('delete','replace','put_file','replace_file','delete_file','move_archive','move_file') NOT NULL",
-            )
-            .execute(&pool)
-            .await?;
-        } else if kind_type
-            != "enum('delete','replace','put_file','replace_file','delete_file','move_archive','move_file')"
+        if kind_type
+            != "enum('delete','put_file','replace_file','delete_file','move_archive','move_file')"
         {
-            anyhow::bail!("unsupported dedup job operation schema");
+            anyhow::bail!(
+                "unsupported dedup job operation schema; apply migration/immutable_archives.sql"
+            );
         }
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ow_dedup_packs (\
@@ -363,11 +364,26 @@ impl Queue {
             digest BINARY(32) PRIMARY KEY, plain_bytes INT UNSIGNED NOT NULL,\
             pack_id BINARY(16) NOT NULL, pack_offset BIGINT UNSIGNED NOT NULL,\
             stored_bytes INT UNSIGNED NOT NULL, reference_count BIGINT UNSIGNED NOT NULL,\
-            KEY by_pack (pack_id), FOREIGN KEY (pack_id) REFERENCES ow_dedup_packs(id)\
+            KEY by_pack_refs (pack_id,reference_count), FOREIGN KEY (pack_id) REFERENCES ow_dedup_packs(id)\
             ) ENGINE=InnoDB",
         )
         .execute(&pool)
         .await?;
+        // Never start a multi-million-row index rebuild in the Loader startup path.
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT table_name,index_name FROM information_schema.statistics
+             WHERE table_schema=DATABASE() AND (
+               (table_name='ow_dedup_job_notifications' AND index_name='pending_delivery') OR
+               (table_name='ow_dedup_chunks' AND index_name='by_pack_refs'))
+             GROUP BY table_name,index_name HAVING GROUP_CONCAT(column_name ORDER BY seq_in_index)
+             IN ('ack_attempt,retry_at,job_id','pack_id,reference_count')) AS ready",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(
+            indexes == 2,
+            "run migration/loader_queue.sql before switching Loader"
+        );
         sqlx::query("CREATE TABLE IF NOT EXISTS ow_dedup_archives (\
             object_key VARBINARY(512) PRIMARY KEY, source_sha256 BINARY(32) NOT NULL,\
             manifest LONGBLOB NOT NULL, attributes JSON NOT NULL, source_bytes BIGINT UNSIGNED NOT NULL,\
@@ -520,6 +536,7 @@ impl Queue {
             .await?;
         Ok(Self {
             pool,
+            signals: Default::default(),
             lock_name: format!("ow_dedup_worker:{expected_database}"),
         })
     }

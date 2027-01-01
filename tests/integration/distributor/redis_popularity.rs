@@ -1,3 +1,4 @@
+use open_workshop_storage::distributor::blurhash_cache::CoverMetadata;
 use open_workshop_storage::shared::redis_store::{BlurhashPopularityItem, RedisBackend};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,12 +30,22 @@ async fn popular_entries_are_renewed_or_restored_without_overwriting() {
     let items = [
         BlurhashPopularityItem {
             key: "live".into(),
-            value: ("new-value".into(), 3, 4),
+            value: CoverMetadata {
+                blurhash: "new-value".into(),
+                width: 3,
+                height: 4,
+                animated: false,
+            },
             hits: 16,
         },
         BlurhashPopularityItem {
             key: "missing".into(),
-            value: ("restored".into(), 6, 4),
+            value: CoverMetadata {
+                blurhash: "restored".into(),
+                width: 6,
+                height: 4,
+                animated: true,
+            },
             hits: 4,
         },
     ];
@@ -65,6 +76,7 @@ async fn popular_entries_are_renewed_or_restored_without_overwriting() {
         .unwrap();
     let restored: serde_json::Value = serde_json::from_str(&restored).unwrap();
     assert_eq!(restored["blurhash"], "restored");
+    assert_eq!(restored["animated"], true);
     let _: i64 = redis::cmd("DEL")
         .arg(&live)
         .arg(&missing)

@@ -92,6 +92,7 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             job,
             version,
             PreparedWhole {
+                logical_bytes: None,
                 file: File::open(path)?,
                 size: data.len() as u64,
                 hash,
@@ -100,10 +101,13 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
                 _scratch: None,
             },
             None,
-            budget
-                .clone()
-                .acquire_many_owned(reservation_bytes(data.len() as u64)?)
-                .await?,
+            (
+                budget
+                    .clone()
+                    .acquire_many_owned(reservation_bytes(data.len() as u64)?)
+                    .await?,
+                None,
+            ),
         );
         ids.push(id);
     }
@@ -143,6 +147,7 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
         job,
         version,
         PreparedWhole {
+            logical_bytes: None,
             file: File::open(bad_path)?,
             size: 3,
             hash: [0; 32],
@@ -151,10 +156,13 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
-        budget
-            .clone()
-            .acquire_many_owned(reservation_bytes(3)?)
-            .await?,
+        (
+            budget
+                .clone()
+                .acquire_many_owned(reservation_bytes(3)?)
+                .await?,
+            None,
+        ),
     );
     let completed = uploads.join_next().await.expect("bad task");
     assert!(!finish(&mut worker, &None, completed).await?);
@@ -184,6 +192,7 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
         job,
         version,
         PreparedWhole {
+            logical_bytes: None,
             file: File::open(&recover_path)?,
             size: 7,
             hash,
@@ -192,10 +201,13 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
-        budget
-            .clone()
-            .acquire_many_owned(reservation_bytes(7)?)
-            .await?,
+        (
+            budget
+                .clone()
+                .acquire_many_owned(reservation_bytes(7)?)
+                .await?,
+            None,
+        ),
     );
     drop(uploads);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -217,6 +229,7 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
         job,
         version,
         PreparedWhole {
+            logical_bytes: None,
             file: File::open(recover_path)?,
             size: 7,
             hash,
@@ -225,10 +238,13 @@ async fn overlapping_small_uploads_publish_only_after_verified_and_bad_data_fail
             _scratch: None,
         },
         None,
-        budget
-            .clone()
-            .acquire_many_owned(reservation_bytes(7)?)
-            .await?,
+        (
+            budget
+                .clone()
+                .acquire_many_owned(reservation_bytes(7)?)
+                .await?,
+            None,
+        ),
     );
     assert!(
         !finish(

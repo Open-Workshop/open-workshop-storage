@@ -23,7 +23,8 @@ impl SpanExporter for CaptureSpans {
 fn token(id: uuid::Uuid, mod_id: u64) -> String {
     signed(serde_json::json!({
         "job_id": id.simple().to_string(), "aud": "storage", "iss": "manager",
-        "transfer_kind": "archive", "mod_id": mod_id, "mode": "create", "pack_format": "zip",
+        "transfer_kind": "archive", "mod_id": mod_id, "build_id": mod_id,
+        "target_path": format!("mods/{mod_id}/builds/{}",id.simple()), "pack_format": "zip",
     }))
 }
 
@@ -61,7 +62,10 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     let bucket = std::env::var("OW_HOT_TEST_BUCKET")?;
     anyhow::ensure!(
         db.ends_with("_test")
-            && endpoint == "http://127.0.0.1:3900"
+            && matches!(
+                endpoint.as_str(),
+                "http://127.0.0.1:3900" | "http://127.0.0.1:13900"
+            )
             && bucket.starts_with("ow-hot-cache-test-"),
         "isolated local test stores required"
     );
@@ -170,6 +174,24 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
             .body(Body::from(r#"{"size":4}"#))
             .unwrap()
     };
+    let stale = Request::post("/transfer/upload?offset=2")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .header("content-length", 2)
+        .body(Body::from("ta"))?;
+    assert_eq!(
+        app.clone().oneshot(stale).await?.status(),
+        StatusCode::CONFLICT
+    );
+    for (job_id, status) in [(a, StatusCode::OK), (b, StatusCode::FORBIDDEN)] {
+        let grant = signed(serde_json::json!({
+            "job_id":a.to_string(),"operation":"progress","aud":"storage-management","iss":"manager",
+        }));
+        let probe = Request::post("/transfer/progress")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
+            .body(Body::from(format!("job_id={job_id}")))?;
+        assert_eq!(app.clone().oneshot(probe).await?.status(), status);
+    }
     let first = app.clone().oneshot(prepare(&tok_a)).await?;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()["access-control-allow-origin"], "*");
@@ -198,6 +220,28 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
     );
     assert_eq!(
         app.clone().oneshot(cancel(a, true)).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let separate = uuid::Uuid::new_v4();
+    for (operation, expected) in [
+        ("abandon", StatusCode::FORBIDDEN),
+        ("cancel", StatusCode::NO_CONTENT),
+    ] {
+        let grant = signed(
+            serde_json::json!({"operation":operation, "job_id":separate.to_string(),
+            "aud":"storage-management","iss":"manager"}),
+        );
+        let req = Request::post("/transfer/cancel")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("authorization", format!("Bearer {grant}"))
+            .body(Body::from(format!("job_id={separate}")))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), expected);
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(prepare(&token(separate, 4)))
+            .await?
+            .status(),
         StatusCode::CONFLICT
     );
     let abandoned = uuid::Uuid::new_v4();
@@ -330,6 +374,19 @@ async fn websocket_queue_upload_and_restart_recovery() -> anyhow::Result<()> {
                     && a.value.to_string() == b.to_string())
         );
     }
+    let queued = serde_json::to_value(public.receiver.progress(b).await?)?;
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["work"]["phase"], "waiting");
+    assert_eq!(queued["work"]["attempt"], 0);
+    sqlx::query("UPDATE ow_dedup_jobs SET attempts=1 WHERE id=?")
+        .bind(b.to_string())
+        .execute(&pool)
+        .await?;
+    let retrying = serde_json::to_value(public.receiver.progress(b).await?)?;
+    assert_eq!(retrying["work"]["phase"], "retrying");
+    assert_eq!(retrying["work"]["attempt"], 1);
+    assert!(retrying["work"].get("verified_bytes").is_none());
+    assert!(!public.receiver.cancel_partial(&public.admission, b).await?);
     assert!(queue.get(&b.to_string()).await?.is_some());
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(b.to_string())

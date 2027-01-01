@@ -1,7 +1,7 @@
 use super::*;
 
 impl Queue {
-    /// Protect archive deletion against a later replacement or recreation.
+    /// Protect archive deletion against key reuse.
     pub async fn enqueue_guarded_archive_delete(
         &self,
         object_key: &str,
@@ -67,6 +67,7 @@ impl Queue {
             crate::shared::manifest_readers::mark_retiring(&mut tx, object_key, &id).await?;
         }
         tx.commit().await?;
+        self.signals.queued("delete");
         Ok(id)
     }
 
@@ -127,6 +128,7 @@ impl Queue {
             .await?;
         }
         tx.commit().await?;
+        self.signals.queued("delete_file");
         Ok(id)
     }
 
@@ -205,6 +207,7 @@ impl Queue {
         {
             anyhow::bail!("request ID already belongs to a different job");
         }
+        self.signals.queued("ingest");
         Ok(id)
     }
 
@@ -249,80 +252,7 @@ impl Queue {
             crate::shared::manifest_readers::mark_retiring(&mut tx, object_key, &id).await?;
         }
         tx.commit().await?;
-        Ok(id)
-    }
-
-    /// Atomically submit replacement as a distinct operation, so the worker
-    /// cannot claim it as an ordinary create before its type is recorded.
-    pub async fn enqueue_replace(
-        &self,
-        object_key: &str,
-        source: &str,
-        attributes: &serde_json::Value,
-        request_id: uuid::Uuid,
-    ) -> anyhow::Result<String> {
-        if object_key.is_empty()
-            || object_key.len() > 512
-            || object_key.contains('\0')
-            || source.is_empty()
-            || source.len() > 2048
-            || source.contains('\0')
-        {
-            anyhow::bail!("invalid object key or source");
-        }
-        if !attributes.is_object() || attributes.to_string().len() > 16 * 1024 {
-            anyhow::bail!("attributes must be a JSON object up to 16 KiB");
-        }
-        if let Some(incoming_id) = super::incoming::incoming_id(source)? {
-            return self
-                .enqueue_incoming(
-                    "replace",
-                    object_key,
-                    source,
-                    attributes,
-                    request_id,
-                    incoming_id,
-                )
-                .await;
-        }
-        let id = request_id.to_string();
-        let mut tx = self.pool.begin().await?;
-        // Serialize the short admission decision with queue claims and with
-        // retries of the same ID. Uploads themselves remain concurrent.
-        sqlx::query("SELECT id FROM ow_dedup_claim_lock WHERE id=1 FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await?;
-        let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
-            .bind(&id).fetch_optional(&mut *tx).await?;
-        if let Some(row) = row {
-            let key: Vec<u8> = row.try_get("object_key")?;
-            let stored_source: Vec<u8> = row.try_get("source")?;
-            let attrs: String = row.try_get("attributes")?;
-            let operation: Option<String> = row.try_get("operation")?;
-            if key != object_key.as_bytes()
-                || stored_source != source.as_bytes()
-                || serde_json::from_str::<serde_json::Value>(&attrs)? != *attributes
-                || operation.as_deref() != Some("replace")
-            {
-                tx.rollback().await?;
-                anyhow::bail!("request ID already belongs to a different job");
-            }
-        } else {
-            sqlx::query(
-                "INSERT INTO ow_dedup_jobs (id,object_key,source,attributes) VALUES (?,?,?,?)",
-            )
-            .bind(&id)
-            .bind(object_key.as_bytes())
-            .bind(source.as_bytes())
-            .bind(attributes.to_string())
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO ow_dedup_job_operations (job_id,kind) VALUES (?,'replace')")
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
+        self.signals.queued("delete");
         Ok(id)
     }
 
@@ -336,7 +266,8 @@ impl Queue {
         attributes: &serde_json::Value,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
-        if !matches!(operation, "put_file" | "replace_file" | "delete_file")
+        if (operation == "replace_file" && object_key.starts_with("jar/"))
+            || !matches!(operation, "put_file" | "replace_file" | "delete_file")
             || object_key.is_empty()
             || object_key.len() > 512
             || object_key.contains('\0')
@@ -399,23 +330,42 @@ impl Queue {
                 .await?;
         }
         tx.commit().await?;
+        self.signals.queued(operation);
         Ok(id)
     }
 
     /// Promote a prepared, non-public archive through the single-writer queue.
-    /// A retry must retain the exact source, destination and replacement mode.
+    /// Publishing an archive always requires a fresh destination.
     pub async fn enqueue_archive_move(
         &self,
         source: &str,
         destination: &str,
-        replace: bool,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
         self.enqueue_move(
             "move_archive",
             source,
             destination,
-            Some(replace),
+            serde_json::json!({}),
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn enqueue_jar_move(
+        &self,
+        source: &str,
+        destination: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<String> {
+        if !destination.starts_with("jar/mods/") {
+            anyhow::bail!("JAR destination required");
+        }
+        self.enqueue_move(
+            "move_file",
+            source,
+            destination,
+            serde_json::json!({}),
             request_id,
         )
         .await
@@ -428,8 +378,20 @@ impl Queue {
         replace: bool,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
-        self.enqueue_move("move_file", source, destination, Some(replace), request_id)
-            .await
+        if destination.starts_with("jar/") {
+            if replace {
+                anyhow::bail!("JAR destinations must be new");
+            }
+            return self.enqueue_jar_move(source, destination, request_id).await;
+        }
+        self.enqueue_move(
+            "move_file",
+            source,
+            destination,
+            serde_json::json!({"replace":replace}),
+            request_id,
+        )
+        .await
     }
 
     /// An avatar or previously external resource may require either creation
@@ -443,8 +405,14 @@ impl Queue {
         if !destination.starts_with("avatar/") && !destination.starts_with("resource/") {
             anyhow::bail!("resource or avatar destination required");
         }
-        self.enqueue_move("move_file", source, destination, None, request_id)
-            .await
+        self.enqueue_move(
+            "move_file",
+            source,
+            destination,
+            serde_json::json!({"replace":null}),
+            request_id,
+        )
+        .await
     }
 
     async fn enqueue_move(
@@ -452,13 +420,12 @@ impl Queue {
         kind: &str,
         source: &str,
         destination: &str,
-        replace: Option<bool>,
+        attrs: serde_json::Value,
         request_id: uuid::Uuid,
     ) -> anyhow::Result<String> {
         if !super::valid_move_keys(kind, source, destination) {
             anyhow::bail!("invalid prepared object or destination");
         }
-        let attrs = serde_json::json!({"replace": replace});
         let id = request_id.to_string();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT j.object_key,j.source,CAST(j.attributes AS CHAR) AS attributes,CAST(o.kind AS CHAR) AS operation FROM ow_dedup_jobs j LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.id=? FOR UPDATE")
@@ -492,6 +459,7 @@ impl Queue {
                 .await?;
         }
         tx.commit().await?;
+        self.signals.queued(kind);
         Ok(id)
     }
 
@@ -532,10 +500,20 @@ impl Queue {
         if reported != 0 {
             return Err(UploadFailureReported.into());
         }
-        sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
-            .bind(id).execute(&mut *tx).await?;
+        let changed = sqlx::query("UPDATE ow_dedup_jobs SET status='queued',error=NULL,started_at=NULL,finished_at=NULL WHERE id=? AND status='failed'")
+            .bind(id).execute(&mut *tx).await?.rows_affected();
+        if changed != 0 {
+            // Acknowledgements apply only to the old attempt. Reset atomically
+            // under the same job lock used by acknowledge_notification.
+            sqlx::query("UPDATE ow_dedup_job_notifications SET ack_attempt=NULL,ack_status=NULL,retry_at=NULL WHERE job_id=?")
+                .bind(id).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
-        self.get(id).await
+        let job = self.get(id).await?;
+        if let Some(job) = &job {
+            self.signals.queued(&job.operation);
+        }
+        Ok(job)
     }
 
     /// Explicitly retire a failed job. The row lock serializes this decision

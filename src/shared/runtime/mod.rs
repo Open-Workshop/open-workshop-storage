@@ -1,3 +1,4 @@
+use crate::distributor::blurhash_cache::CoverMetadata;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ pub struct AppState {
     pub temp_dir: PathBuf,
     pub job_state: Arc<Mutex<HashMap<String, JobState>>>,
     pub job_meta: Arc<Mutex<HashMap<String, Value>>>,
-    blurhash_cache: Option<Cache<String, (String, u32, u32)>>,
+    blurhash_cache: Option<Cache<String, CoverMetadata>>,
     pub blurhash_metadata_limit: Arc<Semaphore>,
     pub blurhash_compute_limit: Arc<Semaphore>,
     #[cfg(feature = "dedup-storage")]
@@ -77,10 +78,10 @@ impl AppState {
                 Some(
                     Cache::builder()
                         .max_capacity(bytes)
-                        .weigher(move |key: &String, value: &(String, u32, u32)| {
+                        .weigher(move |key: &String, value: &CoverMetadata| {
                             let estimate =
                                 key.capacity()
-                                    .saturating_add(value.0.capacity())
+                                    .saturating_add(value.blurhash.capacity())
                                     .saturating_add(512) as u64;
                             estimate.max(min_weight).min(u32::MAX as u64) as u32
                         })

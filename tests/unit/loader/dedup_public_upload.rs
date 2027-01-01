@@ -62,6 +62,39 @@ fn management_requires_the_authorized_operation_and_target() {
     ));
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated Loader MySQL database"]
+async fn sizes_reject_modified_selection_and_missing_files() -> anyhow::Result<()> {
+    let url = std::env::var("OW_DEDUP_TEST_DATABASE_URL")?;
+    let database = std::env::var("OW_DEDUP_TEST_DATABASE_NAME")?;
+    anyhow::ensure!(database.ends_with("_test"));
+    let queue = Queue::open(&url, &database).await?;
+    let root = tempfile::tempdir()?;
+    let incoming = Arc::new(incoming::Incoming::open(root.path(), 100, 100, 0)?);
+    let mut config = AppConfig::for_test();
+    config.transfer_jwt_secret = Some("test-only-secret".into());
+    let app = router(queue, incoming, config, true);
+    let body = br#"["archive/mods/99/missing"]"#;
+    let sha256: String = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let jwt = management_token("sizes", serde_json::json!({"sha256":sha256}));
+    for (input, status) in [
+        (body.as_slice(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            br#"["archive/mods/42/missing"]"#.as_slice(),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let req = Request::post("/transfer/sizes")
+            .header("Authorization", format!("Bearer {jwt}"))
+            .body(Body::from(input))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), status);
+    }
+    Ok(())
+}
+
 #[test]
 fn image_upload_claims_bind_signed_owner_and_target() {
     let mut config = AppConfig::for_test();
@@ -395,11 +428,12 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     let app = router(queue.clone(), incoming.clone(), config, false);
     let id = uuid::Uuid::new_v4();
     let job_id = id.simple().to_string();
+    let target = format!("mods/42/builds/{job_id}");
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         + 300;
-    let payload = serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"create","pack_format":"7z"});
+    let payload = serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"target_path":target,"build_id":123,"pack_format":"7z"});
     let valid = token("test-only-secret", payload.clone());
     let send = |auth: &str, query: &str, content: &'static str| {
         Request::post(format!("/transfer/upload{query}"))
@@ -421,7 +455,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     );
     let forged = token(
         "test-only-secret",
-        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"img","mod_id":42,"mode":"create"}),
+        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"img","mod_id":42}),
     );
     assert_eq!(
         app.clone()
@@ -445,7 +479,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     let job = queue.get(&id.to_string()).await?.unwrap();
     assert_eq!(job.object_key, format!("prepared/archive/{id}"));
     assert_eq!(job.attributes["upload"]["mod_id"], 42);
-    assert_eq!(job.attributes["upload"]["mode"], "create");
+    assert!(job.attributes["upload"].get("mode").is_none());
     assert_eq!(job.attributes["upload"]["pack_format"], "7z");
     let do_move = |authorized: bool, path: &str| {
         let grant = if authorized {
@@ -467,17 +501,11 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
             .unwrap()
     };
     assert_eq!(
-        app.clone()
-            .oneshot(do_move(false, "mods/42/main.zip"))
-            .await?
-            .status(),
+        app.clone().oneshot(do_move(false, &target)).await?.status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        app.clone()
-            .oneshot(do_move(true, "mods/42/main.zip"))
-            .await?
-            .status(),
+        app.clone().oneshot(do_move(true, &target)).await?.status(),
         StatusCode::CONFLICT
     );
     sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
@@ -496,33 +524,24 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
         StatusCode::CONFLICT
     );
     assert_eq!(
-        app.clone()
-            .oneshot(do_move(true, "mods/42/main.zip"))
-            .await?
-            .status(),
+        app.clone().oneshot(do_move(true, &target)).await?.status(),
         StatusCode::ACCEPTED
     );
     assert_eq!(
-        app.clone()
-            .oneshot(do_move(true, "mods/42/main.zip"))
-            .await?
-            .status(),
+        app.clone().oneshot(do_move(true, &target)).await?.status(),
         StatusCode::ACCEPTED
     );
     let movement = move_id(id).to_string();
     let move_job = queue.get(&movement).await?.unwrap();
-    assert_eq!(move_job.object_key, "archive/mods/42/main.zip");
-    assert_eq!(move_job.attributes["replace"], false);
+    assert_eq!(move_job.object_key, format!("archive/{target}"));
+    assert!(move_job.attributes.get("replace").is_none());
     sqlx::query("UPDATE ow_dedup_jobs SET status='complete',attempts=1 WHERE id=?")
         .bind(&movement)
         .execute(&db)
         .await?;
     sqlx::query("INSERT INTO ow_dedup_job_results(job_id,result) VALUES (?,?)").bind(&movement)
-        .bind(serde_json::json!({"operation":"move_archive","object_key":"archive/mods/42/main.zip","source_bytes":3,"direct_bytes":20,"torrent_bytes":5,"logical_bytes":9}).to_string()).execute(&db).await?;
-    let moved = app
-        .clone()
-        .oneshot(do_move(true, "mods/42/main.zip"))
-        .await?;
+        .bind(serde_json::json!({"operation":"move_archive","object_key":format!("archive/{target}"),"source_bytes":3,"direct_bytes":20,"torrent_bytes":5,"logical_bytes":9}).to_string()).execute(&db).await?;
+    let moved = app.clone().oneshot(do_move(true, &target)).await?;
     assert_eq!(moved.status(), StatusCode::OK);
     let moved: serde_json::Value =
         serde_json::from_slice(&to_bytes(moved.into_body(), 4096).await?)?;
@@ -548,7 +567,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     assert_eq!(registered, 1);
     let other_claims = token(
         "test-only-secret",
-        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","pack_format":"zip","mod_id":43,"mode":"create"}),
+        serde_json::json!({"job_id":job_id,"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","pack_format":"zip","mod_id":43,"target_path":format!("mods/43/builds/{job_id}"),"build_id":123}),
     );
     assert_eq!(
         app.clone()
@@ -563,7 +582,7 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     incoming.put(interrupted, 3, Body::from("old")).await?;
     let interrupted_token = token(
         "test-only-secret",
-        serde_json::json!({"job_id":interrupted.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"mode":"replace","pack_format":"zip"}),
+        serde_json::json!({"job_id":interrupted.simple().to_string(),"aud":"storage","iss":"manager","exp":exp,"transfer_kind":"archive","mod_id":42,"target_path":format!("mods/42/builds/{}",interrupted.simple()),"build_id":123,"pack_format":"zip"}),
     );
     assert_eq!(
         app.clone()
@@ -581,8 +600,8 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
             .get(&interrupted.to_string())
             .await?
             .unwrap()
-            .attributes["upload"]["mode"],
-        "replace"
+            .attributes["upload"]["target_path"],
+        format!("mods/42/builds/{}", interrupted.simple())
     );
     sqlx::query("DELETE FROM ow_dedup_jobs WHERE id=?")
         .bind(interrupted.to_string())
@@ -603,4 +622,40 @@ async fn signed_upload_is_bounded_idempotent_and_subscribed() -> anyhow::Result<
     drop(incoming);
     std::fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[test]
+fn jar_claims_bind_job_mod_and_build_even_without_image_processing() {
+    let mut config = AppConfig::for_test();
+    config.transfer_jwt_secret = Some("test-only-secret".into());
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let payload = serde_json::json!({"iss":"manager","aud":"storage","exp":exp,"transfer_kind":"archive","job_id":id,"mod_id":42,"build_id":1,"pack_format":"jar","target_path":format!("mods/42/builds/{id}")});
+    let check = |p| {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token("test-only-secret", p))
+                .parse()
+                .unwrap(),
+        );
+        claims(&config, &h, &"/transfer/upload".parse().unwrap(), false)
+    };
+    let valid = check(payload.clone()).unwrap();
+    assert_eq!(valid.attributes["upload"]["storage_type"], "jar");
+    assert_eq!(valid.attributes["upload"]["build_id"], 1);
+    for (field, val) in [
+        ("mod_id", 7.into()),
+        ("build_id", 0.into()),
+        ("build_id", serde_json::Value::Null),
+        ("target_path", "mods/42/builds/other".into()),
+    ] {
+        let mut bad = payload.clone();
+        bad[field] = val;
+        assert!(check(bad).is_err());
+    }
 }

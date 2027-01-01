@@ -53,6 +53,10 @@ async fn load_task(worker: &mut Worker, pack: uuid::Uuid) -> anyhow::Result<Opti
     .transpose()
 }
 
+// For both candidate queries, order by both index columns so MySQL can
+// read the highest reference count with a single backward index lookup.
+// An empty pack has no live chunks and is also eligible for rechecking.
+
 /// Backfill candidates that predate the durable zero-reference queue. This is
 /// incremental and resumable; candidates are always rechecked before delete.
 pub async fn scan_unreferenced_packs(worker: &mut Worker, batch_size: u32) -> anyhow::Result<bool> {
@@ -82,7 +86,7 @@ pub async fn scan_unreferenced_packs(worker: &mut Worker, batch_size: u32) -> an
     .await?;
     if !ids.is_empty() {
         let mut query: QueryBuilder<MySql> = QueryBuilder::new(
-            "INSERT IGNORE INTO ow_dedup_pack_gc_queue(pack_id) SELECT p.id FROM ow_dedup_packs p WHERE p.state='committed' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id AND c.reference_count>0) AND p.id IN ("
+            "INSERT IGNORE INTO ow_dedup_pack_gc_queue(pack_id) SELECT p.id FROM ow_dedup_packs p WHERE p.state='committed' AND COALESCE((SELECT c.reference_count FROM ow_dedup_chunks c WHERE c.pack_id=p.id ORDER BY c.pack_id DESC,c.reference_count DESC LIMIT 1),0)=0 AND p.id IN ("
         );
         let mut separated = query.separated(",");
         for id in &ids {
@@ -105,7 +109,7 @@ pub async fn scan_unreferenced_packs(worker: &mut Worker, batch_size: u32) -> an
 async fn candidate(worker: &mut Worker) -> anyhow::Result<Option<uuid::Uuid>> {
     let row: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT q.pack_id FROM ow_dedup_pack_gc_queue q JOIN ow_dedup_packs p ON p.id=q.pack_id \
-         WHERE p.state='committed' AND NOT EXISTS (SELECT 1 FROM ow_dedup_chunks c WHERE c.pack_id=p.id AND c.reference_count>0) \
+         WHERE p.state='committed' AND COALESCE((SELECT c.reference_count FROM ow_dedup_chunks c WHERE c.pack_id=p.id ORDER BY c.pack_id DESC,c.reference_count DESC LIMIT 1),0)=0 \
          AND NOT EXISTS (SELECT 1 FROM ow_dedup_late_put_guards l WHERE l.pack_id=p.id) \
          AND NOT EXISTS (SELECT 1 FROM ow_dedup_pack_gc_tasks g WHERE g.pack_id=p.id) \
          ORDER BY q.queued_at,q.pack_id LIMIT 1",
@@ -169,7 +173,7 @@ async fn notify(
 ) -> anyhow::Result<()> {
     if task.phase == "notifying" {
         worker.assert_lock().await?;
-        let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT digest FROM ow_dedup_chunks WHERE pack_id=? AND (? IS NULL OR digest>?) ORDER BY digest LIMIT ?")
+        let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT digest FROM ow_dedup_chunks WHERE pack_id=? AND reference_count=0 AND (? IS NULL OR digest>?) ORDER BY digest LIMIT ?")
             .bind(task.pack.as_bytes().to_vec()).bind(&task.cursor).bind(&task.cursor).bind(batch_size)
             .fetch_all(&mut *worker.connection).await?;
         if chunks.is_empty() {

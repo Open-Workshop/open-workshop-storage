@@ -1,3 +1,4 @@
+use open_workshop_storage::distributor::blurhash_cache::CoverMetadata;
 #[path = "../../common/mod.rs"]
 mod common;
 
@@ -77,7 +78,15 @@ async fn cache_gauges_refresh_without_requests_and_release_state() {
         );
     }
     state
-        .write_local_blurhash_cache("key", ("hash".into(), 1, 1))
+        .write_local_blurhash_cache(
+            "key",
+            CoverMetadata {
+                blurhash: "hash".into(),
+                width: 1,
+                height: 1,
+                animated: false,
+            },
+        )
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while state.local_blurhash_cache_entries() == 0 {

@@ -36,6 +36,7 @@ impl Queue {
         sqlx::query("INSERT INTO ow_dedup_job_notifications(job_id) VALUES (?) ON DUPLICATE KEY UPDATE job_id=job_id")
             .bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
+        self.signals.callbacks.notify_one();
         Ok(true)
     }
 
@@ -54,6 +55,45 @@ impl Queue {
     ) -> anyhow::Result<Vec<JobNotification>> {
         self.pending_notifications_filtered(limit, true, after)
             .await
+    }
+
+    /// Record the deadline before looking for another delivery. Do not let a
+    /// late response postpone a new attempt or resurrect an acknowledged one.
+    pub(crate) async fn defer_callback(
+        &self,
+        event: &JobNotification,
+        seconds: u32,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE ow_dedup_job_notifications n JOIN ow_dedup_jobs j ON j.id=n.job_id
+            SET n.retry_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND)
+            WHERE n.job_id=? AND n.ack_attempt IS NULL AND j.attempts=? AND j.status=?",
+        )
+        .bind(seconds)
+        .bind(&event.id)
+        .bind(event.attempt)
+        .bind(&event.status)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_callback(&self, poll: std::time::Duration) -> anyhow::Result<()> {
+        // Use the same DB clock as defer_callback, including after a restart.
+        let delay: Option<i64> = sqlx::query_scalar(
+            "SELECT TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), MIN(retry_at))
+             FROM ow_dedup_job_notifications WHERE ack_attempt IS NULL AND retry_at IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let delay = delay
+            .map(|us| std::time::Duration::from_micros(us.max(0) as u64))
+            .unwrap_or(poll);
+        tokio::select! {
+            _ = self.signals.callbacks.notified() => {},
+            _ = tokio::time::sleep(poll.min(delay)) => {},
+        }
+        Ok(())
     }
 
     /// Manager-acknowledged failures cannot be retried under the same upload ID.
@@ -77,8 +117,23 @@ impl Queue {
         if !(1..=100).contains(&limit) {
             anyhow::bail!("notification limit must be 1..100");
         }
-        let rows = sqlx::query("SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id,CAST(j.status AS CHAR) AS status,j.attempts,j.object_key,CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error,CAST(r.result AS CHAR CHARACTER SET utf8mb4) AS result,COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation FROM ow_dedup_job_notifications n INNER JOIN ow_dedup_jobs j ON j.id=n.job_id LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id WHERE j.status IN ('complete','failed') AND (j.status='failed' OR r.job_id IS NOT NULL) AND (n.ack_attempt IS NULL OR n.ack_attempt<>j.attempts OR n.ack_status<>j.status) AND (?=0 OR ((o.job_id IS NULL OR o.kind='put_file') AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL AND j.id>?)) ORDER BY j.id LIMIT ?")
-            .bind(only_archive_uploads).bind(after).bind(limit).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(
+            "SELECT CAST(j.id AS CHAR CHARACTER SET utf8mb4) AS id, CAST(j.status AS CHAR) AS status,
+                    j.attempts,j.object_key,
+                    CAST(j.error AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci AS error,
+                    CAST(r.result AS CHAR CHARACTER SET utf8mb4) AS result,
+                    COALESCE(CAST(o.kind AS CHAR),'ingest') AS operation
+             FROM ow_dedup_job_notifications n FORCE INDEX (pending_delivery)
+             STRAIGHT_JOIN ow_dedup_jobs j ON j.id=n.job_id
+             LEFT JOIN ow_dedup_job_results r ON r.job_id=j.id
+             LEFT JOIN ow_dedup_job_operations o ON o.job_id=j.id
+             WHERE n.ack_attempt IS NULL AND n.job_id>?
+               AND j.status IN ('complete','failed') AND (j.status='failed' OR r.job_id IS NOT NULL)
+               AND (?=0 OR ((n.retry_at IS NULL OR n.retry_at<=UTC_TIMESTAMP(6))
+                    AND (o.job_id IS NULL OR o.kind='put_file')
+                    AND JSON_EXTRACT(j.attributes,'$.upload') IS NOT NULL))
+             ORDER BY n.job_id LIMIT ?"
+        ).bind(after).bind(only_archive_uploads).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
                 let result: Option<String> = row.try_get("result")?;
@@ -142,7 +197,7 @@ impl Queue {
             return Ok(NotificationAck::Missing);
         }
         sqlx::query(
-            "UPDATE ow_dedup_job_notifications SET ack_attempt=?,ack_status=? WHERE job_id=?",
+            "UPDATE ow_dedup_job_notifications SET ack_attempt=?,ack_status=?,retry_at=NULL WHERE job_id=?",
         )
         .bind(attempt)
         .bind(status)

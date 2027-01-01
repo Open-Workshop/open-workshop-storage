@@ -24,9 +24,11 @@ fn verify_incoming_receipt(
     Ok(())
 }
 
-fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
+fn file_hash(file: &mut impl ReadSeek, meter: &Meter) -> anyhow::Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
+    let mut checked = 0u64;
+    meter.report(Phase::Checking, Some(0), None);
     let mut buf = [0u8; 256 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -34,6 +36,8 @@ fn file_hash(file: &mut impl ReadSeek) -> anyhow::Result<[u8; 32]> {
             break;
         }
         hasher.update(&buf[..n]);
+        checked += n as u64;
+        meter.report(Phase::Checking, Some(checked), None);
     }
     Ok(hasher.finalize().into())
 }
@@ -119,6 +123,7 @@ pub(super) fn prepare(
     job: &Job,
     pool: sqlx::MySqlPool,
     runtime: tokio::runtime::Handle,
+    meter: &Meter,
 ) -> anyhow::Result<Prepared> {
     if !safe_relative(&job.source) {
         anyhow::bail!("invalid source path");
@@ -142,12 +147,27 @@ pub(super) fn prepare(
         seek_calls: 0,
     };
     let started = Instant::now();
-    let before = file_hash(&mut input)?;
+    let before = file_hash(&mut input, meter)?;
     let hash_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !same_source(&metadata, &input.inner.metadata()?) {
         anyhow::bail!("source changed during hashing");
     }
     verify_incoming_receipt(job, metadata.len(), before, &pool, &runtime)?;
+    if job.attempts > 1 {
+        let expected: Option<(Vec<u8>, u64)> = runtime.block_on(
+            sqlx::query_as(
+                "SELECT source_sha256,source_bytes FROM ow_dedup_restage_sources WHERE job_id=?",
+            )
+            .bind(&job.id)
+            .fetch_optional(&pool),
+        )?;
+        if let Some((hash, bytes)) = expected {
+            anyhow::ensure!(
+                hash == before && bytes == metadata.len(),
+                "archive source changed after checkpoint invalidation"
+            );
+        }
+    }
     input.seek(SeekFrom::Start(0))?;
     let staging = Staging::create_with_budget(
         &settings.staging_root,
@@ -165,7 +185,8 @@ pub(super) fn prepare(
         max_lzma_dictionary_bytes: settings.max_lzma_dictionary_bytes,
     };
     let started = Instant::now();
-    let manifest = prepare_archive(
+    meter.report(Phase::Unpacking, Some(0), Some(0));
+    let manifest = prepare_archive_with_progress(
         &input.inner,
         job.attributes
             .pointer("/upload/pack_format")
@@ -174,7 +195,9 @@ pub(super) fn prepare(
         settings.compression_level,
         limits,
         &mut spool,
+        |bytes, files| meter.report(Phase::Unpacking, Some(bytes), Some(files)),
     )?;
+    meter.report(Phase::Preparing, None, Some(manifest.files.len() as u64));
     // The native decoder opens a separate descriptor. Budget one full pass.
     input.account(metadata.len());
     let prepare_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -188,6 +211,7 @@ pub(super) fn prepare(
         source_sha: before,
         source_bytes: metadata.len(),
         metrics: IngestMetrics {
+            writes: Default::default(),
             hash_ms,
             prepare_ms,
             source_read_bytes: input.total_bytes,
@@ -216,6 +240,7 @@ pub(super) fn prepare_whole(
     job: &Job,
     pool: sqlx::MySqlPool,
     runtime: tokio::runtime::Handle,
+    meter: &Meter,
 ) -> anyhow::Result<PreparedWhole> {
     let convert_image = job
         .attributes
@@ -279,41 +304,30 @@ pub(super) fn prepare_whole(
         seek_calls: 0,
     };
     let started = Instant::now();
-    let hash = if convert_image {
-        bounded_file_hash(
-            &mut reader,
-            image_limits.expect("image limits checked").source_bytes,
-        )?
+    let hash = if let Some(limits) = image_limits {
+        bounded_file_hash(&mut reader, limits.source_bytes)?
     } else {
-        file_hash(&mut reader)?
+        file_hash(&mut reader, meter)?
     };
     if !same_source(&metadata, &reader.inner.metadata()?) {
         anyhow::bail!("whole-file source changed during hashing");
     }
     verify_incoming_receipt(job, metadata.len(), hash, &pool, &runtime)?;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if convert_image {
+    if let Some(limits) = image_limits {
         reader.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
         reader
             .by_ref()
-            .take(
-                image_limits
-                    .expect("image limits checked")
-                    .source_bytes
-                    .saturating_add(1),
-            )
+            .take(limits.source_bytes.saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 != metadata.len()
             || !same_source(&metadata, &reader.inner.metadata()?)
         {
             anyhow::bail!("image source changed during processing");
         }
-        let image = crate::shared::images::image_bytes_to_webp_bounded(
-            &bytes,
-            image_limits.expect("image limits checked").pixels,
-            image_limits.expect("image limits checked").output_bytes,
-        )?;
+        let image = images::convert(&bytes, limits)?;
+        drop(bytes);
         let size = u64::try_from(image.len())?;
         let image_hash: [u8; 32] = Sha256::digest(&image).into();
         let mut scratch = Staging::create_with_budget(
@@ -324,6 +338,7 @@ pub(super) fn prepare_whole(
         )?;
         let file = scratch.write_whole_file(&image)?;
         return Ok(PreparedWhole {
+            logical_bytes: None,
             file,
             size,
             hash: image_hash,
@@ -339,7 +354,25 @@ pub(super) fn prepare_whole(
             .ok_or_else(|| anyhow::anyhow!("content_type must be a string"))?,
     }
     .to_owned();
+    let logical_bytes = if job.attributes["upload"]["pack_format"] == "jar" {
+        meter.report(Phase::CheckingJar, Some(0), Some(0));
+        let size = crate::loader::dedup::archive::jar_size(
+            &reader.inner,
+            ArchiveLimits {
+                max_entries: settings.max_archive_entries,
+                max_file_bytes: settings.max_unpacked,
+                max_unpacked_bytes: settings.max_unpacked,
+                max_lzma_dictionary_bytes: settings.max_lzma_dictionary_bytes,
+            },
+            |bytes, files| meter.report(Phase::CheckingJar, Some(bytes), Some(files)),
+        )?;
+        std::io::Seek::rewind(&mut reader.inner)?;
+        Some(size)
+    } else {
+        None
+    };
     Ok(PreparedWhole {
+        logical_bytes,
         file: reader.inner,
         size: metadata.len(),
         hash,
